@@ -16,6 +16,7 @@
  */
 
 #include "device_runner.h"
+#include "common/opretry_control.h"
 
 #include "run_retention_probe.h"
 
@@ -614,6 +615,15 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
             try {
                 activate_launch_shape(runtime);
                 if (int fence_rc = arm_run_fence(prepared); fence_rc != 0) return fence_rc;
+                if (opretry_enabled_) {
+                    const auto address = prepared.kernel_args.args.run_result_data_base +
+                                         offsetof(NativeInvocationResultStorage, opretry);
+                    OpRetryControl initial{};
+                    initial.run_epoch = prepared.identity.run_epoch;
+                    const int rc = copy_to_device(reinterpret_cast<void *>(address), &initial, sizeof(initial));
+                    if (rc != 0) return rc;
+                    prepared.kernel_args.args.opretry_enabled = 1;
+                }
                 if (!prepared.caller_owns_submission) {
                     if (int arm_rc = arm_collectors_for_run(runtime, prepared); arm_rc != 0) return arm_rc;
                     // This run's own core types, resolved from its own prepared
@@ -788,6 +798,60 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
     return transaction;
 }
 
+int DeviceRunner::enable_opretry() {
+    if (execution_mode_latch_.is_kernel()) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    opretry_enabled_ = true;
+    return 0;
+}
+
+void DeviceRunner::end_opretry() {
+    opretry_enabled_ = false;
+    // A completed observer can already have released its carrier. Preserve
+    // its deferred SDK failure until terminal teardown takes ownership.
+    if (opretry_deferred_error_ != 0) {
+        mark_device_unusable(opretry_deferred_error_);
+        opretry_deferred_error_ = 0;
+    }
+}
+
+int DeviceRunner::stop_opretry_execution(ActiveExecution &active, int timeout_ms) {
+    if (!opretry_enabled_ || active.prepared == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+    auto &prepared = *active.prepared;
+    if (prepared.physical_complete) return 0;
+    const int stop_timeout_ms = timeout_ms == 0 ? timeout_config_.stream_sync_timeout_ms : timeout_ms;
+    const auto deadline = stop_timeout_ms < 0 ?
+                              std::chrono::steady_clock::time_point::max() :
+                              std::chrono::steady_clock::now() + std::chrono::milliseconds(stop_timeout_ms);
+    const uint64_t epoch = prepared.identity.run_epoch;
+    const uint64_t address = prepared.kernel_args.args.run_result_data_base +
+                             offsetof(NativeInvocationResultStorage, opretry) +
+                             offsetof(OpRetryControl, requested_epoch);
+    const int request_rc = copy_to_device(reinterpret_cast<void *>(address), &epoch, sizeof(epoch));
+    if (request_rc == 0) {
+        while (std::chrono::steady_clock::now() < deadline) {
+            const int rc = poll_execution(active);
+            if (rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
+                prepared.physical_complete = true;
+                LOG_WARN("[OPRETRY] STOPPED epoch=%llu method=event", static_cast<unsigned long long>(epoch));
+                return 0;
+            }
+            if (rc != SIMPLER_NATIVE_RUN_POLL_NOT_READY) break;
+        }
+    }
+    // Abort is synchronous and has its own RTS timeout. Its caller retains the
+    // attempt even when the parent opretry deadline expires during this call.
+    const int cpu_rc = aclrtStreamAbort(prepared.streams.aicpu);
+    const int core_rc = aclrtStreamAbort(prepared.streams.aicore);
+    const int rc = cpu_rc != 0 ? cpu_rc : core_rc;
+    if (rc == 0) prepared.physical_complete = true;
+    else mark_device_unusable(rc);  // Give up; existing terminal cleanup owns device recovery.
+    LOG_WARN(
+        "[OPRETRY] STOP_%s epoch=%llu method=abort cpu_rc=%d core_rc=%d", rc == 0 ? "SUCCEEDED" : "FAILED",
+        static_cast<unsigned long long>(epoch), cpu_rc, core_rc
+    );
+    return rc;
+}
+
 int DeviceRunner::poll_execution(const ActiveExecution &active) {
     if (active.prepared == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
     const NativeRunIdentity &identity = active.prepared->identity;
@@ -839,7 +903,8 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         const int rc = wait_run_fence(prepared);
         if (rc != 0) {
             log_run_failure(prepared, rc);
-            recover_device_or_mark_unusable(rc);
+            if (!opretry_enabled_) recover_device_or_mark_unusable(rc);
+            else if (opretry_deferred_error_ == 0) opretry_deferred_error_ = rc;
         }
         return DrainOutcome{rc, prepared.retirement_diagnostics_rc, true};
     }
@@ -862,7 +927,8 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         // stream sync). The op-timeout leaves the context poisoned, so recovery
         // remains the drain owner's responsibility and its error remains
         // authoritative over cleanup.
-        recover_device_or_mark_unusable(rc);
+        if (!opretry_enabled_) recover_device_or_mark_unusable(rc);
+        else if (opretry_deferred_error_ == 0) opretry_deferred_error_ = rc;
         // Emergency shutdown may already have flushed diagnostics. Runtime
         // extensions require this run's published metadata: a Partial launch
         // can still name the previous run's scheduler records.

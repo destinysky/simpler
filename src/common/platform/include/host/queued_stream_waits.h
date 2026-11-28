@@ -173,7 +173,8 @@ public:
      * `holds_reference_to` afterwards.
      */
     int discharge(
-        const NativeRunIdentity &boundary_owner, bool boundaries_complete, int timeout_ms, bool wait_for_proofs = true
+        const NativeRunIdentity &boundary_owner, bool boundaries_complete, int timeout_ms, bool wait_for_proofs = true,
+        NonblockingWait *poll_wait = nullptr
     ) {
         std::lock_guard<std::mutex> lock(mutex_);
         int first_rc = 0;
@@ -194,9 +195,18 @@ public:
                 clear(entry);
                 continue;
             }
-            if (!entry.proof_recorded) continue;
+            if (!entry.proof_recorded) {
+                if (poll_wait != nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+                continue;
+            }
             bool complete = false;
-            int rc = ops_.query(entry.proof_event, &complete);
+            int rc = poll_wait != nullptr ? poll_wait->poll(
+                                                entry.proof_event, timeout_ms, &complete,
+                                                [&](bool *done) {
+                                                    return ops_.query(entry.proof_event, done);
+                                                }
+                                            ) :
+                                            ops_.query(entry.proof_event, &complete);
             if (rc != 0) {
                 if (first_rc == 0) first_rc = rc;
                 continue;
@@ -209,7 +219,10 @@ public:
                 }
                 complete = true;
             }
-            if (!complete) continue;
+            if (!complete) {
+                if (poll_wait != nullptr) break;  // One original proof wait at a time.
+                continue;
+            }
             rc = entry.fence->release_wait_reference(entry.reference, entry.reference.waiter());
             if (rc != 0) {
                 if (first_rc == 0) first_rc = rc;

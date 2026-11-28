@@ -4838,6 +4838,28 @@ int DeviceRunnerBase::poll_run_fence(const PreparedExecution &prepared) {
     return SIMPLER_NATIVE_RUN_POLL_ERROR;
 }
 
+int DeviceRunnerBase::poll_execution_wait(ActiveExecution &active) {
+    if (!active.prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
+    auto &prepared = *active.prepared;
+    const int timeout = timeout_config_.stream_sync_timeout_ms;
+    if (!prepared.physical_complete) {
+        const int rc =
+            run_fence(prepared.pipeline_slot).poll_wait(prepared.identity, timeout, prepared.completion_wait);
+        if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return rc;
+        run_boundaries_observed_.note(prepared.identity, RunCompletionFence::Completion::Complete);
+        prepared.physical_complete = true;
+    }
+    const int caller_rc = submission_storage_[prepared.pipeline_slot]->caller_order->poll_discharge(
+        prepared.identity, true, &prepared.completion_wait, timeout
+    );
+    if (caller_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return caller_rc;
+    const int rc = queued_waits_->discharge(prepared.identity, true, timeout, false, &prepared.completion_wait);
+    if (rc != 0) return rc;
+    if (queued_waits_->holds_reference_to(prepared.identity)) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+    note_prepared_waits_consumed(prepared.identity);
+    return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+}
+
 int DeviceRunnerBase::wait_execution_completion(ActiveExecution &active) {
     if (active.prepared == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     PreparedExecution &prepared = *active.prepared;

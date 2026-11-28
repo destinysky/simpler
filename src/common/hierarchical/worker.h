@@ -41,6 +41,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -119,6 +120,14 @@ public:
     ) {
         if (initialized_) throw std::logic_error("Worker: configure_pipeline_depth after init");
         orchestrator_.configure_pipeline_depth(depth, pending_depth, launch_depth, initial_admission_depth);
+    }
+
+    void configure_opretry(double timeout_s) {
+        if (initialized_) throw std::logic_error("configure_opretry after init");
+        if (!std::isfinite(timeout_s) || timeout_s < 0)
+            throw std::invalid_argument("opretry timeout must be nonnegative and finite");
+        opretry_enabled_ = true;
+        opretry_timeout_s_ = timeout_s;
     }
 
     // Shut down the Scheduler thread and release resources.
@@ -262,6 +271,8 @@ public:
 private:
     int32_t level_;
     bool initialized_{false};
+    bool opretry_enabled_{false};
+    double opretry_timeout_s_{0};
 
     struct MailboxMapping;
     // Destroyed after every component that can access a mailbox.

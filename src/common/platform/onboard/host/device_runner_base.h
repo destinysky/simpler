@@ -1653,6 +1653,7 @@ public:
             joinable_boundary(other.joinable_boundary),
             join(other.join),
             physical_complete(other.physical_complete),
+            completion_wait(other.completion_wait),
             retirement_diagnostics_rc(other.retirement_diagnostics_rc),
             scheduler_runtime_mode(other.scheduler_runtime_mode) {}
         PreparedExecution &operator=(PreparedExecution &&) = delete;
@@ -1720,6 +1721,7 @@ public:
          */
         NativeRunJoin join{};
         bool physical_complete{false};
+        NonblockingWait completion_wait;
         int retirement_diagnostics_rc{0};
         uint32_t scheduler_runtime_mode{0};
     };
@@ -1926,6 +1928,10 @@ public:
     // The live call retains its original streams and result storage for wait.
     virtual int retire_completed_execution(ActiveExecution &active) { return poll_execution(active); }
     int wait_execution_completion(ActiveExecution &active);
+    int poll_execution_wait(ActiveExecution &active);
+    virtual int enable_opretry() { return PTO_RUNTIME_ERR_UNSUPPORTED; }
+    virtual void end_opretry() {}
+    virtual int stop_opretry_execution(ActiveExecution &, int) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 
     /**
      * Observe the actual streams, publish any remaining DFX, and retire proved

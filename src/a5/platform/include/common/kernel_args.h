@@ -175,6 +175,8 @@ struct KernelArgs {
     // still classifies the entry as SIMT.
     uint32_t force_simt_anchor{0};
     uint32_t runtime_descriptor_bytes{0};
+    // Uses the existing alignment gap, preserving the 192-byte launch header.
+    uint32_t opretry_enabled{0};
     RuntimeDescriptorSection runtime_section{};
 };
 

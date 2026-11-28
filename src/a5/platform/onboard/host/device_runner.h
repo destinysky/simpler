@@ -109,6 +109,9 @@ public:
     ) override;
     void abandon_prepared_execution(PreparedExecution &prepared) noexcept override;
     int poll_execution(const ActiveExecution &active) override;
+    int enable_opretry() override;
+    void end_opretry() override;
+    int stop_opretry_execution(ActiveExecution &active, int timeout_ms) override;
     int retire_completed_execution(ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &active) override;
     bool can_accept_run() const override { return !device_unusable_.load(std::memory_order_acquire); }
@@ -447,4 +450,6 @@ private:
      */
     int finalize_collectors(bool abandon_device_resources = false);
     bool terminal_backing_retained() const override;
+    bool opretry_enabled_{false};
+    int opretry_deferred_error_{0};
 };

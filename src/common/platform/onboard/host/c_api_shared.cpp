@@ -2620,6 +2620,60 @@ int simpler_query_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime)
     }
 }
 
+int simpler_enable_opretry(DeviceContextHandle ctx) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+    return static_cast<DeviceRunnerBase *>(ctx)->enable_opretry();
+}
+
+void simpler_end_opretry(DeviceContextHandle ctx) {
+    if (ctx != nullptr) static_cast<DeviceRunnerBase *>(ctx)->end_opretry();
+}
+
+int simpler_poll_opretry_wait(DeviceContextHandle ctx, RuntimeHandle runtime) {
+    try {
+        auto *state = native_run_context(ctx, runtime, "simpler_poll_opretry_wait");
+        if (!state || !state->active_execution) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const int attach_rc = state->runner->enter_run_thread();
+        if (attach_rc != 0) return attach_rc;
+        if (state->execution_retired) return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+        const int rc = state->runner->poll_execution_wait(*state->active_execution);
+        if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return rc;
+        return retire_completed_native_run(state);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int simpler_inspect_opretry_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
+    try {
+        auto *state = native_run_context(ctx, runtime, "simpler_inspect_opretry_run");
+        if (!state || !state->physical_complete) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const int rc =
+            state->runner->read_device_run_result(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
+        if (rc != 0) return rc;
+        const auto terminal =
+            state->runner->device_run_terminal(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
+        if (terminal.state == DeviceRunTerminalState::Succeeded) return 0;
+        return terminal.state == DeviceRunTerminalState::Failed ? terminal.code : PTO_RUNTIME_ERR_INTERNAL;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int simpler_stop_opretry_run(DeviceContextHandle ctx, RuntimeHandle runtime, int timeout_ms) {
+    try {
+        auto *state = native_run_context(ctx, runtime, "simpler_stop_opretry_run");
+        if (state == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+        if (state->launch_not_started_proven || state->physical_complete) return 0;
+        if (!state->active_execution) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const int rc = state->runner->enter_run_thread();
+        if (rc != 0) return rc;
+        return state->runner->stop_opretry_execution(*state->active_execution, timeout_ms);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
 int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     try {
         OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_poll_run");

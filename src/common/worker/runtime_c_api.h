@@ -137,6 +137,8 @@ enum {
     SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE = PTO_RUNTIME_ERR_BASE - 8,
     /* Host register/unregister succeeded, but restoring the caller context failed. */
     SIMPLER_HOST_DDR_CONTEXT_RESTORE_FAILED = PTO_RUNTIME_ERR_BASE - 9,
+    /* Host nonblocking wait deadline expired; not an SDK-reported error or stop proof. */
+    SIMPLER_NATIVE_RUN_WAIT_TIMEOUT = PTO_RUNTIME_ERR_BASE - 10,
 };
 
 /**
@@ -1262,6 +1264,13 @@ int simpler_launch_run_joined(DeviceContextHandle ctx, RuntimeHandle runtime, Ru
  * or copying Program outputs. The live call still requires wait/finalize.
  */
 int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime);
+
+// Opt-in A5 stop support; zero means enabled successfully.
+int simpler_enable_opretry(DeviceContextHandle ctx);
+int simpler_poll_opretry_wait(DeviceContextHandle ctx, RuntimeHandle runtime);
+int simpler_inspect_opretry_run(DeviceContextHandle ctx, RuntimeHandle runtime);
+void simpler_end_opretry(DeviceContextHandle ctx);
+int simpler_stop_opretry_run(DeviceContextHandle ctx, RuntimeHandle runtime, int timeout_ms);
 
 /** Optional terminal preflight. Observe physical completion without retiring execution or releasing run storage. */
 int simpler_query_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime);

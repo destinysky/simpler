@@ -43,6 +43,7 @@ void TaskSlotState::reset() {
     remote_sidecar.clear();
     remote_sidecars.clear();
     target_worker_ids.clear();
+    opretry_dispatch_ids.clear();
     // ring_idx / ring_slot_idx are deliberately NOT cleared here: Ring
     // stamps them at alloc() before the Orchestrator ever calls reset(),
     // and Ring::release() needs to read them for the FIFO advance. The

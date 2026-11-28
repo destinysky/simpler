@@ -238,6 +238,7 @@ void Worker::init() {
         },
         [this](WorkerDispatch dispatch) {
             orchestrator_.mark_task_accepted(dispatch.task_slot);
+            if (opretry_enabled_) scheduler_.note_opretry_dispatch(dispatch);
         },
         [this](WorkerDispatch dispatch) {
             TaskSlotState *slot = allocator_.slot_state(dispatch.task_slot);
@@ -261,7 +262,15 @@ void Worker::init() {
         }
     );
 
+    if (opretry_enabled_) {
+        manager_.set_on_fault([this](WorkerDispatch dispatch, WorkerCompletion completion) {
+            scheduler_.note_opretry_dispatch(dispatch);
+            scheduler_.worker_fault(completion);
+        });
+    }
     Scheduler::Config cfg;
+    cfg.opretry_enabled = opretry_enabled_;
+    cfg.opretry_timeout_s = opretry_timeout_s_;
     cfg.ring = &allocator_;
     cfg.ready_sub_queue = &ready_sub_queue_;
     cfg.ready_next_level_queues = &ready_next_level_queues_;

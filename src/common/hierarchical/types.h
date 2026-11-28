@@ -397,6 +397,8 @@ struct TaskSlotState {
     // Exact stable NEXT_LEVEL worker id for each task/group member. SUB slots
     // leave this empty because SUB has no worker-selection API.
     std::vector<int32_t> target_worker_ids;
+    // Populated only for opretry; identities survive a member's early completion.
+    std::vector<uint64_t> opretry_dispatch_ids;
 
     int32_t target_worker_id(int32_t i) const { return target_worker_ids.at(static_cast<size_t>(i)); }
 

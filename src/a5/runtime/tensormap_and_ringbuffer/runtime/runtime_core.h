@@ -185,6 +185,8 @@ struct RuntimeContext {
     // runtime_init_data_from_layout + runtime_wire_arena_pointers; read by
     // aicpu_executor.cpp.
     RuntimeArenaLayout prebuilt_layout;
+    uint64_t opretry_control{0};
+    uint64_t opretry_epoch{0};
 };
 
 // =============================================================================

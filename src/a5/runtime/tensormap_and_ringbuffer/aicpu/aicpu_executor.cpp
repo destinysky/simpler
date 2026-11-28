@@ -31,6 +31,7 @@
 #include "aicpu/platform_entry_args.h"
 #include "callable_protocol.h"
 #include "common/kernel_args.h"
+#include "common/native_invocation_evidence.h"
 #include "dispatch_payload.h"
 #include "runtime.h"
 #include "tensormap_and_ringbuffer/kernel_launch_admission.h"
@@ -826,6 +827,13 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
 
             // Wire scheduler context to the newly created RuntimeContext before
             // releasing scheduler threads from runtime_init_ready_.
+            const auto entry = get_platform_entry_args(platform_aicpu_affinity_thread_idx());
+            const auto *args = static_cast<const KernelArgs *>(entry.args_base);
+            // The result carrier owns STOP storage until this invocation is retired.
+            rt->opretry_control = args != nullptr && args->opretry_enabled ?
+                                      args->run_result_data_base + offsetof(NativeInvocationResultStorage, opretry) :
+                                      0;
+            rt->opretry_epoch = get_platform_run_result_epoch();
             sched_ctx_.bind_runtime(rt);
         }
 

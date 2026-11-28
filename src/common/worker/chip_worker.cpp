@@ -753,6 +753,7 @@ void ChipWorker::init(
     worker_sdma_enabled_ = enable_sdma;
     initialized_ = true;
 
+    opretry_enabled_ = false;
     run_lane_ = std::make_unique<ChipRunLane>(*this);
 }
 
@@ -798,6 +799,7 @@ bool ChipWorker::teardown_report(SimplerTeardownReport *out) const {
 }
 
 std::exception_ptr ChipWorker::stop_and_cleanup_native_runs() {
+    end_opretry();
     if (terminal_reclamation_fenced_)
         throw std::runtime_error("native resources are retained until terminal peer stop is confirmed");
     if (ccu_cleanup_unconfirmed_ || unconfirmed_ccu_run_count_ != 0) require_comm_cleanup_confirmed();
@@ -1294,6 +1296,60 @@ bool ChipWorker::holds_live_comm_resources() const {
            !host_ddr_mappings_.empty();
 }
 
+bool ChipWorker::freeze_opretry(uint64_t dispatch_id) { return run_lane_->freeze_opretry(dispatch_id); }
+
+void ChipWorker::enable_opretry() {
+    if (!initialized_) throw std::logic_error("enable_opretry requires an initialized ChipWorker");
+    const auto enable = runtime_module_->required<decltype(&simpler_enable_opretry)>("simpler_enable_opretry");
+    if (enable(device_ctx_) != 0) throw std::runtime_error("opretry requires an owned A5 onboard TMR worker");
+    poll_opretry_wait_fn_ = runtime_module_->required<decltype(poll_opretry_wait_fn_)>("simpler_poll_opretry_wait");
+    inspect_opretry_run_fn_ =
+        runtime_module_->required<decltype(inspect_opretry_run_fn_)>("simpler_inspect_opretry_run");
+    end_opretry_fn_ = runtime_module_->required<decltype(end_opretry_fn_)>("simpler_end_opretry");
+    opretry_enabled_ = true;
+}
+
+void ChipWorker::end_opretry() noexcept {
+    if (!opretry_enabled_) return;
+    // Terminal teardown resumes the original fatal-error policy, even if STOP
+    // was rejected or its parent deadline expired before a device call returned.
+    end_opretry_fn_(device_ctx_);
+    opretry_enabled_ = false;
+}
+
+bool ChipWorker::poll_opretry_wait(const ChipWorkerNativeRun &run) {
+    void *storage = nullptr;
+    NativeRunOpLease held;
+    const auto lease = acquire_native_run_op(run, NativeRunOp::WaitCompletion, &storage, nullptr, &held);
+    if (lease == NativeRunLease::AlreadyComplete) return true;
+    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "poll_opretry_wait");
+    const int rc = poll_opretry_wait_fn_(device_ctx_, storage);
+    if (rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) note_native_run_completion(run.run_epoch, 0, false);
+    else if (rc == SIMPLER_NATIVE_RUN_WAIT_TIMEOUT)
+        throw std::runtime_error("native completion wait timed out " + format_native_run_identity(run));
+    else if (rc != SIMPLER_NATIVE_RUN_POLL_NOT_READY)
+        throw std::runtime_error("native completion wait failed with code " + std::to_string(rc));
+    return rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+}
+
+void ChipWorker::inspect_opretry_run(const ChipWorkerNativeRun &run) {
+    void *storage = nullptr;
+    NativeRunOpLease held;
+    const auto lease = acquire_native_run_op(run, NativeRunOp::QueryCompletion, &storage, nullptr, &held);
+    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "inspect_opretry_run");
+    const int rc = inspect_opretry_run_fn_(device_ctx_, storage);
+    if (rc != 0) throw std::runtime_error("native execution verdict failed with code " + std::to_string(rc));
+}
+
+bool ChipWorker::stop_opretry_run(const ChipWorkerNativeRun &run, int timeout_ms) {
+    void *storage = nullptr;
+    NativeRunOpLease held;
+    const auto lease = acquire_native_run_op(run, NativeRunOp::QueryCompletion, &storage, nullptr, &held);
+    if (lease != NativeRunLease::Acquired) return false;
+    const auto stop = runtime_module_->required<decltype(&simpler_stop_opretry_run)>("simpler_stop_opretry_run");
+    return stop(device_ctx_, storage, timeout_ms) == 0;
+}
+
 void ChipWorker::configure_launch_depth(unsigned depth) {
     if (initialized_) {
         throw std::runtime_error("ChipWorker::configure_launch_depth after init");
@@ -1546,6 +1602,7 @@ std::shared_ptr<NativeSubmissionState> ChipWorker::prepare_chip_submission(
 }
 
 void ChipWorker::stop_chip_run_lane_admission() noexcept {
+    end_opretry();
     if (run_lane_ != nullptr) run_lane_->stop_admission();
 }
 
@@ -1589,6 +1646,7 @@ bool ChipWorker::transfer_native_run(const ChipWorkerNativeRun &run, bool *conte
 }
 
 void ChipWorker::close_chip_run_lane(bool report_run_error) {
+    end_opretry();
     if (run_lane_ != nullptr) run_lane_->close(report_run_error);
 }
 

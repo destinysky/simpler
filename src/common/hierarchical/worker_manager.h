@@ -84,6 +84,7 @@ enum class MailboxState : int32_t {
     ACTIVATE = 11,
     PREPARE_READY = 12,
     TASK_ENDED = 13,
+    TASK_FAULTED = 14,  // Failure notification; child retains the live execution and entry.
 };
 
 enum class MailboxPreparationDisposition : int32_t {
@@ -390,6 +391,7 @@ static constexpr uint64_t CTRL_DEVICE_MEMORY_INFO = 25;
 // diagnostic run this chip child has closed, and report what it published. The
 // child writes one DfxFlushReport at CTRL_OFF_RESULT.
 static constexpr uint64_t CTRL_DFX_FLUSH = 27;
+static constexpr uint64_t CTRL_OPRETRY_STOP = 31;
 // 26 is reserved by the Python delegated-region control. It carries the DRCT
 // envelope on control_payload at every hop of the recursive single-owner
 // region protocol, so no C++ endpoint method claims it.
@@ -513,6 +515,7 @@ enum class WorkerProgressKind : int32_t {
     ACCEPTED = 1,
     COMPLETED = 2,
     ENDED = 3,
+    FAULTED = 4,
 };
 
 struct WorkerEndpointProgress {
@@ -786,6 +789,8 @@ private:
         bool staged_reported{false};
         bool accepted_reported{false};
         bool ended_reported{false};
+        // Fault notification or STOP has reserved this entry for opretry.
+        bool opretry_claimed{false};
         bool activation_requested{false};
         bool activation_published{false};
         // The disposition this run was last reported with. A staged run may be
@@ -909,6 +914,9 @@ public:
      */
     bool authorize_staged_launch(RunId run_id);
     void progress();
+    void set_on_fault(std::function<void(WorkerDispatch, WorkerCompletion)> callback) {
+        on_fault_ = std::move(callback);
+    }
 
     // The active lane and staged-successor lane are intentionally distinct.
     // A staged successor must not make a second task from the active run
@@ -1058,6 +1066,7 @@ private:
     Ring *ring_{nullptr};
     std::unique_ptr<WorkerEndpoint> endpoint_;
     std::function<void(WorkerCompletion)> on_complete_;
+    std::function<void(WorkerDispatch, WorkerCompletion)> on_fault_;
     std::function<void(WorkerDispatch)> on_accept_;
     // A run's dispatch was staged at its child. Non-throwing by contract, like
     // the two above: it runs on the progress driver.
@@ -1168,6 +1177,7 @@ public:
         const OnCompleteFn &on_ended = {}, const std::function<bool(RunId)> &observation_demand = {},
         const std::function<bool(RunId)> &activation_permission = {}
     );
+    void set_on_fault(const std::function<void(WorkerDispatch, WorkerCompletion)> &callback);
     void stop_workers();
     void stop();
     void progress();

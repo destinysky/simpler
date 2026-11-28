@@ -929,6 +929,10 @@ void WorkerThread::fail_submission(const WorkerDispatch &dispatch, const std::st
 
 void WorkerThread::finish_progress_dispatch(const WorkerEndpointProgress &progress) {
     const WorkerDispatch &dispatch = progress.dispatch;
+    if (progress.kind == WorkerProgressKind::FAULTED) {
+        if (on_fault_) on_fault_(dispatch, progress.completion);
+        return;
+    }
     if (progress.kind == WorkerProgressKind::FRAME_STAGED) {
         // The endpoint already owns the prepared frame. This cursor-only event
         // keeps the progress poll moving; acceptance, completion, and inflight
@@ -1478,6 +1482,20 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
             return true;
         }
 
+        if (state == MailboxState::TASK_FAULTED) {
+            if (!entry_identity_matches(record, entry)) {
+                poison_progress("stale run-state entry identity at opretry fault");
+                break;
+            }
+            if (!record.opretry_claimed) {
+                record.opretry_claimed = true;
+                progress.kind = WorkerProgressKind::FAULTED;
+                progress.dispatch = record.dispatch;
+                progress.completion = terminal_completion(record, entry, MailboxState::TASK_FAILED);
+                return true;
+            }
+            continue;
+        }
         if (state == MailboxState::FRAME_STAGED) {
             if (!entry_identity_matches(record, entry)) {
                 poison_progress("stale run-state entry identity at endpoint staging");
@@ -1536,6 +1554,12 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
             return true;
         }
 
+        if (state == MailboxState::TASK_FAILED && record.opretry_claimed && !record.ended_reported) {
+            // Failed stop does not transfer live storage; the device owner exits first.
+            poison_progress("opretry attempt awaits terminal owner cleanup");
+            preserve_terminal_results_on_exit_ = true;
+            break;
+        }
         if (state == MailboxState::TASK_DONE || state == MailboxState::TASK_FAILED) {
             if (!entry_identity_matches(record, entry)) {
                 poison_progress("stale run-state entry identity at terminal completion");
@@ -1732,6 +1756,11 @@ void WorkerManager::start(
     }
     next_level_endpoint_entries_.clear();
     make_sub_threads(sub_entries_, sub_threads_);
+}
+
+void WorkerManager::set_on_fault(const std::function<void(WorkerDispatch, WorkerCompletion)> &callback) {
+    for (auto &worker : next_level_threads_)
+        worker->set_on_fault(callback);
 }
 
 void WorkerManager::stop_workers() {
@@ -2086,6 +2115,12 @@ std::vector<uint8_t> LocalMailboxEndpoint::control_payload(
         }
     } else {
         require_control_admission(retiring);
+        if (sub_cmd == CTRL_OPRETRY_STOP) {
+            // STOP claims every retained entry before a fast child can finish it.
+            std::lock_guard<std::mutex> lock(progress_mu_);
+            for (auto &entry : entries_)
+                if (entry.occupied) entry.opretry_claimed = true;
+        }
         auto staging = std::make_shared<PosixShmHolder>(make_shm_name(), payload_size);
         std::memcpy(staging->addr(), payload, payload_size);
         // Build the record before publication. It owns both the request identity and shm name.

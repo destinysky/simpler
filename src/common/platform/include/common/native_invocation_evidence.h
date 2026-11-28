@@ -16,6 +16,7 @@
 #include <limits>
 #include <type_traits>
 #include "common/run_terminal_accumulator.h"
+#include "common/opretry_control.h"
 
 // Owned by the prepared execution, outside every replayed upload/reset range.
 // Access is single-writer: entry initializer, then the last callback, then an
@@ -97,6 +98,8 @@ private:
 struct NativeInvocationResultStorage {
     DeviceRunResultRegion result{};
     alignas(64) NativeInvocationEvidence evidence{};
+    // Coherent A5 opretry alone initializes this control; evidence is preserved.
+    OpRetryControl opretry{};
 };
 static_assert(std::is_standard_layout_v<NativeInvocationEvidence>);
 static_assert(std::is_trivially_copyable_v<NativeInvocationEvidence>);

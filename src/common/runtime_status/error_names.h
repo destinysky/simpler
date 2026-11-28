@@ -58,6 +58,10 @@ static inline const char *error_name(int32_t code) {
         return "SCOPE_TASKS_OVERFLOW";
     case SIMPLER_ERROR_TENSORMAP_OVERFLOW:
         return "TENSORMAP_OVERFLOW";
+#ifdef SIMPLER_ERROR_OPRETRY_STOP
+    case SIMPLER_ERROR_OPRETRY_STOP:
+        return "OPRETRY_STOP";
+#endif
     case SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED:
         return "SUBMIT_CAPACITY_EXCEEDED";
     case SIMPLER_ERROR_SCHEDULER_TIMEOUT:
@@ -127,6 +131,10 @@ static inline const char *error_desc(int32_t code) {
                "first and latch SCOPE_DEADLOCK or FLOW_CONTROL_DEADLOCK)";
     case SIMPLER_ERROR_TENSORMAP_OVERFLOW:
         return "the tensormap could not reserve the entries required to register another task's outputs";
+#ifdef SIMPLER_ERROR_OPRETRY_STOP
+    case SIMPLER_ERROR_OPRETRY_STOP:
+        return "the opretry coordinator requested this execution attempt to stop";
+#endif
     case SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED:
         return "a submission needed more of a fixed capacity than the run has: task slots, heap "
                "bytes, the compact argument pools, or the Definition cache";
@@ -196,6 +204,10 @@ static inline const char *error_hint(int32_t code) {
     case SIMPLER_ERROR_TENSORMAP_OVERFLOW:
         return "follow the preceding resource diagnostic: in HBG increase CHIP_TENSORMAP_POOL_SIZE "
                "or shrink the graph; in a reclaiming runtime also inspect entry-reclaim progress";
+#ifdef SIMPLER_ERROR_OPRETRY_STOP
+    case SIMPLER_ERROR_OPRETRY_STOP:
+        return "keep the original failing member fault; this member is stopping for the same attempt";
+#endif
     case SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED:
         return "read the preceding line for which capacity ran out. Task slots are a run-time knob: "
                "raise runtime_env.ring_task_window. The Definition cache is not -- GRAPH_MAX_DEFINITIONS "

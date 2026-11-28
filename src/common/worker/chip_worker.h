@@ -631,6 +631,13 @@ public:
      * resolved to against the backend's contract.
      */
     void configure_launch_depth(unsigned depth);
+    void enable_opretry();
+    void end_opretry() noexcept;
+    bool poll_opretry_wait(const ChipWorkerNativeRun &run);
+    void inspect_opretry_run(const ChipWorkerNativeRun &run);
+    bool freeze_opretry(uint64_t dispatch_id);
+    bool opretry_enabled() const { return opretry_enabled_; }
+    bool stop_opretry_run(const ChipWorkerNativeRun &run, int timeout_ms);
 
     /// Opaque host native-run storage address for every slot the contract
     /// asked for. Two slots hold distinct storage; tests read this to prove
@@ -755,6 +762,10 @@ private:
     void release_standalone_ccu_fence() noexcept;
     void require_comm_reclamation_safe() const;
 
+    bool opretry_enabled_{false};
+    decltype(&simpler_end_opretry) end_opretry_fn_{nullptr};
+    decltype(&simpler_poll_opretry_wait) poll_opretry_wait_fn_{nullptr};
+    decltype(&simpler_inspect_opretry_run) inspect_opretry_run_fn_{nullptr};
     std::shared_ptr<RuntimeModule> runtime_module_;
     CreateDeviceContextFn create_device_context_fn_ = nullptr;
     DestroyDeviceContextFn destroy_device_context_fn_ = nullptr;

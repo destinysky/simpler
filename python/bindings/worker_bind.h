@@ -687,6 +687,7 @@ inline void bind_worker(nb::module_ &m) {
         // Python lifecycle admission and init-owner affinity are enforced by
         // Worker before native init/close. Both release the GIL: close may wait
         // for outbound credit supplied by a Python transport progress thread.
+        .def("configure_opretry", &Worker::configure_opretry, nb::arg("timeout_s"))
         .def("init", &Worker::init, nb::call_guard<nb::gil_scoped_release>(), "Start the Scheduler thread.")
         .def("close", &Worker::close, nb::call_guard<nb::gil_scoped_release>(), "Stop the Scheduler thread.")
 
@@ -1132,6 +1133,7 @@ inline void bind_worker(nb::module_ &m) {
     mailbox_states["FRAME_STAGED"] = static_cast<int32_t>(MailboxState::FRAME_STAGED);
     mailbox_states["TASK_LAUNCHED"] = static_cast<int32_t>(MailboxState::TASK_LAUNCHED);
     mailbox_states["TASK_ENDED"] = static_cast<int32_t>(MailboxState::TASK_ENDED);
+    mailbox_states["TASK_FAULTED"] = static_cast<int32_t>(MailboxState::TASK_FAULTED);
     mailbox_states["TASK_FAILED"] = static_cast<int32_t>(MailboxState::TASK_FAILED);
     mailbox_states["ACTIVATE"] = static_cast<int32_t>(MailboxState::ACTIVATE);
     mailbox_states["PREPARE_READY"] = static_cast<int32_t>(MailboxState::PREPARE_READY);

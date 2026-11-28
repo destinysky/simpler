@@ -134,6 +134,8 @@ public:
         // Test seam for a group arriving after the group phase observed an
         // empty queue but before this pass starts claiming singles.
         std::function<void()> after_group_phase_cb;
+        bool opretry_enabled{false};
+        double opretry_timeout_s{0};
     };
 
     void start(const Config &cfg);
@@ -150,6 +152,9 @@ public:
 
     // Called by WorkerManager after endpoint progress reaches a terminal outcome.
     void worker_done(WorkerCompletion completion);
+    void worker_fault(const WorkerCompletion &completion);
+    void note_opretry_dispatch(const WorkerDispatch &dispatch);
+    bool opretry_frozen() const { return opretry_frozen_.load(std::memory_order_acquire); }
 
     // Called by Orchestrator after it pushes a newly-ready root task. ReadyQueue
     // has its own condition variable, but the Scheduler waits on completion_cv_.
@@ -200,11 +205,18 @@ private:
     // needs a lock the two paths do not currently share.
     std::optional<ReservationStallEpisode> reservation_stall_episode_;
 
+    std::atomic<bool> opretry_frozen_{false};
+    std::atomic<bool> opretry_give_up_{false};
+    TaskSlot opretry_task_{INVALID_SLOT};
+    std::optional<WorkerCompletion> opretry_completion_;
+    std::thread opretry_thread_;
+    void coordinate_opretry_stop(std::string original_error, std::chrono::steady_clock::time_point deadline);
     void run();
     void on_task_complete(const WorkerCompletion &completion);
     void poison_task(TaskSlot slot, const std::string &root_message);
 
     void try_consume(TaskSlot slot);
+    void fail_ready_tasks_on_opretry_give_up();
     void dispatch_ready(bool scan_preparable);
     void dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared);
     void dispatch_preparable_next_level_singles();

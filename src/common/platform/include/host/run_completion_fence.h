@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "native_run_execution.h"
+#include "nonblocking_wait.h"
 #include "runtime_c_api.h"
 #include "common/host_span.h"
 #include "common/strace.h"
@@ -296,6 +297,24 @@ public:
             target.complete = true;
         }
         return 0;
+    }
+
+    // Nonblocking counterpart of wait(): the same AICPU-first, per-event budgets.
+    int poll_wait(const NativeRunIdentity &identity, int timeout_ms, NonblockingWait &wait) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+        if (!owns(identity) || !fully_fenced()) return PTO_RUNTIME_ERR_INTERNAL;
+        if (first_error() != 0) return first_error();
+        for (StreamRole role : {StreamRole::Aicpu, StreamRole::Aicore}) {
+            Boundary &target = boundary(role);
+            if (target.complete) continue;
+            const int rc = wait.poll(target.event, timeout_ms, &target.complete, [&](bool *complete) {
+                return ops_.query(target.event, complete);
+            });
+            if (rc != 0) return rc;
+            if (!target.complete) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+        }
+        return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
     }
 
     /**

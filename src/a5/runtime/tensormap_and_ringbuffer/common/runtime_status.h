@@ -40,6 +40,8 @@
 #define SIMPLER_ERROR_TENSORMAP_OVERFLOW 11        // tensormap entry pool wedged (last_task_alive not advancing)
 #define SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED 12  // Not raised here; the number stays reserved across runtimes
 
+#define SIMPLER_ERROR_OPRETRY_STOP 13
+
 // Scheduler errors (100+): detected in scheduler threads
 #define SIMPLER_ERROR_SCHEDULER_TIMEOUT 100
 #define SIMPLER_ERROR_ASYNC_COMPLETION_INVALID 101

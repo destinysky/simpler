@@ -17,6 +17,7 @@
 #include <memory>
 #include <functional>
 #include <utility>
+#include <string>
 
 #include "../task_interface/call_config.h"
 #include "../task_interface/task_args.h"
@@ -41,6 +42,7 @@ public:
     ChipRun() = default;
 
     bool done();
+    bool poll_wait();
     bool retire_framework(bool wait_for_own_completion, Deadline deadline = Deadline::max());
     bool framework_transferred() const;
     bool wait_until(Deadline deadline);
@@ -51,6 +53,8 @@ public:
     void finalize_after_last_use();
 
     bool launched() const;
+    void hold_opretry_fault(const std::string &message);
+    bool stop_opretry(int timeout_ms);
     // Physical END awaiting result observation, distinct from cached TERMINAL.
     bool execution_ended() const;
 
@@ -106,6 +110,7 @@ public:
     );
 
     void drain();
+    bool freeze_opretry(uint64_t dispatch_id);
 
     /**
      * Stop admitting runs, and finish every run that has not yet launched

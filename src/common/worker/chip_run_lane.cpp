@@ -377,6 +377,7 @@ struct ChipRunLaneState {
     }
 
     void poison_with(const std::shared_ptr<ChipRunState> &run, std::exception_ptr error) {
+        if (worker->opretry_enabled()) opretry_frozen = true;
         if (run->poison_error == nullptr) run->poison_error = error;
         if (poison == nullptr) poison = error;
     }
@@ -501,6 +502,7 @@ struct ChipRunLaneState {
         completed.push_back(run);
         release_device_spans(run, true);
         run->phase = ChipRunState::Phase::ENDED;
+        if (worker->opretry_enabled()) last_proved_dispatch_id = run->dispatch_id;
         const auto it = std::find(fifo.begin(), fifo.end(), run);
         if (it != fifo.end()) fifo.erase(it);
     }
@@ -614,12 +616,13 @@ struct ChipRunLaneState {
 
     void fail_launch(const std::shared_ptr<ChipRunState> &run) noexcept {
         run->error = std::current_exception();
-        if (run->owner == ChipRunOwner::FrameworkObserver) poison_with(run, run->error);
+        if (worker->opretry_enabled()) opretry_frozen = true;
+        else if (run->owner == ChipRunOwner::FrameworkObserver) poison_with(run, run->error);
         else finish(run);
     }
 
     void launch_front() noexcept {
-        if (admission_stopped) return;
+        if (admission_stopped || opretry_frozen) return;
         const auto run = execution_at(0);
         if (!run || run->owner == ChipRunOwner::Caller) return;
         if (run->owner == ChipRunOwner::FrameworkObserver && run->error != nullptr) return;
@@ -664,9 +667,13 @@ struct ChipRunLaneState {
         // Read before the attempt, so a release landing between the two cannot
         // be missed by a waiter that parks on it.
         const uint64_t generation_before = credit_generation();
+        const auto previous_launch = last_launch_attempt_dispatch_id;
+        // Count the attempt before entering the backend: a thrown launch may be Partial.
+        if (worker->opretry_enabled()) last_launch_attempt_dispatch_id = run->dispatch_id;
         try {
             if (worker->launch_native_run(run->native_run, run->caller_stream) ==
                 ChipWorker::NativeLaunch::DiagnosticCreditFull) {
+                if (worker->opretry_enabled()) last_launch_attempt_dispatch_id = previous_launch;
                 note_credit_blocked(run, generation_before, /*at_front=*/true);
                 return;
             }
@@ -878,7 +885,7 @@ struct ChipRunLaneState {
      * error remains primary if finalization also fails.
      */
     void launch_ready_prefix() noexcept {
-        if (admission_stopped) return;
+        if (admission_stopped || opretry_frozen) return;
         launch_front();
         if (poison != nullptr) return;
         size_t launched = launched_count();
@@ -889,17 +896,21 @@ struct ChipRunLaneState {
             if (!permits_joined_launch(*predecessor, *successor)) return;
             bool joined = false;
             const uint64_t generation_before = credit_generation();
+            const auto previous_launch = last_launch_attempt_dispatch_id;
+            if (worker->opretry_enabled()) last_launch_attempt_dispatch_id = successor->dispatch_id;
             try {
                 joined = worker->launch_native_run_joined(
                     successor->native_run, predecessor->native_run, successor->caller_stream
                 );
             } catch (...) {
                 successor->error = std::current_exception();
-                if (successor->owner == ChipRunOwner::FrameworkObserver) poison_with(successor, successor->error);
+                if (worker->opretry_enabled()) opretry_frozen = true;
+                else if (successor->owner == ChipRunOwner::FrameworkObserver) poison_with(successor, successor->error);
                 else finish(successor, successor->error);
                 return;
             }
             if (!joined) {
+                if (worker->opretry_enabled()) last_launch_attempt_dispatch_id = previous_launch;
                 // A non-diagnostic pair's reasons cannot change while the run
                 // ahead executes, so the decline is remembered and the backend
                 // is not asked again. A diagnostic pair's can: the pre-check
@@ -986,6 +997,7 @@ struct ChipRunLaneState {
             std::rethrow_exception(target->error);
         if (target->phase == ChipRunState::Phase::TERMINAL || target->phase == ChipRunState::Phase::ENDED) return true;
         if (retention_fenced) return false;
+        if (opretry_frozen && target->error != nullptr) std::rethrow_exception(target->error);
         worker->validate_execution_context();
         const auto front = execution_at(0);
         if (!front) throw std::runtime_error("chip run lane lost a nonterminal execution");
@@ -1020,6 +1032,11 @@ struct ChipRunLaneState {
             if (!worker->poll_native_run(target->native_run)) return false;
         } catch (...) {
             const std::exception_ptr poll_error = std::current_exception();
+            if (worker->opretry_enabled()) {
+                target->error = poll_error;
+                opretry_frozen = true;
+                std::rethrow_exception(poll_error);
+            }
             if (target->owner == ChipRunOwner::FrameworkObserver) {
                 if (target->error == nullptr) target->error = poll_error;
                 poison_with(target, target->error);
@@ -1032,6 +1049,17 @@ struct ChipRunLaneState {
             return true;
         }
         retire_execution(target);
+        if (worker->opretry_enabled()) {
+            // Check the call-owned verdict before releasing a queued successor.
+            // Output delivery and full observation still belong to wait/finalize.
+            try {
+                worker->inspect_opretry_run(target->native_run);
+            } catch (...) {
+                target->error = std::current_exception();
+                opretry_frozen = true;
+                std::rethrow_exception(target->error);
+            }
+        }
         launch_ready_prefix();
         return true;
     }
@@ -1246,6 +1274,9 @@ struct ChipRunLaneState {
     // lane must not launch, while the runs already launched keep their own
     // outcomes and their own drains.
     bool admission_stopped{false};
+    bool opretry_frozen{false};
+    uint64_t last_launch_attempt_dispatch_id{0};
+    uint64_t last_proved_dispatch_id{0};
     bool retention_fenced{false};
 };
 
@@ -1259,6 +1290,20 @@ bool ChipRun::done() {
     std::lock_guard<std::mutex> lk(lane_->mu);
     if (run_->owner == ChipRunOwner::Caller) return run_->native_context_destroyed && run_->caller_last_use_proven;
     return lane_->progress(run_);
+}
+
+bool ChipRun::poll_wait() {
+    lane_->validate_process();
+    std::lock_guard<std::mutex> lock(lane_->mu);
+    if (run_->phase == ChipRunState::Phase::ENDED || run_->phase == ChipRunState::Phase::TERMINAL) {
+        lane_->rethrow_run_error(run_);
+        return true;
+    }
+    lane_->rethrow_run_error(run_);
+    if (!lane_->worker->poll_opretry_wait(run_->native_run)) return false;
+    lane_->retire_execution(run_);
+    // Keep result delivery at the observer; this call establishes execution END only.
+    return true;
 }
 
 bool ChipRun::retire_framework(bool wait_for_own_completion, Deadline deadline) {
@@ -1468,6 +1513,34 @@ void ChipRun::abandon() {
     run_->phase = ChipRunState::Phase::TERMINAL;
     lane_->fifo.erase(it);
     if (run_->error != nullptr) std::rethrow_exception(run_->error);
+}
+
+void ChipRun::hold_opretry_fault(const std::string &message) {
+    std::lock_guard<std::mutex> lock(lane_->mu);
+    lane_->opretry_frozen = true;
+    if (run_->error == nullptr) run_->error = std::make_exception_ptr(std::runtime_error(message));
+}
+
+bool ChipRun::stop_opretry(int timeout_ms) {
+    lane_->validate_process();
+    std::lock_guard<std::mutex> lock(lane_->mu);
+    lane_->opretry_frozen = true;
+    if (lane_->last_launch_attempt_dispatch_id > run_->dispatch_id) return false;
+    if (lane_->last_proved_dispatch_id >= run_->dispatch_id) return true;
+    if (run_->native_context_destroyed) return run_->caller_last_use_proven;
+    if (run_->native_run.run_epoch == 0) return true;  // Preparation never created a native launch owner.
+    const bool stopped = lane_->worker->stop_opretry_run(run_->native_run, timeout_ms);
+    if (stopped) lane_->last_proved_dispatch_id = run_->dispatch_id;
+    return stopped;
+}
+
+bool ChipRunLane::freeze_opretry(uint64_t dispatch_id) {
+    state_->validate_process();
+    std::lock_guard<std::mutex> lock(state_->mu);
+    state_->opretry_frozen = true;
+    // The mailbox no longer owns this run: accept only a proved or unlaunched attempt.
+    return state_->last_launch_attempt_dispatch_id <= dispatch_id &&
+           (state_->last_launch_attempt_dispatch_id < dispatch_id || state_->last_proved_dispatch_id >= dispatch_id);
 }
 
 bool ChipRun::launched() const {

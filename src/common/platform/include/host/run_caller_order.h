@@ -123,7 +123,9 @@ public:
     }
 
     // Consume only first-hand physical proof; never wait or synchronize.
-    int poll_discharge(const NativeRunIdentity &id, bool boundaries_complete) {
+    int poll_discharge(
+        const NativeRunIdentity &id, bool boundaries_complete, NonblockingWait *wait = nullptr, int timeout_ms = 0
+    ) {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
         if (!active_) return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
@@ -133,7 +135,14 @@ public:
                 consumed_ = true;
             } else if (tail_recorded_) {
                 bool complete = false;
-                if (ops_.query(events_[Tail], &complete) != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+                const int rc = wait != nullptr ? wait->poll(
+                                                     events_[Tail], timeout_ms, &complete,
+                                                     [&](bool *done) {
+                                                         return ops_.query(events_[Tail], done);
+                                                     }
+                                                 ) :
+                                                 ops_.query(events_[Tail], &complete);
+                if (rc != 0) return wait != nullptr ? rc : SIMPLER_NATIVE_RUN_POLL_ERROR;
                 if (!complete) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
                 consumed_ = true;
             } else {

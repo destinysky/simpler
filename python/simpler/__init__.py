@@ -34,9 +34,11 @@ from ._log import (
     get_current_config,
     get_logger,
 )
+from .opretry import OpRetryConfig
 from .workspace_config import CcuConfig, RdmaConfig, SdmaConfig, UrmaConfig
 
 __all__ = [
+    "OpRetryConfig",
     "CcuConfig",
     "RdmaConfig",
     "SdmaConfig",

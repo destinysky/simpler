@@ -18,6 +18,7 @@
  */
 
 #include "runtime_core.h"
+#include "opretry.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -149,7 +150,10 @@ static bool wait_for_tensor_ready(
             SPIN_WAIT_HINT();
             if ((++spin_count & 1023) == 0) {
                 // A fatal latched elsewhere breaks this wait; cold path only.
-                if (orch.sm_header->orch_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE) {
+                if (orch.sm_header->orch_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE ||
+                    (rt->opretry_control != 0 &&
+                     (opretry_checkpoint(rt) ||
+                      orch.sm_header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE))) {
                     failed = true;
                     return;
                 }
@@ -183,7 +187,10 @@ static bool wait_for_tensor_ready(
             SPIN_WAIT_HINT();
             if ((++spin_count & 1023) == 0) {
                 // A fatal latched elsewhere breaks this wait; cold path only.
-                if (orch.sm_header->orch_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE) {
+                if (orch.sm_header->orch_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE ||
+                    (rt->opretry_control != 0 &&
+                     (opretry_checkpoint(rt) ||
+                      orch.sm_header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE))) {
                     failed = true;
                     return;
                 }

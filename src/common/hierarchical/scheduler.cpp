@@ -10,6 +10,7 @@
  */
 
 #include "scheduler.h"
+#include "host_log.h"
 
 #include <algorithm>
 #include <optional>
@@ -108,6 +109,10 @@ void Scheduler::start(const Config &cfg) {
         throw std::invalid_argument("Scheduler::start: negative reservation stall warning interval");
     }
     cfg_ = cfg;
+    opretry_frozen_.store(false);
+    opretry_give_up_.store(false);
+    opretry_task_ = INVALID_SLOT;
+    opretry_completion_.reset();
 
     {
         // run()'s observed generation restarts at zero, so any advance here
@@ -136,6 +141,7 @@ void Scheduler::stop() {
     request_stop();
 
     if (sched_thread_.joinable()) sched_thread_.join();
+    if (opretry_thread_.joinable()) opretry_thread_.join();
 
     running_.store(false, std::memory_order_release);
 }
@@ -143,6 +149,103 @@ void Scheduler::stop() {
 // =============================================================================
 // Endpoint completion callback
 // =============================================================================
+
+void Scheduler::note_opretry_dispatch(const WorkerDispatch &dispatch) {
+    if (!cfg_.opretry_enabled) return;
+    auto &slot = *cfg_.ring->slot_state(dispatch.task_slot);
+    if (slot.opretry_dispatch_ids.empty()) slot.opretry_dispatch_ids.resize(slot.group_size());
+    slot.opretry_dispatch_ids.at(dispatch.group_index) = dispatch.dispatch_id;
+}
+
+void Scheduler::worker_fault(const WorkerCompletion &completion) {
+    if (stop_requested_.load() || opretry_frozen() || !cfg_.opretry_enabled) return;
+    auto &slot = *cfg_.ring->slot_state(completion.task_slot);
+    if (slot.worker_type != WorkerType::NEXT_LEVEL) return;
+    opretry_task_ = completion.task_slot;
+    opretry_frozen_.store(true, std::memory_order_release);
+    const auto deadline =
+        cfg_.opretry_timeout_s == 0 ?
+            std::chrono::steady_clock::time_point::max() :
+            std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                   std::chrono::duration<double>(cfg_.opretry_timeout_s)
+                                               );
+    HostLogger::get_instance().log(
+        simpler::log::LogLevel::WARN, __func__, "[OPRETRY] FAULT task_slot=%lld worker=%d: %s",
+        static_cast<long long>(completion.task_slot), completion.worker_id, completion.error_message.c_str()
+    );
+    opretry_thread_ = std::thread(&Scheduler::coordinate_opretry_stop, this, completion.error_message, deadline);
+}
+
+void Scheduler::coordinate_opretry_stop(std::string original_error, std::chrono::steady_clock::time_point deadline) {
+    std::vector<int32_t> workers;
+    std::vector<uint64_t> dispatches;
+    uint64_t run_id;
+    {
+        std::lock_guard<std::mutex> lock(loop_mu_);
+        const auto &slot = *cfg_.ring->slot_state(opretry_task_);
+        workers = slot.target_worker_ids;
+        dispatches = slot.opretry_dispatch_ids;
+        run_id = slot.run_id;
+    }
+    std::vector<std::string> errors(workers.size());
+    std::vector<std::thread> controls;
+    try {
+        for (size_t i = 0; i < workers.size(); ++i) {
+            controls.emplace_back([&, i] {
+                try {
+                    const bool bounded = deadline != std::chrono::steady_clock::time_point::max();
+                    const auto left =
+                        bounded ? std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count() :
+                                  -1.0;
+                    if (bounded && left <= 0) throw std::runtime_error("opretry STOP deadline expired");
+                    if (i >= dispatches.size() || dispatches[i] == 0)
+                        throw std::runtime_error("opretry STOP member has no dispatch identity");
+                    const uint64_t packet[] = {
+                        run_id, dispatches[i], static_cast<uint64_t>(opretry_task_),
+                        bounded ? std::max<uint64_t>(1, static_cast<uint64_t>(left * 1000)) : 0
+                    };
+                    cfg_.manager->control_payload(
+                        WorkerType::NEXT_LEVEL, workers[i], CTRL_OPRETRY_STOP, packet, sizeof(packet), left
+                    );
+                } catch (const std::exception &error) {
+                    errors[i] = error.what();
+                }
+            });
+        }
+    } catch (const std::exception &error) {
+        original_error += std::string("; STOP launch: ") + error.what();
+    }
+    for (auto &control : controls)
+        control.join();
+    const bool stopped = controls.size() == workers.size() && !workers.empty() &&
+                         std::all_of(
+                             errors.begin(), errors.end(),
+                             [](const auto &error) {
+                                 return error.empty();
+                             }
+                         ) &&
+                         std::chrono::steady_clock::now() < deadline;
+    if (!stopped) {
+        for (size_t i = 0; i < errors.size(); ++i)
+            if (!errors[i].empty())
+                HostLogger::get_instance().log(
+                    simpler::log::LogLevel::ERROR, __func__, "[OPRETRY] STOP_FAILED worker=%d: %s", workers[i],
+                    errors[i].c_str()
+                );
+        {
+            std::lock_guard<std::mutex> lock(loop_mu_);
+            // The run error precedes release of its held completion.
+            cfg_.on_task_failed_cb(opretry_task_, original_error);
+            opretry_give_up_.store(true, std::memory_order_release);
+        }
+        cfg_.manager->stop_workers();
+    }
+    HostLogger::get_instance().log(
+        simpler::log::LogLevel::WARN, __func__, "[OPRETRY] GROUP_STOP_%s task_slot=%lld",
+        stopped ? "SUCCEEDED" : "FAILED", static_cast<long long>(opretry_task_)
+    );
+    notify_ready();
+}
 
 void Scheduler::worker_done(WorkerCompletion completion) {
     TaskSlotState &s = *cfg_.ring->slot_state(completion.task_slot);
@@ -152,7 +255,9 @@ void Scheduler::worker_done(WorkerCompletion completion) {
     if (completion.admissible_run_resource_sets != 0 && cfg_.note_endpoint_capacity_cb) {
         cfg_.note_endpoint_capacity_cb(completion.worker_id, completion.admissible_run_resource_sets);
     }
-    bool failure_reported = is_failure(completion.outcome);
+    if (cfg_.opretry_enabled && is_failure(completion.outcome)) worker_fault(completion);
+    bool failure_reported = is_failure(completion.outcome) &&
+                            !(opretry_frozen() && completion.task_slot == opretry_task_ && !opretry_give_up_.load());
     if (failure_reported && cfg_.on_task_failed_cb) {
         cfg_.on_task_failed_cb(completion.task_slot, completion.error_message);
     }
@@ -237,7 +342,8 @@ void Scheduler::worker_done(WorkerCompletion completion) {
         completion = std::move(terminal);
     }
 
-    if (!failure_reported && is_failure(completion.outcome) && cfg_.on_task_failed_cb) {
+    if (!failure_reported && is_failure(completion.outcome) && cfg_.on_task_failed_cb &&
+        !(opretry_frozen() && completion.task_slot == opretry_task_ && !opretry_give_up_.load())) {
         cfg_.on_task_failed_cb(completion.task_slot, completion.error_message);
     }
 
@@ -304,6 +410,11 @@ void Scheduler::run() {
         std::lock_guard<std::mutex> loop_lk(loop_mu_);
 
         cfg_.manager->progress();
+        if ((stop_requested_.load() || opretry_give_up_.load()) && opretry_completion_) {
+            auto completion = std::move(*opretry_completion_);
+            opretry_completion_.reset();
+            on_task_complete(completion);
+        }
 
         // Phase 1: drain completions
         [[maybe_unused]] uint64_t drained = 0;
@@ -325,7 +436,9 @@ void Scheduler::run() {
 
         // Phase 2: dispatch ready tasks. Once teardown publishes stop, the
         // existing endpoint-owned work drains but no new slot enters a worker.
-        if (!stop_requested_.load(std::memory_order_acquire)) dispatch_ready(wake_advanced || drained != 0);
+        if (cfg_.opretry_enabled && opretry_give_up_.load(std::memory_order_acquire))
+            fail_ready_tasks_on_opretry_give_up();
+        else if (!stop_requested_.load(std::memory_order_acquire)) dispatch_ready(wake_advanced || drained != 0);
 
 #if SIMPLER_HOST_STRACE
         const uint64_t dispatched = dispatched_total_.load(std::memory_order_relaxed) - dispatched_before;
@@ -371,6 +484,11 @@ void Scheduler::run() {
 // =============================================================================
 
 void Scheduler::on_task_complete(const WorkerCompletion &completion) {
+    if (opretry_frozen() && completion.task_slot == opretry_task_ && !stop_requested_.load() &&
+        !opretry_give_up_.load()) {
+        opretry_completion_ = completion;
+        return;
+    }
     TaskSlot slot = completion.task_slot;
     TaskSlotState &s = *cfg_.ring->slot_state(slot);
     bool failed = is_failure(completion.outcome);
@@ -468,6 +586,26 @@ void Scheduler::try_consume(TaskSlot slot) {
     }
 }
 
+void Scheduler::fail_ready_tasks_on_opretry_give_up() {
+    // GIVE_UP stops all endpoints; queued roots still owe normal failure propagation.
+    const auto fail = [this](TaskSlot slot) {
+        auto &task = *cfg_.ring->slot_state(slot);
+        if (task.state.load(std::memory_order_acquire) != TaskState::READY) return;
+        const std::string message = "opretry gave up before task dispatch";
+        if (cfg_.on_task_failed_cb) cfg_.on_task_failed_cb(slot, message);
+        poison_task(slot, message);
+    };
+    TaskSlot slot;
+    while (cfg_.ready_next_level_queues->try_pop_group(slot))
+        fail(slot);
+    for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
+        while (cfg_.ready_next_level_queues->try_pop_single(worker_id, slot))
+            fail(slot);
+    }
+    while (cfg_.ready_sub_queue->try_pop(slot))
+        fail(slot);
+}
+
 // =============================================================================
 // Dispatch — delegates to WorkerManager
 // =============================================================================
@@ -479,6 +617,7 @@ void Scheduler::try_consume(TaskSlot slot) {
 // call, under the same non-throwing completion-callback contract as ordinary
 // endpoint completion.
 void Scheduler::dispatch_ready(bool scan_preparable) {
+    if (opretry_frozen()) return;
     dispatch_round_count_.fetch_add(1, std::memory_order_relaxed);
     std::optional<RunId> run_snapshot;
     if (cfg_.active_run_cb) {
@@ -508,6 +647,7 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
     // iteration. Completions are included because they can make dependent
     // tasks READY while this thread drains the completion queue.
     if (scan_preparable) dispatch_preparable_next_level_singles();
+    if (cfg_.opretry_enabled && opretry_frozen()) return;
 
     // After staging, so a run staged in this very round can be authorized in
     // it rather than waiting for the next wake. Authorization does not move the
@@ -567,6 +707,7 @@ void Scheduler::stage_preparable_run(RunId run_id) {
     }
 
     for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
+        if (cfg_.opretry_enabled && opretry_frozen()) return;
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
         if (worker == nullptr || !worker->can_stage()) continue;
         if (cfg_.ready_next_level_queues->single_empty(worker_id, run_id)) continue;
@@ -591,6 +732,7 @@ void Scheduler::stage_preparable_run(RunId run_id) {
 }
 
 void Scheduler::dispatch_sub_ready(const std::optional<RunId> &run_snapshot) {
+    if (cfg_.opretry_enabled && opretry_frozen()) return;
     TaskSlot slot;
     while (run_snapshot ? cfg_.ready_sub_queue->try_pop(*run_snapshot, slot) : cfg_.ready_sub_queue->try_pop(slot)) {
         TaskSlotState &s = *cfg_.ring->slot_state(slot);
@@ -655,6 +797,7 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
     TaskSlot slot;
     while (run_snapshot ? cfg_.ready_next_level_queues->try_front_group(*run_snapshot, slot) :
                           cfg_.ready_next_level_queues->try_front_group(slot)) {
+        if (cfg_.opretry_enabled && opretry_frozen()) return {};
         TaskSlotState &s = *cfg_.ring->slot_state(slot);
         if (s.state.load(std::memory_order_acquire) != TaskState::READY) {
             TaskSlot stale;
@@ -744,6 +887,7 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
             commit_group_vectors_locked(s, prepared);
             reset_group_state_locked(s, GroupMemberState::RUNNING);
         }
+        // A claimed group publishes every member; freeze gates the next TaskSlot.
         for (int32_t i = 0; i < group_size; ++i) {
             dispatch_claimed(workers[static_cast<size_t>(i)], WorkerDispatch{slot, i}, /*prepared=*/false);
         }
@@ -790,6 +934,7 @@ bool Scheduler::dispatch_next_level_singles(
     bool verify_group_barrier
 ) {
     for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
+        if (cfg_.opretry_enabled && opretry_frozen()) return false;
         if (reserved_worker_ids.find(worker_id) != reserved_worker_ids.end()) continue;
 
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);

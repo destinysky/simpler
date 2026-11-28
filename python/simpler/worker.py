@@ -288,6 +288,7 @@ from .global_comm_domain import (
 from .host_ddr import HostMappingRegistry
 from .host_ddr_l3 import ChildHostMappings, ParentHostMappings
 from .mpi_direct_topology import MpiDirectExecutorSpec, MpiDirectTopology
+from .opretry import OpRetryConfig
 from .orchestrator import (
     Orchestrator,
     _callback_frame_for,
@@ -498,6 +499,7 @@ _TASK_FAILED = 10
 _ACTIVATE = 11
 _PREPARE_READY = 12
 _TASK_ENDED = 13
+_TASK_FAULTED = 14
 
 
 def _assert_mailbox_wire_constants() -> None:
@@ -523,6 +525,7 @@ def _assert_mailbox_wire_constants() -> None:
         "FRAME_STAGED": _FRAME_STAGED,
         "TASK_LAUNCHED": _TASK_LAUNCHED,
         "TASK_ENDED": _TASK_ENDED,
+        "TASK_FAULTED": _TASK_FAULTED,
         "TASK_FAILED": _TASK_FAILED,
         "ACTIVATE": _ACTIVATE,
         "PREPARE_READY": _PREPARE_READY,
@@ -933,6 +936,9 @@ _CCU_DOMAIN_REQUEST = struct.Struct("<QQI32si")
 _CCU_CONFIRM_PRODUCERS_STOPPED = 11
 _CCU_STOP_MISSIONS = 12
 _CTRL_BUFFER_EXPORT = 30
+# Mirrors worker_manager.h::CTRL_OPRETRY_STOP; the existing control frame carries the request.
+_CTRL_OPRETRY_STOP = 31
+_OPRETRY_STOP_REQUEST = struct.Struct("QQQQ")
 _CTRL_OP_NAMES[_CTRL_DFX_FLUSH] = "flush_diagnostics"
 # The native flush wait takes a millisecond count in a C `int`. The wire field
 # is 64-bit, so a malformed frame is clamped here rather than left to fail
@@ -3595,6 +3601,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     *,
     chip_platform: str,
     chip_runtime: str = "",
+    opretry_enabled: bool = False,
     on_task_done_success=None,
     prepared: set[int] | None = None,
     granted_sets: int = 1,
@@ -4104,8 +4111,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             ccu_binding: Any = None
             ccu_started: bool = False
             native_activated: bool = False
+            fault_published: bool = False
 
         staged_runs: dict[int, _StagedRun] = {}
+        opretry_stopping = False
         terminal_staged_runs: list[_StagedRun] = []
 
         def task_frame_references_digest(digest: bytes) -> bool:
@@ -4115,8 +4124,43 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             return any(staged.digest == digest for staged in staged_runs.values())
 
         def fail_run(staged: _StagedRun, message: str) -> None:
-            _write_entry_error(staged.entry_buf, 1, message)
+            if not staged.fault_published:
+                _write_entry_error(staged.entry_buf, 1, message)
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_FAILED)
+
+        def publish_opretry_fault(staged: _StagedRun, message: str) -> None:
+            nonlocal opretry_stopping
+            opretry_stopping = True
+            staged.chip_run.hold_opretry_fault(message)
+            if not staged.fault_published:
+                # Fault notification retains entry ownership and keeps its text immutable.
+                _write_entry_error(staged.entry_buf, 1, message)
+                _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_FAULTED)
+                staged.fault_published = True
+
+        def handle_opretry_stop() -> tuple[int, str]:
+            nonlocal opretry_stopping
+            opretry_stopping = True
+            request, payload, size = _open_ctrl_payload(buf, what="opretry STOP")
+            try:
+                if size != _OPRETRY_STOP_REQUEST.size:
+                    raise ValueError("invalid opretry STOP request size")
+                run_id, dispatch_id, task_slot, timeout_ms = _OPRETRY_STOP_REQUEST.unpack_from(payload)
+                target = None
+                for staged in staged_runs.values():
+                    if staged.identity[1] == run_id and staged.identity[4] == dispatch_id:
+                        if staged.identity[5] != task_slot:
+                            raise RuntimeError("opretry STOP task identity mismatch")
+                        publish_opretry_fault(staged, "coordinated opretry STOP")
+                        target = staged.chip_run
+                        break
+                stopped = target.stop_opretry(timeout_ms) if target is not None else cw.freeze_opretry(dispatch_id)
+                return (0, "") if stopped else (1, "opretry STOP failed or a successor already launched")
+            except Exception as error:  # noqa: BLE001
+                return 1, _format_exc("opretry STOP", error)
+            finally:
+                payload.release()
+                request.close()
 
         def release_request_frame(frame_index: int, entry_addr: int, frame_generation: int) -> None:
             """Say the payload is copied, which hands this frame back to the parent.
@@ -4347,6 +4391,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     terminal_staged_runs.append(staged)
                 code = 1
                 msg = _format_exc(f"chip_process dev={device_id}: chip run", e)
+            if code != 0 and opretry_enabled:
+                publish_opretry_fault(staged, msg)
+                return code, msg
             if import_registry.host_mappings is not None and (
                 code == 0 or (not staged.ccu_started and not staged.chip_run._owner_recovery_required)
             ):
@@ -4358,6 +4405,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     code = 1
                     msg = _format_exc(f"chip_process dev={device_id}: task completion hook", e)
             code, msg = finish_task_logging(staged.config, code, msg)
+            if code != 0 and opretry_enabled:
+                publish_opretry_fault(staged, msg)
+                return code, msg
             # rc and text first, the terminal state last: from the instant the parent observes
             # that state it is the entry's sole accessor, so everything it will read has to be
             # in place before the store that hands it over. This is the child's final access.
@@ -4476,7 +4526,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     if sub_cmd == _CTRL_UNREGISTER:
                         defer_control = defer_control or task_frame_references_digest(_read_control_digest(buf))
                     if not defer_control:
-                        code, msg = handle_control(int(sub_cmd))
+                        code, msg = (
+                            handle_opretry_stop() if sub_cmd == _CTRL_OPRETRY_STOP else handle_control(int(sub_cmd))
+                        )
                         ccu_control_requires_idle = None
                         _write_error(buf, code, msg)
                         _mailbox_store_i32(state_addr, _CONTROL_DONE)
@@ -4497,6 +4549,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                                 f"ownership unknown"
                             )
                             break
+
+                if opretry_stopping:
+                    if os.getppid() != parent_pid:
+                        break
+                    continue
 
                 new_runs: list[_StagedRun] = []
                 invalid_header: str | None = None
@@ -4558,6 +4615,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             # done() also includes cached terminal failures. Deliver
                             # those directly; a failed rollback is not physical END.
                             code, msg = publish_completed_run(staged)
+                            if code != 0 and opretry_enabled:
+                                break
                             if code != 0 and (staged.chip_run.lane_poisoned or staged.ccu_started):
                                 shutdown_message = msg
                                 stop_progress = True
@@ -4579,10 +4638,16 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             staged.ended_published = True
                     except Exception as e:  # noqa: BLE001
                         shutdown_message = _format_exc(f"chip_process dev={device_id}: chip run progress", e)
+                        if opretry_enabled:
+                            publish_opretry_fault(staged, shutdown_message)
+                            break
                         stop_progress = True
                         break
                 if stop_progress:
                     break
+
+                if opretry_stopping:
+                    continue
 
                 # Every activation above is processed before a blocking observer. The
                 # staged loop already polls this shared mailbox continuously, so a
@@ -4614,20 +4679,30 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     idle_delivery = not live_execution and not pending_activation
                     if not requested and not (staged.ended_published and (idle_delivery or pressure)):
                         continue
+                    # A stale entry cannot receive task-fault publication.
+                    if _read_run_entry_identity(staged.entry_buf) != staged.identity:
+                        shutdown_message = f"chip_process dev={device_id}: stale observation request identity"
+                        stop_progress = True
+                        break
                     try:
-                        if _read_run_entry_identity(staged.entry_buf) != staged.identity:
-                            raise RuntimeError("stale observation request identity")
                         if not staged.ended_published:
                             # An explicit wait must reach the native bounded wait even
                             # when a hung launch never reports physical END on its own.
+                            if opretry_enabled and not staged.chip_run.poll_wait():
+                                continue  # Return to mailbox control before the next wait step.
                             staged.chip_run.wait()
                         code, msg = publish_completed_run(staged)
+                        if code != 0 and opretry_enabled:
+                            break
                         if code != 0 and (staged.chip_run.lane_poisoned or staged.ccu_started):
                             shutdown_message = msg
                             stop_progress = True
                             break
                     except Exception as e:  # noqa: BLE001
                         shutdown_message = _format_exc(f"chip_process dev={device_id}: result observation", e)
+                        if opretry_enabled:
+                            publish_opretry_fault(staged, shutdown_message)
+                            break
                         stop_progress = True
                         break
                 if stop_progress:
@@ -4665,6 +4740,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             except Exception as e:  # noqa: BLE001
                 shutdown_message += "; " + _format_exc("chip run lane close", e)
             for staged in list(staged_runs.values()):
+                if staged.fault_published:
+                    fail_run(staged, shutdown_message)
+                    continue
                 # Progressing one run can retire another before its entry is visited.
                 # Launched runs retain their own outcome after the lane is drained;
                 # unlaunched runs may only have been abandoned by close.
@@ -4726,6 +4804,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     collect_across_runs: bool = False,
     pipeline_depth_request: int = 0,
     automatic_admission: bool = False,
+    opretry_enabled: bool = False,
     startup_deadline: float | None = None,
     fork_inherited: bool = True,
     expected_parent_pid: int | None = None,
@@ -4766,6 +4845,8 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             # what was granted after INIT_READY and cannot change it.
             requested_pipeline_depth=pipeline_depth_request,
         )
+        if opretry_enabled:
+            cw.enable_opretry()
         if automatic_admission:
             # After init, which is what binds the runtime and installs the
             # workspace owner this measures against, and before any run. A
@@ -4868,6 +4949,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             owner_instance_id,
             chip_platform=platform,
             chip_runtime=runtime,
+            opretry_enabled=opretry_enabled,
             prepared=prepared,
             granted_sets=granted_sets,
             chip_rank=chip_rank,
@@ -6305,6 +6387,9 @@ class Worker:
         **config,
     ) -> None:
         self.level = level
+        self._opretry = config.get("opretry")
+        if self._opretry is not None and (level != 3 or not isinstance(self._opretry, OpRetryConfig)):
+            raise ValueError("opretry requires an OpRetryConfig on a local level-3 Worker")
         self._delegated_control_path = _format_worker_path(int(level))
         self._delegated_session_fatal: BaseException | None = None
         # Rebound from the level in `init()`; the default matches the C++ table's
@@ -10256,6 +10341,11 @@ class Worker:
         closes the C++ Worker (if the scheduler started) and tears the whole
         epoch down. The readiness barriers raise on any child failure/exit/hang.
         """
+        if self._opretry is not None and (
+            self._config.get("platform") != "a5" or self._config.get("runtime") != "tensormap_and_ringbuffer"
+        ):
+            raise ValueError("opretry supports only local A5 tensormap_and_ringbuffer chip workers")
+
         if self._hierarchical_started:
             return
         if self._mpi_direct_session is not None:
@@ -10405,6 +10495,7 @@ class Worker:
                             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
                             pipeline_depth_request=chip_pipeline_depth_request,
                             automatic_admission=self._automatic_admission_requested,
+                            opretry_enabled=self._opretry is not None,
                         )
                     except BaseException as e:  # noqa: BLE001
                         import traceback as _tb  # noqa: PLC0415
@@ -10571,6 +10662,8 @@ class Worker:
             dw.add_sub_worker(_native_mailbox_addr(dw, shm), _mailbox_extent(shm), pid)
 
         # Start Scheduler + WorkerThreads (C++ threads start here, after fork)
+        if self._opretry is not None:
+            dw.configure_opretry(self._opretry.timeout_s)
         dw.init()
 
         self._orch = Orchestrator(dw.get_orchestrator(), self)

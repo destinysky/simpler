@@ -25,6 +25,7 @@
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
 #include "runtime_core.h"
+#include "opretry.h"
 #include "runtime.h"
 #include "spin_hint.h"
 
@@ -998,7 +999,14 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             static_cast<uint64_t>(scheduler_timeout_ms_override) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000);
     }
 
+    uint32_t opretry_poll_round = 0;
     while (true) {
+        if (rt_->opretry_control != 0 && ++opretry_poll_round == OPRETRY_STOP_POLL_INTERVAL) {
+            opretry_poll_round = 0;
+            if (opretry_checkpoint(rt_) &&
+                check_idle_fatal_error(thread_idx, header, runtime) == LoopAction::BREAK_LOOP)
+                break;
+        }
         if (completed_.load(std::memory_order_acquire)) {
             break;
         }
