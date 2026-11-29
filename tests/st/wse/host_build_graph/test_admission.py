@@ -79,12 +79,15 @@ def admission_artifacts(tmp_path_factory):
         (path / f"orch-{arch}.so").write_bytes(compiler.compile_orchestration("host_build_graph", str(orch)))
     # A legacy artifact is valid ELF with a kernel entry but has no family declaration.
     subprocess.run(["c++", "-shared", "-fPIC", str(source), "-o", str(path / "legacy.so")], check=True)
-    unknown = path / "unknown.cpp"
-    unknown.write_text('extern "C" const char *simpler_cpu_sim_target() { return "unknown"; }\n')
-    subprocess.run(["c++", "-shared", "-fPIC", str(source), str(unknown), "-o", str(path / "unknown.so")], check=True)
-    for arch in ("wse", "a5"):
+    for name, target in (("previous-wse", "wsesim"), ("unknown", "unknown")):
+        metadata = path / f"{name}.cpp"
+        metadata.write_text(f'extern "C" const char *simpler_cpu_sim_target() {{ return "{target}"; }}\n')
+        subprocess.run(
+            ["c++", "-shared", "-fPIC", str(source), str(metadata), "-o", str(path / f"{name}.so")], check=True
+        )
+    for arch, target in (("wse", "wsesim-v2"), ("a5", "a5sim")):
         missing = path / f"missing-{arch}.cpp"
-        missing.write_text(f'extern "C" const char *simpler_cpu_sim_target() {{ return "{arch}sim"; }}\n')
+        missing.write_text(f'extern "C" const char *simpler_cpu_sim_target() {{ return "{target}"; }}\n')
         subprocess.run(["c++", "-shared", "-fPIC", str(missing), "-o", str(path / f"missing-{arch}.so")], check=True)
     return path, marker
 
@@ -111,7 +114,10 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
             arch,
             str(path / f"orch-{arch}.so"),
             str(marker),
-            *(str(path / f"{kind}.so") for kind in (opposite, "legacy", "unknown", f"missing-{arch}", arch, arch)),
+            *(
+                str(path / f"{kind}.so")
+                for kind in (opposite, "previous-wse", "legacy", "unknown", f"missing-{arch}", arch, arch)
+            ),
         ],
         capture_output=True,
         text=True,
@@ -124,31 +130,63 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
         [-1000, ""],
         [-1000, ""],
         [-1000, ""],
+        [-1000, ""],
         [0, "called"],
         [0, "called"],
     ]
 
 
 @pytest.mark.device_count(1)
-def test_executor_rejects_missing_memory_sections_before_create(tmp_path, st_platform, monkeypatch):
+@pytest.mark.parametrize(
+    "create_name",
+    [
+        "wse_create_run_v8",
+        "wse_create_run_v7",
+        "wse_create_run_v6",
+        "wse_create_run_v5",
+        "wse_create_run_v4",
+        "wse_create_run_v3",
+        "wse_create_run_v2",
+        "wse_create_run",
+    ],
+    ids=[
+        "missing_memory_sections",
+        "core_coordinated_arrivals",
+        "untimed_physical_calendar",
+        "two_word_pe_rows",
+        "timestamp_executor",
+        "core_calendar",
+        "centralized_task_state",
+        "legacy_descriptor",
+    ],
+)
+def test_executor_rejects_incompatible_abi_before_create(tmp_path, st_platform, monkeypatch, create_name):
     from simpler.task_interface import ChipCallable, TaskArgs  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     marker = tmp_path / "create-called"
     source = tmp_path / "incomplete_executor.cpp"
+    # Supply every ancillary method for older PEs and omit one required method for the current ABI.
+    sections = "const void *wse_memory_sections(const void *, uint64_t *) { return nullptr; }\n"
+    if create_name == "wse_create_run_v8":
+        sections = ""
+    timing_param = (
+        "uint32_t, " if create_name in ("wse_create_run_v4", "wse_create_run_v7", "wse_create_run_v8") else ""
+    )
     source.write_text(
         "#include <cstddef>\n#include <cstdint>\n#include <cstdio>\n"
         'extern "C" {\n'
-        "void *wse_create_run(const void *, uint32_t, uint64_t, const void *, uint32_t, "
-        "const void *, uint32_t, char *, size_t) {\n"
+        f"void *{create_name}(const void *, uint32_t, uint64_t, const void *, uint32_t, "
+        f"const void *, uint32_t, {timing_param}char *, size_t) {{\n"
         f'  if (auto *f = std::fopen({json.dumps(str(marker))}, "w")) std::fclose(f);\n'
         "  return nullptr;\n}\n"
         "void wse_destroy_run(void *) {}\n"
         "int wse_execute_pe(void *, uint32_t) { return 0; }\n"
-        "const void *wse_run_events(const void *, uint32_t, uint64_t *count) { *count=0; return nullptr; }\n"
+        "const void *wse_run_events_v8(const void *, uint32_t, uint64_t *count) { *count=0; return nullptr; }\n"
         "uint64_t wse_completed_tasks(const void *) { return 0; }\n"
         "uint64_t wse_runtime_used(const void *, uint32_t) { return 0; }\n"
-        "uint64_t wse_control_address(const void *, uint32_t) { return 0; }\n}\n"
+        "uint64_t wse_control_address(const void *, uint32_t) { return 0; }\n"
+        f"{sections}}}\n"
     )
     compiler = KernelCompiler(st_platform)
     library = tmp_path / "incomplete_executor.so"
@@ -173,6 +211,69 @@ def test_executor_rejects_missing_memory_sections_before_create(tmp_path, st_pla
         handle = worker.register(callable_)
         with pytest.raises(RuntimeError):
             worker.run(handle, TaskArgs())
-        assert not marker.exists(), "an incomplete PE executor reached run creation"
+        assert not marker.exists(), "an incompatible PE executor reached run creation"
     finally:
         worker.close()
+
+
+def build_pe_probe(tmp_path, st_platform, source, extra_includes, *, with_swimlane=False):
+    compiler = KernelCompiler(st_platform)
+    binaries = RuntimeBuilder(st_platform).get_binaries("host_build_graph")
+    assert binaries.sim_context_path is not None
+    libraries = [binaries.aicore_path, binaries.sim_context_path]
+    if with_swimlane:
+        libraries.append(binaries.host_path)
+    probe = tmp_path / source.removesuffix(".cpp")
+    subprocess.run(
+        [
+            compiler.host_gxx.cxx_path,
+            "-std=c++17",
+            "-D__CPU_SIM",
+            *(f"-I{path}" for path in compiler.get_orchestration_include_dirs("host_build_graph")),
+            *(f"-I{_ROOT / path}" for path in extra_includes),
+            str(Path(__file__).parent / "calendar" / source),
+            *(str(path) for path in libraries),
+            *(f"-Wl,-rpath,{path.parent}" for path in libraries),
+            "-o",
+            str(probe),
+        ],
+        check=True,
+        timeout=60,
+    )
+    return probe
+
+
+def test_pe_requires_explicit_core_matching_calendar_row(tmp_path, st_platform):
+    probe = build_pe_probe(tmp_path, st_platform, "pe_admission.cpp", ["src/wse/runtime/host_build_graph/host"])
+    result = subprocess.run([str(probe)], capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "explicit_core_0 accepted",
+        "old_descriptor rejected",
+        "old_pe_calendar_version rejected",
+        "wrong_calendar_pe rejected",
+        "invalid_block_row_index rejected",
+        "truncated_pe_rows rejected",
+        "wrong_calendar_core rejected",
+        "idle_core_0_at_limit accepted",
+        "active_core_0_over_limit rejected",
+        "missing_placement rejected",
+        "synchronous_pair accepted",
+        "wrong_block_row rejected",
+        "split_sync_ticks rejected",
+    ], result.stderr
+    assert "core=0 section=block_queue" in result.stderr
+
+
+def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_platform):
+    probe = build_pe_probe(
+        tmp_path,
+        st_platform,
+        "pe_sync_wait.cpp",
+        ["src/wse/runtime/host_build_graph/pe", "src/common/platform/sim/sim_context", "src/wse/platform/sim/host"],
+        with_swimlane=True,
+    )
+    for mode in ("independent", "sync_start", "fail"):
+        output = tmp_path / mode
+        output.mkdir()
+        subprocess.run([str(probe), mode, str(output)], check=True, timeout=20)

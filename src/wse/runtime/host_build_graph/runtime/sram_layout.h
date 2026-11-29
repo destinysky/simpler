@@ -13,37 +13,45 @@
 #include "scheduler/scheduler_graph.h"
 
 namespace wse {
+// The last Block publishes completion here. For a Group, Block 0's explicitly
+// assigned Core owns the join and the optional sync-start arrival count.
+struct TaskSignal {
+    uint32_t remaining_blocks, remaining_arrivals, expected_arrivals, completed;
+};
+struct TaskDependency {
+    const TaskSignal *signal;
+};
+struct TaskRecord {
+    uint64_t ref, entry;
+    TaskSignal *signal;
+    TaskDependency *predecessors;
+    TaskRecord *next_control;
+    uint32_t blocks, has_predicate, predecessor_count;
+    SchedulerDispatchPredicate predicate;
+};
 struct Work {
-    uint64_t task;
-    uint32_t block, thread_num;
-    uint32_t thread_pes[PE_PER_CORE];
+    TaskRecord *task;
+    uint32_t block, row, thread_num, remaining_pes;
+    uint8_t abi_slots[PE_PER_CORE];
+    bool started, execute;
     uint32_t tensor_count, scalar_count;
     uint64_t tensors_offset, scalars_offset;
 };
-struct Queue {
-    uint64_t work_offset, capacity, head, tail;
+struct PeCalendar {
+    uint32_t *rows;
+    uint32_t head, size;
+    uint64_t active_row;
+    bool arrived;
 };
 struct CoreControl {
     uint32_t initialized, ready, quiet, retired;
-    uint64_t expected_tasks;
-    Queue queue;
-    uint64_t block_epoch, block_serial;
-    uint32_t active, started, finished, execute;
-};
-struct TaskRecord {
-    uint64_t entry, predecessors_offset;
-    uint32_t blocks, host_done, has_predicate, predecessor_count;
-    uint32_t remaining_blocks, completed;
-    SchedulerDispatchPredicate predicate;
-};
-struct RunControl {
-    uint64_t epoch, expected_tasks, completed;
-    uint64_t tasks_offset, core_offsets_offset;
+    uint64_t epoch, base;
+    Work *blocks;
+    PeCalendar calendars[PE_PER_CORE];
     SramAccess access;
-    uint32_t core_count, task_count, configured, go, stop;
-    int32_t init_error;
+    TaskRecord *first_control;
 };
-static_assert(std::is_standard_layout_v<RunControl> && std::is_trivially_copyable_v<RunControl>);
+static_assert(std::is_standard_layout_v<TaskSignal> && std::is_trivially_copyable_v<TaskSignal>);
 static_assert(std::is_standard_layout_v<TaskRecord> && std::is_trivially_copyable_v<TaskRecord>);
 static_assert(std::is_standard_layout_v<CoreControl> && std::is_trivially_copyable_v<CoreControl>);
 }  // namespace wse

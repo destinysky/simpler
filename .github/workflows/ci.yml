@@ -45,6 +45,7 @@ jobs:
     with:
       runs_on: '["self-hosted","cpu"]'
       setup_variant: self-cpu
+      ut_arches: ${{ needs.detect-changes.outputs.ut_arches }}
 
   st-sim-a2a3:
     needs: [detect-changes, pre-commit]
@@ -82,19 +83,23 @@ jobs:
 
   ut-a2a3:
     needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.non_code_only != 'true' && needs.detect-changes.outputs.ut_affected == 'true'
+    if: needs.detect-changes.outputs.ut_hardware_a2a3 == 'true' || needs.detect-changes.outputs.ut_sdk_a2a3 == 'true'
     uses: ./.github/workflows/_ut-npu-a2a3.yml
     with:
       runs_on: '["self-hosted","a2a3"]'
       include_cann_examples: true
+      run_hardware: ${{ needs.detect-changes.outputs.ut_hardware_a2a3 == 'true' }}
+      run_sdk: ${{ needs.detect-changes.outputs.ut_sdk_a2a3 == 'true' }}
 
   ut-a5:
     needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.ut_affected == 'true'
+    if: needs.detect-changes.outputs.ut_hardware_a5 == 'true' || needs.detect-changes.outputs.ut_sdk_a5 == 'true'
     uses: ./.github/workflows/_ut-npu-a5.yml
     with:
       runs_on: '["self-hosted","a5"]'
       include_cann_examples: true
+      run_hardware: ${{ needs.detect-changes.outputs.ut_hardware_a5 == 'true' }}
+      run_sdk: ${{ needs.detect-changes.outputs.ut_sdk_a5 == 'true' }}
 
   st-framework-a2a3:
     needs: [detect-changes, pre-commit]
@@ -119,16 +124,12 @@ jobs:
     uses: ./.github/workflows/_st-npu-a2a3.yml
     with:
       runs_on: '["self-hosted","a2a3"]'
-      include_dfx_smokes: true
 
-  # The two DeepSeek smoke cases stay manual, so the main sweep (--manual
-  # exclude) never picks them up; this job selects them with --manual only and
-  # runs on its own devices in parallel with st-onboard-a2a3, keeping their
-  # ~9 min of device time off the main sweep's critical path. Gates exactly as
-  # st-onboard-a2a3 does, per .claude/rules/ci-change-detection.md.
-  st-deepseek-onboard-a2a3:
+  # Qwen golden checks and DeepSeek smokes stay manual and run in a separate
+  # model job, parallel with st-onboard-a2a3. Both jobs use the same gates.
+  st-model-onboard-a2a3:
     needs: [detect-changes, pre-commit]
     if: needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'
-    uses: ./.github/workflows/_st-deepseek-a2a3.yml
+    uses: ./.github/workflows/_st-model-a2a3.yml
     with:
       runs_on: '["self-hosted","a2a3"]'

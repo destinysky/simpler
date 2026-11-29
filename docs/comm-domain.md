@@ -148,7 +148,7 @@ rollback releases the partial allocation.
 
 ### A5 Host-source windows
 
-L3 A5 `tensormap_and_ringbuffer`, `host_build_graph`, and `percounter` domains
+L3 A5 `tensormap_and_ringbuffer` and `host_build_graph` domains
 accept `memory_source=AddressSpace.HOST` with `workspace_engines=()` for
 synchronous peer MTE reads on PR and DT.
 The default remains `AddressSpace.DEVICE`. Each participating L2 owns independent
@@ -400,6 +400,14 @@ successful `CTRL_COMM_INIT` and passes it explicitly to allocation/release
 controls on its native chip binding. Failed initialization leaves the loop's
 previous handle unchanged. Native
 finalization retains ownership of communicator teardown.
+
+Simulator communication paths use a private directory per startup token and
+owner process group. Worker teardown scans only those owned directories after
+their readers exit, without scanning `/tmp`. It also reclaims rootinfo and barrier
+files left by failed initialization, including temporary files, and removes empty
+directories. Failed cleanup remains tracked for retry.
+Onboard communicators use the
+[leased generation lifecycle](#file-handshake-retirement-on-onboard-backends).
 
 Consequently, when a `Worker` runs multiple times, or `allocate_domain` is
 called many times:
@@ -811,7 +819,7 @@ The workspace coverage is split by platform and execution layer:
 
 | Platform / layer | Supported behavior | Coverage |
 | ---------------- | ------------------ | -------- |
-| A5 host | SDMA and URMA plus optional RDMA in one build; URMA and RDMA each require a dedicated domain | RDMA on/off builds, domain isolation, invalid URMA descriptors, initialization failure rollback and finalization in `tests/ut/py/test_comm_workspaces.py` |
+| A5 host | SDMA and URMA plus optional RDMA in one build; URMA and RDMA each require a dedicated domain | RDMA on/off builds, domain isolation, invalid URMA descriptors, initialization failure rollback and finalization in `tests/ut/py/a5/toolkit/test_a5_comm_workspaces.py` |
 | A5 TMR | URMA peer MR addressing | Two-rank transfer with a nonzero input offset in `urma_deferred_completion_demo` |
 | A5 completion scheduler | A task waits for every registered backend condition | Controlled SDMA-first / URMA-first completion and failure in `test_urma_completion_scheduler.cpp` |
 | A2/A3 | Worker-owned SDMA and optional peer mappings for L3 TMR Host domains | SDMA and prefetch examples, and `test_a3_host_source_domain.py` for Host MTE and peer SDMA |

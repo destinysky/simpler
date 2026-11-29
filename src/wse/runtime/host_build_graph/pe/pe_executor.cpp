@@ -8,27 +8,27 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "wse_launch.h"
+#include "launch.h"
 #include "sram_layout.h"
 #include "wse/block_lifecycle.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <new>
-#include <iostream>
 #include <string>
 #include "cpu_sim_context.h"
+#include "host/raii_scope_guard.h"
 #include "host_build_graph/submit_types.h"
 #include "scheduler/scheduler_graph_binding.h"
 
 #include <atomic>
 #include <cstdio>
+#include <time.h>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
-
-static_assert(alignof(wse::RunControl) >= alignof(uint64_t));
 
 namespace {
 class ImageBuilder {
@@ -39,14 +39,15 @@ public:
             cursor_.push_back(r.reserve);
     }
     template <class T>
-    uint64_t allocate(uint32_t core, uint64_t count = 1, uint32_t kind = 0) {
+    uint64_t allocate(uint32_t core, uint64_t count, WseSectionKind kind) {
         const auto &r = regions_.at(core);
         if (count > SIZE_MAX / sizeof(T)) throw std::invalid_argument("WSE SRAM layout multiplication overflow");
         const uint64_t bytes = count * sizeof(T);
-        if (bytes > cursor_[core]) exhausted(core, bytes);
+        if (!bytes) return 0;
+        if (bytes > cursor_[core]) exhausted(core, bytes, kind);
         const auto offset = (cursor_[core] - bytes) & ~(uint64_t{alignof(T)} - 1);
         cursor_[core] = offset;
-        if (bytes) sections.push_back({r.runtime_base + offset, bytes, core, kind});
+        sections.push_back({r.runtime_base + offset, bytes, core, kind});
         auto *objects = reinterpret_cast<T *>(r.runtime_base + offset);
         for (uint64_t i = 0; i < count; ++i)
             new (objects + i) T{};
@@ -55,6 +56,10 @@ public:
     template <class T>
     T *at(uint32_t core, uint64_t offset) {
         return reinterpret_cast<T *>(regions_[core].base + offset);
+    }
+    template <class T>
+    T *objects(uint32_t core, uint64_t count, WseSectionKind kind) {
+        return count ? at<T>(core, allocate<T>(core, count, kind)) : nullptr;
     }
     std::vector<WseMemorySection> sections;
     std::vector<uint64_t> usage() const {
@@ -66,20 +71,88 @@ public:
     }
 
 private:
-    [[noreturn]] void exhausted(uint32_t core, uint64_t required) const {
+    [[noreturn]] void exhausted(uint32_t core, uint64_t required, WseSectionKind kind) const {
         throw std::runtime_error(
-            "WSE Runtime SRAM capacity exhausted: core=" + std::to_string(core) +
-            " required=" + std::to_string(required) + " available=" + std::to_string(regions_[core].reserve)
+            "WSE Runtime SRAM capacity exhausted: core=" + std::to_string(core) + " section=" + wse_section_name(kind) +
+            " required=" + std::to_string(required) + " available=" + std::to_string(cursor_[core]) +
+            " reserve=" + std::to_string(regions_[core].reserve)
         );
     }
     std::vector<wse::SramRegion> regions_;
     std::vector<uint64_t> cursor_;
 };
+
+const std::byte *descriptor_region(
+    const WseGraphDescriptor &descriptor, uint64_t offset, uint64_t count, uint64_t stride, uint64_t alignment
+) {
+    if (count == 0 && offset == 0) return nullptr;
+    if (offset < sizeof(WseGraphDescriptor) || offset > descriptor.descriptor_bytes || offset % alignment ||
+        count > (descriptor.descriptor_bytes - offset) / stride)
+        throw std::invalid_argument("invalid WSE descriptor table");
+    return reinterpret_cast<const std::byte *>(&descriptor) + offset;
+}
+
+template <class T>
+const T *descriptor_table(const WseGraphDescriptor &descriptor, uint64_t offset, uint64_t count) {
+    return reinterpret_cast<const T *>(descriptor_region(descriptor, offset, count, sizeof(T), alignof(T)));
+}
+
+struct TaskCalendar {
+    std::vector<uint32_t> row_by_block;
+    uint64_t first_tick = UINT64_MAX;
+    uint64_t finish_tick = 0;
+};
+
+// A logical Graph boundary has no Block placement of its own. Choose the closest
+// explicitly placed neighbor in the dependency DAG (ties follow node ID). A
+// component with no kernel has no device work or SRAM owner and settles at bind.
+std::vector<uint32_t>
+task_owners(const WseGraphDescriptor &d, const WseNodePlan *plans, uint32_t count, uint32_t cores) {
+    std::vector<uint32_t> owners(count, UINT32_MAX), queue;
+    std::vector<std::vector<uint32_t>> neighbors(count);
+    for (uint32_t ref = 0; ref < count; ++ref) {
+        const auto &plan = plans[ref];
+        if (plan.host_done && plan.wait_count) throw std::invalid_argument("host-completed WSE task has waits");
+        if (plan.entry) {
+            const auto *blocks = descriptor_table<WseBlockPlan>(d, plan.block_plans_offset, plan.block_plan_count);
+            if (blocks[0].core_id >= cores) throw std::invalid_argument("invalid WSE Block Core");
+            owners[ref] = blocks[0].core_id;
+            queue.push_back(ref);
+        }
+        const auto *waits = descriptor_table<uint32_t>(d, plan.waits_offset, plan.wait_count);
+        for (uint32_t i = 0; i < plan.wait_count; ++i) {
+            const uint32_t producer = waits[i];
+            if (producer >= ref || plans[producer].host_done) throw std::invalid_argument("invalid WSE calendar wait");
+            if (plan.entry && plans[producer].entry) continue;
+            neighbors[ref].push_back(producer);
+            neighbors[producer].push_back(ref);
+        }
+    }
+    for (size_t i = 0; i < queue.size(); ++i) {
+        const uint32_t ref = queue[i];
+        for (uint32_t neighbor : neighbors[ref]) {
+            if (owners[neighbor] != UINT32_MAX) continue;
+            owners[neighbor] = owners[ref];
+            queue.push_back(neighbor);
+        }
+    }
+    return owners;
+}
+
+struct RunAborted {};
 }  // namespace
 
 struct WseRun {
-    uint64_t base;
-    wse::RunControl *control;
+    // The simulator binds worker IDs to actual Core SRAM. All graph-sized
+    // execution state lives in the Core records, queues and signals below.
+    std::vector<wse::CoreControl *> core_controls;
+    const uint64_t expected_tasks;
+    const bool capture_timestamps;
+    const uint64_t application_base;  // Kernel ABI origin for the whole application Buffer.
+    std::atomic<uint64_t> completed{0};
+    uint32_t ready_pes = 0, retired_cores = 0;
+    bool configured = false, go = false, stop = false, failed = false;
+    std::vector<WseEvent> host_events;
     std::mutex mutex;
     std::condition_variable changed;
     std::atomic<uint64_t> sequence{0};
@@ -88,95 +161,191 @@ struct WseRun {
     std::vector<std::unique_ptr<wse::BlockOperationStorage>> block_storage;
     std::vector<WseMemorySection> sections;
 
-    template <class T>
-    T *at(uint64_t offset) const {
-        return reinterpret_cast<T *>(base + offset);
+    template <class Predicate>
+    void wait(std::unique_lock<std::mutex> &lock, Predicate ready) {
+        changed.wait(lock, [&] {
+            return failed || ready();
+        });
+        if (failed) throw RunAborted{};
     }
-    const wse::SramRegion *regions() const { return at<wse::SramRegion>(control->access.regions_offset); }
-    wse::CoreControl &local(uint32_t core) const {
-        return *reinterpret_cast<wse::CoreControl *>(
-            regions()[core].base + at<uint64_t>(control->core_offsets_offset)[core]
-        );
+
+    void abort(uint32_t worker, const char *reason) {
+        {
+            std::lock_guard lock(mutex);
+            if (failed) return;
+            failed = true;
+            for (auto *core : core_controls)
+                for (auto &calendar : core->calendars)
+                    __atomic_store_n(&calendar.active_row, uint64_t{0}, __ATOMIC_RELEASE);
+        }
+        changed.notify_all();
+        std::fprintf(stderr, "WSE PE %u failed: %s\n", worker, reason);
+        for (auto &storage : block_storage)
+            if (storage) storage->cancel();
     }
-    wse::TaskRecord *plans() const { return at<wse::TaskRecord>(control->tasks_offset); }
-    uint64_t completed_tasks() const { return __atomic_load_n(&control->completed, __ATOMIC_ACQUIRE); }
-    wse::Work &head(uint32_t core) const {
-        const auto &q = local(core).queue;
-        return reinterpret_cast<wse::Work *>(regions()[core].base + q.work_offset)[q.head];
-    }
+
+    wse::CoreControl &local(uint32_t core) const { return *core_controls[core]; }
+    uint64_t completed_tasks() const { return completed.load(); }
     bool dependencies_ready(const wse::TaskRecord &task) const {
-        const auto *predecessors = at<uint64_t>(task.predecessors_offset);
         for (uint32_t i = 0; i < task.predecessor_count; ++i)
-            if (!plans()[predecessors[i]].completed) return false;
+            if (!task.predecessors[i].signal->completed) return false;
         return true;
     }
-    void complete_task(uint32_t worker, uint64_t ref) {
-        auto &task = plans()[ref];
-        if (task.completed) throw std::logic_error("WSE duplicate Graph-node completion");
-        task.completed = 1;
-        const uint64_t count = __atomic_fetch_add(&control->completed, uint64_t{1}, __ATOMIC_ACQ_REL) + 1;
-        record(worker, WseEventKind::TASK_DONE, ref, 0, count);
+    void complete_task(uint32_t worker, wse::TaskRecord &task) {
+        if (task.signal->completed) throw std::logic_error("WSE duplicate Graph-node completion");
+        task.signal->completed = 1;
+        record(worker, WseEventKind::TASK_DONE, task.ref, 0, ++completed);
         changed.notify_all();
     }
     void advance_controls(uint32_t worker) {
-        // Controls have no Block queue. The lock gives each ready node one executor,
-        // without a waiting Graph exit trapping an independent Graph entry behind it.
-        for (uint32_t i = 0; i < control->task_count; ++i) {
-            auto &task = plans()[i];
-            if (!task.entry && !task.completed && dependencies_ready(task)) complete_task(worker, i);
+        auto &first = local(worker / WSE_PE_PER_CORE).first_control;
+        // A blocked exit cannot trap an independent entry behind it. Unlink
+        // completed boundaries so later wake-ups only visit outstanding work.
+        for (auto **link = &first; *link;) {
+            auto &task = **link;
+            if (dependencies_ready(task)) {
+                *link = task.next_control;
+                complete_task(worker, task);
+            } else {
+                link = &task.next_control;
+            }
         }
     }
-    int ready_thread(uint32_t worker) {
+    wse::Work *ready_work(uint32_t worker) {
         advance_controls(worker);
-        const uint32_t core = worker / WSE_PE_PER_CORE, pe = worker % WSE_PE_PER_CORE;
-        auto &c = local(core);
-        if (c.queue.head == c.queue.tail) return -1;
-        const auto &work = head(core);
-        const auto &task = plans()[work.task];
-        if (!c.active && pe == 0 && dependencies_ready(task)) {
-            c.active = 1;
-            c.started = c.finished = 0;
-            c.execute = !task.has_predicate ||
-                        DispatchPredicate{
-                            task.predicate.addr, task.predicate.target, task.predicate.elem_size,
-                            static_cast<PredicateOp>(task.predicate.op)
-                        }
-                            .pass();
-            __atomic_store_n(&c.block_epoch, ++c.block_serial, __ATOMIC_RELEASE);
-            record(worker, WseEventKind::BLOCK_BEGIN, work.task, work.block, work.thread_num);
-            if (!c.execute) record(worker, WseEventKind::BLOCK_SKIPPED, work.task, work.block);
+        auto &c = local(worker / WSE_PE_PER_CORE);
+        auto &calendar = c.calendars[worker % WSE_PE_PER_CORE];
+        if (calendar.head == calendar.size) return nullptr;
+        auto &work = c.blocks[calendar.rows[calendar.head]];
+        auto &task = *work.task;
+        if (!dependencies_ready(task)) return nullptr;
+
+        auto &pending = task.signal->remaining_arrivals;
+        if (pending) {
+            if (calendar.arrived) return nullptr;
+            calendar.arrived = true;
+            record(worker, WseEventKind::PE_ARRIVE, task.ref, work.block);
+            if (--pending) return nullptr;
+            record(worker, WseEventKind::SYNC_RELEASE, task.ref, work.block, task.signal->expected_arrivals);
             changed.notify_all();
         }
-        if (!c.active) return -1;
-        for (uint32_t t = 0; t < work.thread_num; ++t)
-            if (work.thread_pes[t] == pe && !(c.started & (1u << t))) return t;
-        return -1;
+        if (!work.started) {
+            work.started = true;
+            work.execute = !task.has_predicate ||
+                           DispatchPredicate{
+                               task.predicate.addr, task.predicate.target, task.predicate.elem_size,
+                               static_cast<PredicateOp>(task.predicate.op)
+                           }
+                               .pass();
+            if (work.execute) block_storage[work.row] = std::make_unique<wse::BlockOperationStorage>();
+            record(worker, WseEventKind::BLOCK_BEGIN, task.ref, work.block, work.thread_num);
+            if (!work.execute) record(worker, WseEventKind::BLOCK_SKIPPED, task.ref, work.block);
+        }
+        return &work;
     }
 
     WseRun(
         const WseGraphDescriptor *d, uint32_t cores, uint64_t epoch, const wse::SramRegion *storage,
-        uint32_t region_count, const wse::SramAllocation *allocations, uint32_t allocation_count
+        uint32_t region_count, const wse::SramAllocation *allocations, uint32_t allocation_count, bool timestamp_events
     ) :
-        base(storage[0].base),
+        expected_tasks(d->expected_tasks),
+        capture_timestamps(timestamp_events),
+        application_base(storage->base),
         events(cores * WSE_PE_PER_CORE) {
-        for (uint32_t core = 0; core < cores; ++core)
-            block_storage.push_back(std::make_unique<wse::BlockOperationStorage>());
         const SchedulerGraphAccess graph(d->graph);
         if (!scheduler_graph_view_valid(graph)) throw std::invalid_argument("invalid WSE graph");
-        const auto *source_plans = reinterpret_cast<const WseNodePlan *>(d->nodes_address);
         const auto count = graph.task_count;
+        const auto *source_plans =
+            descriptor_table<WseNodePlan>(*d, d->nodes_address - reinterpret_cast<uintptr_t>(d), count);
+        if (d->calendar_core_count != cores) throw std::invalid_argument("WSE calendar Core count mismatch");
+        const auto *indices = descriptor_table<uint32_t>(*d, d->calendar_indices_offset, cores + 1);
+        const auto *rows = descriptor_table<wse::CalendarRow>(*d, d->calendar_rows_offset, d->calendar_row_count);
+        if (indices[0] != 0 || indices[cores] != d->calendar_row_count)
+            throw std::invalid_argument("invalid WSE calendar boundaries");
+        const auto *pe_indices =
+            descriptor_table<uint32_t>(*d, d->pe_calendar_indices_offset, cores * WSE_PE_PER_CORE + 1);
+        const auto *pe_rows = descriptor_table<uint32_t>(*d, d->pe_calendar_rows_offset, d->pe_calendar_row_count);
+        if (pe_indices[0] || pe_indices[cores * WSE_PE_PER_CORE] != d->pe_calendar_row_count ||
+            !std::is_sorted(pe_indices, pe_indices + cores * WSE_PE_PER_CORE + 1))
+            throw std::invalid_argument("invalid WSE PE calendar boundaries");
+        uint64_t expected_rows = 0;
+        for (uint32_t ref = 0; ref < count; ++ref) {
+            const auto &plan = source_plans[ref];
+            if (plan.sync_start > 1 ||
+                (plan.sync_start && (!plan.entry || plan.blocks < 2 || plan.blocks > cores || plan.has_predicate)))
+                throw std::invalid_argument("invalid WSE synchronous SPMD task");
+            if (plan.entry) {
+                if (plan.host_done || !plan.blocks || plan.block_plan_count != plan.blocks)
+                    throw std::invalid_argument("WSE requires a placement for every kernel Block");
+                expected_rows += plan.blocks;
+            } else if (plan.block_plan_count || plan.block_plans_offset) {
+                throw std::invalid_argument("WSE control nodes cannot carry Block placements");
+            }
+        }
+        if (expected_rows != d->calendar_row_count) throw std::invalid_argument("WSE calendar Block count mismatch");
+        block_storage.resize(d->calendar_row_count);
         ImageBuilder image(storage, region_count);
-        control = image.at<wse::RunControl>(0, image.allocate<wse::RunControl>(0, 1, 1));
-        control->epoch = epoch;
-        control->expected_tasks = d->expected_tasks;
-        control->core_count = cores;
-        control->task_count = count;
-        control->tasks_offset = image.allocate<wse::TaskRecord>(0, count, 2);
-        control->core_offsets_offset = image.allocate<uint64_t>(0, cores, 3);
-        control->access.region_count = region_count;
-        control->access.regions_offset = image.allocate<wse::SramRegion>(0, region_count, 4);
-        std::copy(storage, storage + region_count, at<wse::SramRegion>(control->access.regions_offset));
-        std::vector<std::vector<wse::Work>> queues(cores);
+        const auto owners = task_owners(*d, source_plans, count, cores);
+        std::vector<wse::TaskSignal *> signals(count);
+        std::vector<wse::TaskRecord *> control_tails(cores);
+        std::vector<TaskCalendar> calendar(count);
+        for (uint32_t core = 0; core < cores; ++core) {
+            const uint32_t begin = indices[core], end = indices[core + 1];
+            const auto *pe_ranges = pe_indices + core * WSE_PE_PER_CORE;
+            std::array<uint32_t, WSE_PE_PER_CORE> cursor;
+            std::copy_n(pe_ranges, WSE_PE_PER_CORE, cursor.begin());
+            if (begin > end || end > d->calendar_row_count)
+                throw std::invalid_argument("invalid WSE Core calendar range");
+            auto *c = image.objects<wse::CoreControl>(core, 1, WseSectionKind::CORE_CONTROL);
+            core_controls.push_back(c);
+            c->epoch = epoch;
+            c->base = storage[core].base;
+            c->blocks = image.objects<wse::Work>(core, end - begin, WseSectionKind::BLOCK_QUEUE);
+            if (c->blocks) {
+                c->access.region_count = region_count;
+                auto *regions = image.objects<wse::SramRegion>(core, region_count, WseSectionKind::REGION_MAP);
+                c->access.regions_offset = reinterpret_cast<uint64_t>(regions) - application_base;
+                std::copy_n(storage, region_count, regions);
+            }
+            for (uint32_t i = begin; i < end; ++i) {
+                const auto &row = rows[i];
+                if (row.task >= count || (i > begin && row.tick <= rows[i - 1].tick))
+                    throw std::invalid_argument("invalid WSE calendar task or Core order");
+                const auto &plan = source_plans[row.task];
+                if (!plan.entry || plan.host_done || plan.blocks > INT16_MAX || row.block >= plan.blocks)
+                    throw std::invalid_argument("invalid WSE calendar Block");
+                const auto *blocks = descriptor_table<WseBlockPlan>(*d, plan.block_plans_offset, plan.block_plan_count);
+                const auto &placement = blocks[row.block];
+                if (!placement.thread_num || placement.thread_num > WSE_PE_PER_CORE || placement.core_id != core)
+                    throw std::invalid_argument("invalid WSE calendar Block placement");
+                uint32_t occupied = 0;
+                for (uint32_t t = 0; t < placement.thread_num; ++t) {
+                    const uint32_t pe = placement.thread_pes[t];
+                    if (pe >= WSE_PE_PER_CORE || (occupied & (1u << pe)))
+                        throw std::invalid_argument("WSE Block Threads must map to distinct local PEs");
+                    occupied |= 1u << pe;
+                    if (cursor[pe] == pe_ranges[pe + 1]) throw std::invalid_argument("missing WSE PE calendar row");
+                    if (pe_rows[cursor[pe]++] != i)
+                        throw std::invalid_argument("WSE PE calendar row disagrees with Block placement or order");
+                }
+                auto &task = calendar[row.task];
+                if (task.row_by_block.empty()) task.row_by_block.resize(plan.blocks, UINT32_MAX);
+                if (task.row_by_block[row.block] != UINT32_MAX)
+                    throw std::invalid_argument("duplicate WSE calendar Block");
+                task.row_by_block[row.block] = i;
+                task.first_tick = std::min(task.first_tick, uint64_t{row.tick});
+                task.finish_tick = std::max(task.finish_tick, uint64_t{row.tick} + 1);
+            }
+            if (!std::equal(cursor.begin(), cursor.end(), pe_ranges + 1))
+                throw std::invalid_argument("extra WSE PE calendar row");
+            for (uint32_t pe = 0; pe < WSE_PE_PER_CORE; ++pe) {
+                auto &queue = c->calendars[pe];
+                queue.size = pe_ranges[pe + 1] - pe_ranges[pe];
+                queue.rows = image.objects<uint32_t>(core, queue.size, WseSectionKind::PE_CALENDAR);
+                for (uint32_t i = 0; i < queue.size; ++i)
+                    queue.rows[i] = pe_rows[pe_ranges[pe] + i] - begin;
+            }
+        }
         std::vector<wse::SramAllocation> used_allocations;
         auto validate_storage = [&](uint64_t address, uint64_t bytes) {
             if (bytes > UINT64_MAX - address) throw std::invalid_argument("WSE tensor address overflow");
@@ -201,101 +370,111 @@ struct WseRun {
         uint64_t expected = 0;
         for (uint64_t ref = 0; ref < count; ++ref) {
             const auto &source = source_plans[ref];
-            auto &task = plans()[ref];
-            task.entry = source.entry;
-            task.blocks = source.blocks;
-            task.host_done = source.host_done;
-            task.has_predicate = source.has_predicate;
-            task.completed = source.host_done;
             if (source.host_done) continue;
             ++expected;
             if (!source.blocks || source.blocks > INT16_MAX)
                 throw std::invalid_argument("invalid WSE task block count");
+            if (owners[ref] == UINT32_MAX) {
+                // No path to a Block: every predecessor in this component has
+                // already settled in descriptor order. There is no PE dispatch.
+                host_events.push_back(
+                    {sequence++, ref, ++completed, UINT32_MAX, UINT32_MAX, 0, WseEventKind::TASK_DONE, 0, 0,
+                     event_time_ns()}
+                );
+                continue;
+            }
+            signals[ref] = image.objects<wse::TaskSignal>(owners[ref], 1, WseSectionKind::TASK_SIGNAL);
+            signals[ref]->remaining_blocks = source.blocks;
+            const SchedulerDispatchPredicate *predicate = nullptr;
             if (source.entry && scheduler_bind_graph_arguments(graph, ref) != SchedulerGraphBindingError::NONE)
                 throw std::invalid_argument("invalid WSE graph argument binding");
-            SchedulerTaskPayloadArguments args{};
             if (source.entry) {
+                SchedulerTaskPayloadArguments args{};
                 if (scheduler_parse_task_payload_arguments(graph, ref, &args) != SchedulerGraphResult::OK)
                     throw std::invalid_argument("invalid WSE task arguments");
                 if (source.has_predicate) {
-                    const auto *predicate = scheduler_node_predicate(graph, ref);
+                    predicate = scheduler_node_predicate(graph, ref);
                     if (!predicate || !scheduler_dispatch_predicate_metadata_valid(
                                           predicate->addr, predicate->elem_size, predicate->op
                                       ))
                         throw std::invalid_argument("invalid WSE predicate");
-                    task.predicate = *predicate;
+                }
+            }
+            const auto *waits = descriptor_table<uint32_t>(*d, source.waits_offset, source.wait_count);
+            uint64_t ready_tick = 0;
+            for (uint32_t i = 0; i < source.wait_count; ++i)
+                ready_tick = std::max(ready_tick, calendar[waits[i]].finish_tick);
+            auto make_local_task = [&](uint32_t core) {
+                auto *task = image.objects<wse::TaskRecord>(core, 1, WseSectionKind::LOCAL_TASK);
+                task->ref = ref;
+                task->entry = source.entry;
+                task->blocks = source.blocks;
+                task->signal = signals[ref];
+                task->predecessor_count = source.wait_count;
+                task->predecessors =
+                    image.objects<wse::TaskDependency>(core, source.wait_count, WseSectionKind::DEPENDENCIES);
+                for (uint32_t i = 0; i < source.wait_count; ++i)
+                    task->predecessors[i].signal = signals[waits[i]];
+                if (predicate) {
+                    task->has_predicate = true;
+                    task->predicate = *predicate;
                     validate_storage(predicate->addr, predicate->elem_size);
                 }
-            }
-            uint32_t fanins = 0;
-            if (scheduler_node_fanin_count(graph, ref, &fanins) != SchedulerGraphResult::OK)
-                throw std::invalid_argument("invalid WSE dependencies");
-            std::vector<uint64_t> predecessors;
-            for (uint32_t i = 0; i < fanins; ++i) {
-                int64_t producer = -1;
-                if (scheduler_node_fanin_ref(graph, ref, i, &producer) != SchedulerGraphResult::OK || producer < 0 ||
-                    static_cast<uint64_t>(producer) >= ref)
-                    throw std::invalid_argument("invalid WSE dependency order");
-                if (!source_plans[producer].host_done) {
-                    predecessors.push_back(producer);
-                }
-            }
-            task.predecessor_count = predecessors.size();
-            task.predecessors_offset = image.allocate<uint64_t>(0, predecessors.size(), 7);
-            std::copy(predecessors.begin(), predecessors.end(), at<uint64_t>(task.predecessors_offset));
-            if (!source.entry) continue;
-            auto source_region = [&](uint64_t offset, uint64_t elements, uint64_t stride, uint64_t alignment) {
-                if (offset < sizeof(WseGraphDescriptor) || offset > d->descriptor_bytes || offset % alignment ||
-                    elements > (d->descriptor_bytes - offset) / stride)
-                    throw std::invalid_argument("invalid WSE Block argument image");
-                return reinterpret_cast<const std::byte *>(d) + offset;
+                return task;
             };
-            const WseBlockPlan *block_plans = nullptr;
-            if (source.block_plan_count) {
-                if (source.block_plan_count != source.blocks)
-                    throw std::invalid_argument("invalid WSE Block plan count");
-                block_plans = reinterpret_cast<const WseBlockPlan *>(source_region(
-                    source.block_plans_offset, source.block_plan_count, sizeof(WseBlockPlan), alignof(WseBlockPlan)
-                ));
-            } else if (source.block_plans_offset) throw std::invalid_argument("unexpected WSE Block plans offset");
+            // Controls advance at their predecessors' join. Kernel rows must be
+            // reachable in both the Core order and the whole-task wait order.
+            auto &task_calendar = calendar[ref];
+            if (!source.entry) {
+                const auto owner = owners[ref];
+                auto *task = make_local_task(owner);
+                auto *&tail = control_tails[owner];
+                if (tail) tail->next_control = task;
+                else local(owner).first_control = task;
+                tail = task;
+                task_calendar.finish_tick = ready_tick;
+                continue;
+            }
+            if (task_calendar.row_by_block.size() != source.blocks || task_calendar.first_tick < ready_tick)
+                throw std::invalid_argument("missing or premature WSE calendar task");
+            // A Core's row ticks strictly increase. Equal ticks across all members therefore also require distinct
+            // Cores.
+            if (source.sync_start && task_calendar.finish_tick != task_calendar.first_tick + 1)
+                throw std::invalid_argument("WSE sync-start Blocks require a common tick on distinct Cores");
+            const auto *block_plans =
+                descriptor_table<WseBlockPlan>(*d, source.block_plans_offset, source.block_plan_count);
             SchedulerNativeNode native_node{};
             const bool child = graph.native_header_offset && scheduler_native_node_checked(graph, ref, &native_node) &&
                                native_node.binding->kind == SchedulerNodeKind::CHILD_KERNEL;
-            for (uint32_t b = 0; b < task.blocks; ++b) {
-                WseBlockPlan placement{};
-                placement.core_id = b % cores;
-                placement.thread_num = 1;
-                placement.tensor_count = args.tensor_count;
-                placement.scalar_count = args.scalar_count;
-                if (block_plans) placement = block_plans[b];
+            if (source.sync_start && child) throw std::invalid_argument("WSE sync-start requires an outer task list");
+            std::vector<wse::TaskRecord *> local_tasks(cores);
+            for (uint32_t b = 0; b < source.blocks; ++b) {
+                const auto &placement = block_plans[b];
                 const uint32_t core = placement.core_id;
-                if (core >= cores || !placement.thread_num || placement.thread_num > WSE_PE_PER_CORE ||
-                    placement.tensor_count > CORE_MAX_TENSOR_ARGS || placement.scalar_count > CORE_MAX_SCALAR_ARGS)
-                    throw std::invalid_argument("invalid WSE Block Core, Threads or arguments");
-                uint32_t mask = 0;
-                for (uint32_t t = 0; t < placement.thread_num; ++t) {
-                    const uint32_t pe = placement.thread_pes[t];
-                    if (pe >= WSE_PE_PER_CORE || (mask & (1u << pe)))
-                        throw std::invalid_argument("WSE Block Threads must map to distinct local PEs");
-                    mask |= 1u << pe;
-                }
-                wse::Work work{};
-                work.task = ref;
+                if (placement.tensor_count > CORE_MAX_TENSOR_ARGS || placement.scalar_count > CORE_MAX_SCALAR_ARGS)
+                    throw std::invalid_argument("invalid WSE Block argument count");
+                const uint32_t row = task_calendar.row_by_block[b];
+                if (core >= cores || row < indices[core] || row >= indices[core + 1])
+                    throw std::invalid_argument("WSE calendar Block missing or assigned to the wrong Core");
+                auto &work = local(core).blocks[row - indices[core]];
+                if (!local_tasks[core]) local_tasks[core] = make_local_task(core);
+                work.task = local_tasks[core];
                 work.block = b;
-                work.thread_num = placement.thread_num;
-                std::copy_n(placement.thread_pes, WSE_PE_PER_CORE, work.thread_pes);
+                work.row = row;
+                work.thread_num = work.remaining_pes = placement.thread_num;
+                for (uint32_t slot = 0; slot < placement.thread_num; ++slot)
+                    work.abi_slots[placement.thread_pes[slot]] = static_cast<uint8_t>(slot);
+                if (source.sync_start) signals[ref]->remaining_arrivals += placement.thread_num;
                 work.tensor_count = placement.tensor_count;
                 work.scalar_count = placement.scalar_count;
-                work.tensors_offset = image.allocate<Tensor>(core, work.tensor_count, 5);
-                work.scalars_offset = image.allocate<uint64_t>(core, work.scalar_count, 6);
+                work.tensors_offset = image.allocate<Tensor>(core, work.tensor_count, WseSectionKind::TENSORS);
+                work.scalars_offset = image.allocate<uint64_t>(core, work.scalar_count, WseSectionKind::SCALARS);
                 const auto *tensor_bytes =
-                    block_plans ?
-                        source_region(placement.tensors_offset, work.tensor_count, sizeof(Tensor), alignof(Tensor)) :
-                        reinterpret_cast<const std::byte *>(args.tensors);
+                    descriptor_region(*d, placement.tensors_offset, work.tensor_count, sizeof(Tensor), alignof(Tensor));
                 for (uint32_t i = 0; i < work.tensor_count; ++i) {
                     auto &tensor = image.at<Tensor>(core, work.tensors_offset)[i];
                     std::memcpy(&tensor, tensor_bytes + i * sizeof(Tensor), sizeof(Tensor));
-                    if (block_plans && child) {
+                    if (child) {
                         SchedulerTensorBinding bound{};
                         if (!scheduler_graph_relocate_tensor(tensor, native_node, &bound))
                             throw std::invalid_argument("invalid WSE Block Tensor Graph binding");
@@ -309,14 +488,13 @@ struct WseRun {
                         throw std::invalid_argument("invalid WSE Tensor span");
                     validate_storage(tensor.buffer.addr, tensor.buffer.size);
                 }
-                const auto *values = block_plans ? reinterpret_cast<const uint64_t *>(source_region(
-                                                       placement.scalars_offset, work.scalar_count,
-                                                       sizeof(uint64_t) + sizeof(int32_t), alignof(uint64_t)
-                                                   )) :
-                                                   args.scalars;
+                const auto *values = reinterpret_cast<const uint64_t *>(descriptor_region(
+                    *d, placement.scalars_offset, work.scalar_count, sizeof(uint64_t) + sizeof(int32_t),
+                    alignof(uint64_t)
+                ));
                 for (uint32_t i = 0; i < work.scalar_count; ++i) {
                     uint64_t value = values[i];
-                    if (block_plans && child) {
+                    if (child) {
                         const int32_t parameter = reinterpret_cast<const int32_t *>(values + work.scalar_count)[i];
                         if (parameter >= 0) {
                             if (static_cast<uint32_t>(parameter) >= native_node.instance->boundary_scalar_count)
@@ -328,26 +506,32 @@ struct WseRun {
                     }
                     image.at<uint64_t>(core, work.scalars_offset)[i] = value;
                 }
-                queues[core].push_back(work);
             }
+            signals[ref]->expected_arrivals = signals[ref]->remaining_arrivals;
         }
         if (expected != d->expected_tasks) throw std::invalid_argument("WSE task count mismatch");
         for (uint32_t core = 0; core < cores; ++core) {
-            const auto offset = image.allocate<wse::CoreControl>(core, 1, 8);
-            at<uint64_t>(control->core_offsets_offset)[core] = offset;
-            auto &q = local(core).queue;
-            q.capacity = q.tail = queues[core].size();
-            q.work_offset = image.allocate<wse::Work>(core, q.capacity, 9);
-            std::copy(queues[core].begin(), queues[core].end(), image.at<wse::Work>(core, q.work_offset));
+            if (!local(core).blocks) continue;
+            // A kernel can resolve a peer buffer passed by scalar address. Keep
+            // the existing kernel ABI's contiguous authorization table on each
+            // executing Core; it scales with distinct buffers, not graph nodes.
+            auto &access = local(core).access;
+            access.allocation_count = used_allocations.size();
+            if (!used_allocations.empty()) {
+                auto *bindings =
+                    image.objects<wse::SramAllocation>(core, used_allocations.size(), WseSectionKind::ALLOCATIONS);
+                access.allocations_offset = reinterpret_cast<uint64_t>(bindings) - application_base;
+                std::copy(used_allocations.begin(), used_allocations.end(), bindings);
+            }
         }
-        control->access.allocation_count = used_allocations.size();
-        control->access.allocations_offset = image.allocate<wse::SramAllocation>(0, used_allocations.size(), 10);
-        std::copy(
-            used_allocations.begin(), used_allocations.end(),
-            at<wse::SramAllocation>(control->access.allocations_offset)
-        );
         used = image.usage();
         sections = std::move(image.sections);
+    }
+    uint64_t event_time_ns() const {
+        if (!capture_timestamps) return 0;
+        timespec t{};
+        if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) throw std::runtime_error("WSE monotonic clock unavailable");
+        return static_cast<uint64_t>(t.tv_sec) * 1000000000ull + t.tv_nsec;
     }
     void record(
         uint32_t worker, WseEventKind kind, uint64_t task = UINT64_MAX, uint32_t block = 0, uint64_t value = 0,
@@ -355,18 +539,8 @@ struct WseRun {
     ) {
         events[worker].push_back(
             {sequence.fetch_add(1), task, value, worker / WSE_PE_PER_CORE, worker % WSE_PE_PER_CORE, block, kind, slot,
-             generation}
+             generation, event_time_ns()}
         );
-    }
-    void bootstrap() {
-        clear_cpu_sim_shared_storage();
-        for (uint32_t i = 0; i < control->task_count; ++i) {
-            auto &task = plans()[i];
-            task.remaining_blocks = task.blocks;
-        }
-        __atomic_store_n(&control->completed, uint64_t{0}, __ATOMIC_RELAXED);
-        record(0, WseEventKind::CONFIG_READY, UINT64_MAX, 0, control->expected_tasks);
-        control->configured = true;
     }
 };
 
@@ -387,14 +561,22 @@ static_assert(static_cast<uint32_t>(wse::OperationEvent::PUBLISH) == static_cast
 static_assert(static_cast<uint32_t>(wse::OperationEvent::CONSUMED) == static_cast<uint32_t>(WseEventKind::OP_CONSUMED));
 }  // namespace
 
-extern "C" WseRun *wse_create_run(
+extern "C" WseRun *wse_create_run_v8(
     const WseGraphDescriptor *d, uint32_t cores, uint64_t epoch, const wse::SramRegion *regions, uint32_t region_count,
-    const wse::SramAllocation *allocations, uint32_t allocation_count, char *error, size_t error_size
+    const wse::SramAllocation *allocations, uint32_t allocation_count, uint32_t capture_timestamps, char *error,
+    size_t error_size
 ) {
     try {
         if (!d || !cores || cores > region_count || region_count > wse::MAX_CORE_COUNT || !epoch || !regions)
             throw std::invalid_argument("invalid WSE SRAM run descriptor");
-        return new WseRun(d, cores, epoch, regions, region_count, allocations, allocation_count);
+        if (d->descriptor_bytes < sizeof(*d) || d->nodes_address - reinterpret_cast<uintptr_t>(d) < sizeof(*d))
+            throw std::invalid_argument("WSE descriptor lacks per-PE calendar header");
+        if (d->pe_calendar_version != wse::PE_CALENDAR_VERSION)
+            throw std::invalid_argument("incompatible WSE PE calendar version");
+        if (capture_timestamps > 1) throw std::invalid_argument("invalid WSE timestamp capture flag");
+        return new WseRun(
+            d, cores, epoch, regions, region_count, allocations, allocation_count, capture_timestamps != 0
+        );
     } catch (const std::exception &e) {
         if (error && error_size) std::snprintf(error, error_size, "%s", e.what());
         return nullptr;
@@ -408,83 +590,64 @@ extern "C" uint64_t wse_runtime_used(const WseRun *run, uint32_t core) {
     return core < run->used.size() ? run->used[core] : 0;
 }
 extern "C" uint64_t wse_control_address(const WseRun *run, uint32_t core) {
-    return core < run->control->core_count ? reinterpret_cast<uint64_t>(&run->local(core)) : 0;
+    return core < run->core_controls.size() ? reinterpret_cast<uint64_t>(&run->local(core)) : 0;
 }
 extern "C" void wse_destroy_run(WseRun *run) { delete run; }
 extern "C" uint64_t wse_completed_tasks(const WseRun *run) { return run->completed_tasks(); }
-extern "C" const WseEvent *wse_run_events(const WseRun *run, uint32_t worker, uint64_t *count) {
-    if (!run || !count || worker >= run->events.size()) return nullptr;
-    *count = run->events[worker].size();
-    return run->events[worker].data();
+extern "C" const WseEvent *wse_run_events_v8(const WseRun *run, uint32_t worker, uint64_t *count) {
+    if (!run || !count || (worker != UINT32_MAX && worker >= run->events.size())) return nullptr;
+    const auto &stream = worker == UINT32_MAX ? run->host_events : run->events[worker];
+    *count = stream.size();
+    return stream.data();
 }
 
-extern "C" int wse_execute_pe(WseRun *run, uint32_t worker) {
+static void execute_pe(WseRun *run) {
+    const int32_t physical_worker = wse::current_worker_id();
+    if (physical_worker < 0) throw std::runtime_error("WSE PE has no bound physical identity");
+    const auto worker = static_cast<uint32_t>(physical_worker);
     const uint32_t core = worker / WSE_PE_PER_CORE;
     const uint32_t pe = worker % WSE_PE_PER_CORE;
     std::unique_lock lock(run->mutex);
-    if (worker == 0) {
-        try {
-            run->bootstrap();
-        } catch (const std::exception &error) {
-            std::cerr << "WSE bootstrap rejected: " << error.what() << '\n';
-            run->control->init_error = -1;
-        }
-        run->changed.notify_all();
+    if (!run->configured) {
+        clear_cpu_sim_shared_storage();
+        run->record(worker, WseEventKind::CONFIG_READY, UINT64_MAX, 0, run->expected_tasks);
+        run->configured = true;
     }
-    run->changed.wait(lock, [&] {
-        return run->control->configured || run->control->init_error;
-    });
-    if (run->control->init_error) return run->control->init_error;
     auto &local = run->local(core);
-    if (pe == 0) {
-        local.queue.head = 0;
-        local.ready = 0;
-        local.quiet = 0;
-        local.retired = false;
-        local.expected_tasks = run->control->expected_tasks;
+    if (!local.initialized) {
         local.initialized = true;
-        run->record(worker, WseEventKind::CORE_INIT, UINT64_MAX, 0, local.expected_tasks);
-        run->changed.notify_all();
+        run->record(worker, WseEventKind::CORE_INIT, UINT64_MAX, 0, run->expected_tasks);
     }
-    run->changed.wait(lock, [&] {
-        return local.initialized;
-    });
     sim_context_set_cluster_id(core);
     sim_context_set_subblock_id(0);
     run->record(worker, WseEventKind::PE_READY);
     ++local.ready;
-    run->changed.notify_all();
-    if (worker == 0) {
-        run->changed.wait(lock, [&] {
-            for (uint32_t c = 0; c < run->control->core_count; ++c)
-                if (run->local(c).ready != WSE_PE_PER_CORE) return false;
-            return true;
-        });
+    if (++run->ready_pes == run->events.size()) {
         run->record(worker, WseEventKind::GO);
-        run->control->go = true;
+        run->go = true;
         run->changed.notify_all();
     }
-    run->changed.wait(lock, [&] {
-        return run->control->go;
+    run->wait(lock, [&] {
+        return run->go;
     });
+    auto &calendar = local.calendars[pe];
     while (true) {
-        int thread = -1;
-        run->changed.wait(lock, [&] {
-            thread = run->ready_thread(worker);
-            return thread >= 0 || run->completed_tasks() == local.expected_tasks;
+        wse::Work *current = nullptr;
+        run->wait(lock, [&] {
+            current = run->ready_work(worker);
+            return current || run->completed_tasks() == run->expected_tasks;
         });
-        if (run->completed_tasks() == local.expected_tasks) break;
-        const wse::Work work = run->head(core);
-        local.started |= 1u << thread;
-        const bool execute = local.execute;
-        const uint64_t block_epoch = local.block_epoch;
+        if (!current) break;
+        auto &work = *current;
+        const uint64_t token = uint64_t{calendar.head} + 1;
+        __atomic_store_n(&calendar.active_row, token, __ATOMIC_RELEASE);
         lock.unlock();
-        run->record(worker, WseEventKind::THREAD_BEGIN, work.task, work.block, thread);
-        const auto &plan = run->plans()[work.task];
-        if (execute) {
+        const auto &plan = *work.task;
+        run->record(worker, WseEventKind::THREAD_BEGIN, plan.ref, work.block, pe);
+        if (work.execute) {
             int64_t args[SPMD_GLOBAL_CONTEXT_INDEX + 1]{};
             int index = 0;
-            const uint64_t core_base = run->regions()[core].base;
+            const uint64_t core_base = local.base;
             for (uint32_t i = 0; i < work.tensor_count; ++i)
                 args[index++] =
                     reinterpret_cast<int64_t>(reinterpret_cast<Tensor *>(core_base + work.tensors_offset) + i);
@@ -493,70 +656,67 @@ extern "C" int wse_execute_pe(WseRun *run, uint32_t worker) {
             LocalContext context{};
             context.block_idx = work.block;
             context.block_num = plan.blocks;
-            context.thread_idx = thread;
+            context.legacy_abi_slot = work.abi_slots[pe];
             context.thread_num = work.thread_num;
             context.block_scope = {
-                &local.block_epoch,
-                block_epoch,
-                &run->control->epoch,
-                run->control->epoch,
-                run->block_storage[core].get(),
+                &calendar.active_row,           token, &local.epoch, local.epoch, run->block_storage[work.row].get(),
                 wse::BlockOperationStorage::get
             };
             GlobalContext global{};
             global.core_id = core;
             global.pe_id = pe;
-            global.sram_base = run->base;
-            global.sram_access_offset = reinterpret_cast<uint64_t>(&run->control->access) - run->base;
-            OperationBinding binding{run, worker, work.task, work.block};
+            global.sram_base = run->application_base;
+            global.sram_access_offset = reinterpret_cast<uint64_t>(&local.access) - global.sram_base;
+            OperationBinding binding{run, worker, plan.ref, work.block};
             global.operation_trace = {&binding, operation_trace};
             args[SPMD_LOCAL_CONTEXT_INDEX] = reinterpret_cast<int64_t>(&context);
             args[SPMD_GLOBAL_CONTEXT_INDEX] = reinterpret_cast<int64_t>(&global);
             reinterpret_cast<void (*)(int64_t *)>(plan.entry)(args);
         }
-        run->record(worker, WseEventKind::THREAD_END, work.task, work.block, thread);
+        run->record(worker, WseEventKind::THREAD_END, plan.ref, work.block, pe);
         lock.lock();
-        local.finished |= 1u << thread;
-        if (local.finished == (1u << work.thread_num) - 1) {
-            // Current CPU tile operations return only after their work drains.
-            __atomic_store_n(&local.block_epoch, uint64_t{0}, __ATOMIC_RELEASE);
-            run->block_storage[core]->clear();
-            run->record(worker, WseEventKind::BLOCK_END, work.task, work.block);
-            local.active = 0;
-            ++local.queue.head;
-            auto &node = run->plans()[work.task];
-            if (--node.remaining_blocks == 0) run->complete_task(worker, work.task);
+        if (run->failed) throw RunAborted{};
+        __atomic_store_n(&calendar.active_row, uint64_t{0}, __ATOMIC_RELEASE);
+        ++calendar.head;
+        calendar.arrived = false;
+        if (--work.remaining_pes == 0) {
+            run->block_storage[work.row].reset();
+            run->record(worker, WseEventKind::BLOCK_END, plan.ref, work.block);
+            if (--work.task->signal->remaining_blocks == 0) run->complete_task(worker, *work.task);
         }
         run->changed.notify_all();
     }
-    if (worker == 0) {
+    if (!run->stop) {
         run->record(worker, WseEventKind::STOP);
-        run->control->stop = true;
-        run->changed.notify_all();
+        run->stop = true;
     }
-    run->changed.wait(lock, [&] {
-        return run->control->stop;
-    });
     run->record(worker, WseEventKind::QUIESCENT);
-    ++local.quiet;
-    run->changed.notify_all();
-    if (pe == 0) {
-        run->changed.wait(lock, [&] {
-            return local.quiet == WSE_PE_PER_CORE;
-        });
+    if (++local.quiet == WSE_PE_PER_CORE) {
         local.retired = true;
         run->record(worker, WseEventKind::CORE_RETIRED);
-        run->changed.notify_all();
+        if (++run->retired_cores == run->core_controls.size())
+            run->record(worker, WseEventKind::RUN_DONE, UINT64_MAX, 0, run->completed_tasks());
     }
-    if (worker == 0) {
-        run->changed.wait(lock, [&] {
-            for (uint32_t c = 0; c < run->control->core_count; ++c)
-                if (!run->local(c).retired) return false;
-            return true;
+}
+
+extern "C" int wse_execute_pe(WseRun *run, uint32_t worker) {
+    if (!run || worker >= run->events.size()) return -1;
+    try {
+        void *previous = sim_context_get_invocation_context();
+        auto *encoded = reinterpret_cast<void *>(static_cast<uintptr_t>(worker) + 1);
+        if (sim_context_bind_invocation_context(encoded) != 0)
+            throw std::runtime_error("WSE physical PE identity binding failed");
+        auto restore = RAIIScopeGuard([previous] {
+            if (sim_context_bind_invocation_context(previous) != 0) std::terminate();
         });
-        run->record(
-            worker, WseEventKind::RUN_DONE, UINT64_MAX, 0, __atomic_load_n(&run->control->completed, __ATOMIC_SEQ_CST)
-        );
+        execute_pe(run);
+        return 0;
+    } catch (const RunAborted &) {
+        // The failing PE already published the error and woke the run.
+    } catch (const std::exception &error) {
+        run->abort(worker, error.what());
+    } catch (...) {
+        run->abort(worker, "unknown exception");
     }
-    return 0;
+    return -1;
 }

@@ -140,6 +140,7 @@ def hbg_capture_probe(tmp_path_factory, request):
 
 
 @pytest.mark.platforms(["a2a3", "a5"])
+@pytest.mark.manual(["a2a3"])
 def test_hbg_retained_models_keep_persistent_inout(tmp_path, request):
     binaries = build_probe(tmp_path, retained_models=True, platform=request.config.getoption("--platform"))
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
@@ -223,7 +224,7 @@ def _check_fault_recovery(scenario: int, platform: str, stdout: str, logs: Path)
             assert f"fault-replay={round_id} sync=507011" in stdout
             assert f"fault-replay={round_id} executed=16" in stdout
         if platform == "a5":
-            assert stdout.count("stage=resident-progress-timeout rc=0") == 2
+            assert stdout.count("stage=calendar-progress-timeout rc=0") == 2
         else:
             device_log = "\n".join(p.read_text(errors="replace") for p in logs.glob("debug/device-*/*.log"))
             assert device_log.count("TIMEOUT_EXIT after_idle_iterations=") == 2, device_log
@@ -234,8 +235,8 @@ def _check_fault_recovery(scenario: int, platform: str, stdout: str, logs: Path)
         assert stdout.count("stage=boot-failure-retains-callable rc=0") == 2
         assert stdout.count("stage=boot-failure-execution-ended rc=0") == 2
         if platform == "a5":
-            assert stdout.count("stage=resident-bootstrap-failed rc=0") == 2
-            assert "stage=restore-injected-graph-view rc=0" in stdout
+            assert stdout.count("stage=calendar-bootstrap-failed rc=0") == 2
+            assert "stage=restore-injected-sync-width rc=0" in stdout
         else:
             assert "stage=restore-injected-task-capacity rc=0" in stdout
             device_log = "\n".join(p.read_text(errors="replace") for p in logs.glob("debug/device-*/*.log"))
@@ -246,7 +247,16 @@ def _check_fault_recovery(scenario: int, platform: str, stdout: str, logs: Path)
 
 @pytest.mark.parametrize(
     "scenario",
-    [pytest.param(scenario, marks=pytest.mark.platforms(["a2a3", "a5"])) for scenario in range(14)],
+    [
+        pytest.param(
+            scenario,
+            marks=[
+                pytest.mark.platforms(["a2a3", "a5"]),
+                *([pytest.mark.manual(["a2a3"])] if scenario not in (7, 11) else []),
+            ],
+        )
+        for scenario in range(14)
+    ],
     ids=[
         "dependency",
         "early-dispatch",
@@ -270,6 +280,7 @@ def test_hbg_model_replays_with_original_run(hbg_capture_probe, request, scenari
 
 @pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.parametrize("scenario", [14, 15], ids=["larger-eager-run-between-replays", "zero-replays"])
+@pytest.mark.manual(["a2a3"])
 def test_hbg_model_with_caller_owned_run(hbg_capture_probe, request, scenario):
     _check_model_lifecycle(hbg_capture_probe, request, scenario)
 

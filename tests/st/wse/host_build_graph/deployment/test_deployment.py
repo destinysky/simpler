@@ -176,7 +176,8 @@ def test_deployment_rejects_invalid_and_recovers(tmp_path, st_platform, native):
     worker = configured_worker(st_platform, 40)
     try:
         handle = worker.register(build_probe(st_platform))
-        for mode in (4, 5, 6, 7, 8, 10, 11, *([9] if native else [])):
+        # Modes 13–15 omit all placements, supply an extra Block, or call the generic submit API.
+        for mode in (4, 5, 6, 7, 8, 10, 11, 13, 14, 15, *([9] if native else [])):
             path = tmp_path / f"invalid-{mode}"
             args, buffers, _ = probe_args(worker, 5, mode, native, 0, 3)
             with pytest.raises(RuntimeError):
@@ -280,7 +281,9 @@ def test_deployment_sram_counter(tmp_path, st_platform):
 
 
 def test_deployment_timeout_ownership_and_close(tmp_path, st_platform):
-    gate = counter.load_gate(tmp_path, "wse_counter_probe", 12)
+    # The rotated consumer Block runs on PE 3 and PE 0. The gate reserves bit 0 for producers.
+    consumer_mask = (1 << (1 + 3)) | (1 << (1 + 0))
+    gate = counter.load_gate(tmp_path, "wse_counter_probe", consumer_mask)
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:
         worker.init()
@@ -292,8 +295,8 @@ def test_deployment_timeout_ownership_and_close(tmp_path, st_platform):
         with pytest.raises(TimeoutError):
             run.wait(timeout=0.01)
         for buffer in buffers:
-            with pytest.raises(RuntimeError, match="in.flight"):
-                worker.free(buffer.root)
+            with pytest.raises(NotImplementedError):
+                worker.free(buffer.address)
         gate.release_probe()
         run.wait()
         placements = [[1, 1], [1, 2], [0, 3], [0, 0]]
@@ -339,7 +342,7 @@ def test_deployment_cached_binding_and_predicate(tmp_path, st_platform, native):
                 skipped = sorted(
                     (event["task"], event["core"], event["pe"]) for event in events[1:] if event["kind"] == 11
                 )
-                assert skipped == [(int(native), 39, 0), (int(native) + 1, 39, 0)]
+                assert skipped == [(int(native) + stage, *expected_target(0, 40, 3, stage)) for stage in range(2)]
                 expected = 4 if native else 2
                 assert sorted(event["value"] for event in events[1:] if event["kind"] == 6) == list(
                     range(1, expected + 1)

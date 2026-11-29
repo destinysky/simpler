@@ -83,7 +83,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs core;
     core.add_output(args.tensor(0).ref());
-    rt_submit_aiv_task(0, core);
+    rt_submit_wse_task(0, core, {.placement = {{0}}});
 }
 """
 
@@ -141,7 +141,7 @@ def test_wait_timeout_retains_buffer_until_real_completion(tmp_path, st_platform
         with pytest.raises(RuntimeError, match="failed with code"):
             worker.run(handle, args, bad_config)
         assert worker.scheduler_mode_publish_count == publications
-        for option in ("enable_chip_swimlane", "enable_dump_args", "enable_pmu", "enable_scope_stats"):
+        for option in ("enable_dump_args", "enable_pmu", "enable_scope_stats"):
             unsupported = CallConfig()
             unsupported.output_prefix = str(tmp_path / "unsupported")
             setattr(unsupported, option, True)
@@ -168,8 +168,8 @@ def test_wait_timeout_retains_buffer_until_real_completion(tmp_path, st_platform
             (tmp_path / "loaded-modules.json").write_text(json.dumps(proof, indent=2))
         with pytest.raises(TimeoutError):
             run.wait(timeout=0.01)
-        with pytest.raises(RuntimeError, match="in.flight"):
-            worker.free(buffer.root)
+        with pytest.raises(NotImplementedError):
+            worker.free(buffer.address)
         if finish == "close":
             closed = threading.Event()
             errors = []

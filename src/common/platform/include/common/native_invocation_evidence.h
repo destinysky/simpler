@@ -98,6 +98,8 @@ private:
 struct NativeInvocationResultStorage {
     DeviceRunResultRegion result{};
     alignas(64) NativeInvocationEvidence evidence{};
+    // Host-owned line. A request names one live invocation; an old epoch is inert.
+    alignas(64) uint64_t peer_cancel_epoch{0};
     // Coherent A5 opretry alone initializes this control; evidence is preserved.
     OpRetryControl opretry{};
 };

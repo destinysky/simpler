@@ -152,7 +152,7 @@ hbg_case(test_hbg_graph_cache.cpp
 
 # TaskId is arch-agnostic (src/common/host_build_graph/task_id.h) and
 # header-only, so one arch's include path exercises the whole handle.
-hbg_case(test_hbg_task_id.cpp ARCHS a2a3)
+hbg_case(test_hbg_task_id.cpp ARCHS a2a3 SCOPE common)
 
 # Drives the real hbg bind/validate against a fake HostApi. bind takes the
 # resolved host-orch entry points as a parameter, so this needs no orchestration
@@ -187,8 +187,8 @@ hbg_case(test_hbg_bind_ledger.cpp
 if(TARGET test_a5_hbg_bind_ledger)
     target_link_libraries(test_a5_hbg_bind_ledger PRIVATE ${CMAKE_DL_LIBS})
     target_sources(test_a5_hbg_bind_ledger PRIVATE
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/native_graph_plan.cpp
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/async_completion_plan.cpp)
+        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/graph_validation.cpp
+        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/profiling.cpp)
 endif()
 
 # Which maker states the caller device buffers a run produces. a2a3's does; a5's makes no such

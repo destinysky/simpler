@@ -210,7 +210,6 @@ def _main(bootstrap_fd: int, tracker_fd: int, startup_fd: int) -> None:
             pipeline_depth_request=data["pipeline_depth_request"],
             automatic_admission=data["automatic_admission"],
             opretry_enabled=data["opretry_enabled"],
-            startup_deadline=data["deadline"],
             fork_inherited=False,
             expected_parent_pid=data["parent_pid"],
             shared_heap_files=data["shared_heap_files"],

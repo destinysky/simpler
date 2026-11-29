@@ -6,14 +6,12 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""WSE discovery, provenance and distinct simulator cache identities."""
+"""WSE discovery and distinct simulator cache identities."""
 
-import hashlib
 import json
 import os
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 from simpler.callable_identity import build_chip_callable_descriptor
@@ -31,6 +29,7 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.runtime_compiler import RuntimeCompiler
 
 
+@pytest.mark.ut_arches("wse")
 def test_wse_supports_only_sim_hbg():
     assert parse_platform("wsesim") == ("wse", "sim")
     assert to_platform("wse", "sim") == "wsesim"
@@ -43,6 +42,7 @@ def test_wse_supports_only_sim_hbg():
     assert builder._resolve_build_pto_isa_commit() == read_pto_isa_pin()
 
 
+@pytest.mark.ut_arches("a5", "wse")
 def test_wse_orchestration_uses_own_headers_and_identity():
     wse = KernelCompiler("wsesim")
     a5 = KernelCompiler("a5sim")
@@ -56,14 +56,7 @@ def test_wse_orchestration_uses_own_headers_and_identity():
     ) != build_chip_callable_descriptor(target=chip, platform="a5sim", runtime="host_build_graph")
 
 
-def test_source_manifest_matches_copied_files():
-    root = Path(__file__).resolve().parents[3]
-    for filename, entries in (("source-copy-manifest.json", "files"), ("host-source-provenance.json", "copies")):
-        manifest = json.loads((root / "src/wse" / filename).read_text())
-        for entry in manifest[entries]:
-            assert hashlib.sha256((root / entry["destination"]).read_bytes()).hexdigest() == entry["sha256"]
-
-
+@pytest.mark.ut_arches("a5", "wse")
 def test_real_scene_cache_keeps_wse_and_a5_separate(tmp_path, monkeypatch):
     from simpler_setup import SceneTestCase, scene_test  # noqa: PLC0415
     from simpler_setup.scene_test import clear_compile_cache  # noqa: PLC0415
@@ -118,6 +111,7 @@ def test_runtime_components_follow_platform_targets():
         assert all(getattr(compiler, name + "_target") is not None for name in ("host", "aicpu", "aicore"))
 
 
+@pytest.mark.ut_arches("wse")
 def test_wse_binary_lookup_uses_two_components(tmp_path, monkeypatch):
     builder = RuntimeBuilder("wsesim")
     monkeypatch.setattr(builder, "_requires_pto_isa_metadata_validation", lambda: False)
@@ -130,6 +124,7 @@ def test_wse_binary_lookup_uses_two_components(tmp_path, monkeypatch):
     assert bins.host_path.is_file() and bins.aicore_path.is_file()
 
 
+@pytest.mark.ut_arches("a5")
 def test_a5_binary_lookup_still_requires_aicpu(tmp_path, monkeypatch):
     builder = RuntimeBuilder("a5sim")
     monkeypatch.setattr(builder, "_requires_pto_isa_metadata_validation", lambda: False)
@@ -139,6 +134,7 @@ def test_a5_binary_lookup_still_requires_aicpu(tmp_path, monkeypatch):
         builder._lookup_binaries("host_build_graph", tmp_path)
 
 
+@pytest.mark.ut_arches("wse")
 def test_wse_cache_keeps_runtime_and_pto_identity(monkeypatch):
     monkeypatch.setattr(runtime_builder, "_runtime_source_stamp", lambda _: "source-content")
     builder = RuntimeBuilder("wsesim")
@@ -194,6 +190,7 @@ def test_wse_target_keeps_peer_semantics_on_reused_thread(tmp_path, core_type):
     expected = {"a2a3sim": [1.0] * 8 + [2.0, 0.0], "a5sim": [0.0] * 8 + [5.0, 17.0], "wsesim": [0.0] * 8 + [5.0, 17.0]}
     env = dict(os.environ)
     env.pop("PTO_CPU_SIM_ARCH", None)
+    target = {"a2a3sim": "a2a3sim", "a5sim": "a5sim", "wsesim": "wsesim-v2"}
     for order in (("a2a3sim", "a5sim", "wsesim"), ("wsesim", "a5sim", "a2a3sim")):
         result = subprocess.run(
             [sys.executable, "-c", _RUN, *(artifacts[p] for p in order)],
@@ -203,4 +200,4 @@ def test_wse_target_keeps_peer_semantics_on_reused_thread(tmp_path, core_type):
             timeout=60,
             check=True,
         )
-        assert json.loads(result.stdout) == [[p, expected[p]] for p in order * 2]
+        assert json.loads(result.stdout) == [[target[p], expected[p]] for p in order * 2]

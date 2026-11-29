@@ -35,8 +35,10 @@ uses `simpler_setup.environment.PROJECT_ROOT` to locate them.
 
 WSE kernel callers explicitly pass `core_type=""`; a homogeneous PE has no
 AIC/AIV compiler-role macro. The common compiler forwards this value unchanged.
-The shared CPU target header identifies these kernels as `wsesim`, while the
-pinned compatible PTO operations retain their existing A5 CPU semantics.
+The shared CPU target header identifies the current kernel ABI as `wsesim-v2`.
+Recompile prebuilt kernels marked `wsesim` before registering them with this
+runtime. The loader checks the marker before registering hooks because the
+shared Block slot layout changed. PTO operations retain their A5 CPU semantics.
 Kernel caching uses the existing source-include closure and compiler-logic
 identity; unrelated WSE headers do not invalidate a kernel's cache entry.
 
@@ -48,25 +50,46 @@ The default has 40 Cores, four PEs per Core, and 100 MiB SRAM per Core, includin
 a 256 KiB runtime reservation. Change this build input and rebuild to use another
 fixed device model. Configuration is not changed through Python during execution.
 
-The device owns its SRAM backing for its lifetime. One call to ordinary
-`worker.malloc(application_bytes)` acquires a Buffer covering the complete,
-contiguous application area. Its per-Core windows have fixed offsets. There is
-no individual tensor or per-Core allocation operation. Use Tensor views and the
-existing copy offsets to place data, including intermediates, in those windows.
-See [SRAM layout and ownership](sram.md) for the exact address and lifetime contract.
+Worker initialization establishes a local SRAM window per Core and an optional
+global memory window per chip. Use `worker.get_base_addr(coreid=...)` for local
+SRAM and `worker.get_base_addr(memory="global")` for chip-global memory. Both support
+byte offsets and ordinary Worker copies. See [device memory layout and ownership](sram.md)
+for the address and lifetime contract.
 
 ## Execution
 
+SS (SuperScalar) is WSE's single-Core unit of computation. Each Block runs
+one SS kernel entry, which can perform matrix operations, vector operations,
+or both. An SPMD launch runs the same SS program with a distinct `block_id`
+for each Block. A Graph expresses dependencies between these launches.
+
 Every run uses all configured Cores. A task's logical Block count comes from
 `CoreTaskArgs.launch_spec.block_num()`, independently of the device width.
-The default mapping is `core_id = block_id % core_count`. Cores with no work are
-idle; excess Blocks queue on their assigned Core. A Core executes one Block at a
-time, and the task completes once all its Blocks have finished.
+Host submission supplies a Core ID for every Block. Cores with no work are
+idle. Each PE runs its assigned Blocks in calendar order. A task completes
+once every participating PE in every Block has finished.
 
-A Block has one to four logical Threads placed on distinct local PEs. WSE
-orchestration may specify Block placement and per-Block arguments, while the
+A Block runs on one to four distinct local PEs. Each PE reads its physical
+coordinates with `get_core_id()` and `get_pe_id()`. WSE
+orchestration specifies Block placement and may provide per-Block arguments. The
 Python caller still uses ordinary `worker.submit(...)` or `worker.run(...)`.
 See [Block deployment](deployment.md).
+
+At bind, the Host builds a calendar for each Core from ordinary tasks and the
+bound Graph invocations. Each kernel Block occupies one row on its assigned
+Core. Among Blocks with the same earliest start, the Host favors the longest
+remaining dependency path, then the lower task and Block IDs. The functional
+simulator assigns each row a unit cost. Graph enter and exit nodes carry
+dependencies and occupy zero rows. All Blocks of a producer must retire before
+a dependent task can start, even when their Cores differ.
+
+The WSE planner adapts the Host scheduling policy from
+[A5 HBG #3262](https://github.com/hw-native-sys/simpler/pull/3262).
+The Host binds Graph instances and publishes each participating PE's rows
+in the order selected for its Core. During admission, the runtime resolves
+each Block's arguments into Core SRAM. Each PE advances its own calendar
+cursor and checks the producer signals for its current row. Independent
+Blocks placed on disjoint PEs can overlap on the same Core.
 
 Tensor access sets from all Blocks participate in dependency construction,
 including native Graph recording, rebinding and replay. Application Tensor
@@ -88,30 +111,59 @@ compatible PTO kernels. The temporary WSE operations are not a complete native
 Linx backend. PTO-ISA #418 is an operation-level integration reference, not a
 replacement for WSE scheduling, SRAM ownership or Worker lifetime management.
 
-With `CallConfig.output_prefix`, WSE emits `wse_events.jsonl` and
-`wse_sram.json`. Dependency capture additionally emits `deps.json`.
+With `CallConfig.output_prefix`, WSE emits `calendar.json`, `wse_events.jsonl`
+and `wse_sram.json`. Read `pes[core][pe]` in `calendar.json` to see the ordered
+work for a physical PE. Each row gives the physical `core_id` and `pe_id`,
+the task and Block, its planned tick, and `waits` (direct producer task IDs).
+Idle PEs have an empty list. A Block placed on Core 2 using PEs 3 and 2
+appears in both `pes[2][3]` and `pes[2][2]`. Both inherit the Block's planned
+tick and the task's producers. The `cores` and top-level `waits` tables give
+the planned Block schedule and task dependency graph. Ticks use the unit-cost
+model. Compare the kernel starts on each physical PE with its rows in `pes`
+to check the actual execution order. Dependency capture also emits `deps.json`.
 `wse_prepare_error.txt` records a PE run-admission failure, including runtime SRAM
-capacity exhaustion, before the execution start gate opens. Legacy device PMU,
-chip swimlane, scope-stat and argument-dump collectors are unsupported.
+capacity exhaustion, before the execution start gate opens. Device PMU, scope
+statistics and argument dumping are unsupported.
+
+### PE swimlane
+
+Set `CallConfig.enable_chip_swimlane = 1` and give `output_prefix` a directory
+before submission. After a successful run, open `wse_swimlane.pftrace` from
+that directory in Perfetto. All enabled levels (1 through 4) select the WSE
+PE trace. To retain several captures, give each run its own output directory.
+
+Tracks follow physical placement: Core 0 contains PE 0 through PE 3, followed
+by Core 1 and its four PEs, in numeric order for every configured Core. Select a
+kernel interval to see its task, Block index, and physical `core_id` and `pe_id`. The time
+axis is the simulator's monotonic clock and includes host thread scheduling.
+
+For a synchronized Group, each participating PE records `PE_ARRIVE` on its
+own track when it reaches the Group row and its predecessors have completed.
+Producer `TASK_DONE` flows end at those arrivals. The arrivals converge on a
+single `SYNC_RELEASE` on the last arriving PE, with one outgoing flow to each
+participating PE's kernel start. The time from an early arrival to release
+shows how long that PE waited for its peers.
+
+With independent start, producer `TASK_DONE` flows lead directly to each
+dependent PE's kernel start. The swimlane displays completion markers only
+for observed dependencies. For startup, shutdown and SharedTile diagnostics,
+use `wse_events.jsonl`. Match a visible event to its raw record by `seq`.
 
 ## Implementation boundary
 
 WSE implements the existing runtime C ABI in its own Host sources. The explicit
-`wse_host_runner`, `wse_runtime_api`, `wse_native_run_context` and
-`wse_launch_transaction` files own WSE execution and memory lifetime. The WSE
+`host_runner`, `runtime_api`, `run_context` and
+`launch_transaction` files own WSE execution and memory lifetime. The WSE
 Graph submit units retain complete Block access sets while reusing unchanged
 common HBG declarations and other graph algorithms.
 
-`host-source-provenance.json` records these derived sources and their maintenance
-boundary. `source-copy-manifest.json` records derived files and `reused_sources`.
-WSE directly compiles unchanged A5 PMU, profiling-copy and compiler-info sources;
-small include entries reference unchanged argument and mailbox definitions.
-Those source dependencies do not load an A5 runtime binary. Recorded source hashes
-identify the reviewed revision, not a pin: normal include dependencies and the
-runtime source stamp invalidate caches when shared inputs change.
+WSE compiles the A5 PMU, profiling-copy and compiler-info sources into its own
+runtime. Its headers also reference shared argument and mailbox definitions.
+Include dependencies and the runtime source stamp invalidate caches when shared
+inputs change.
 
-WSE predicate scenes read unchanged A5 fixture sources; all WSE execution and
-assertions remain in WSE tests. Existing A3/A5 tests and CI selection are unchanged.
+WSE predicate scenes reuse four A5 kernel fixtures. The WSE orchestration supplies
+the execution Core for each task.
 A5-only changes deliberately do not select the independent WSE scene job,
 including changes to reused sources. For changes to A5 product sources,
 `packaging-matrix` and `ut` build WSE through their default installation, covering
@@ -133,6 +185,4 @@ scope remain unchanged.
 This is CPU functional simulation, not instruction timing, physical register
 allocation or hardware execution. Communication engines, execution-fault
 recovery and forced kernel interruption are outside this backend. The supported
-user path is direct L2 WSE execution with `host_build_graph`. Whole-device SRAM
-ownership does not imply support for arbitrary Host-pointer task inputs; supply
-fixed device Tensor views through the ordinary Buffer API.
+user path is direct L2 WSE execution with `host_build_graph`. Supply local device Tensor views from the owning Worker for kernel arguments.

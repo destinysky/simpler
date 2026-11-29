@@ -206,7 +206,7 @@ figure does not certify that every attempted sample reached the host.
 
 A3 native Kernel capture supports ScopeStats as the only enabled diagnostic
 family. It uses the same caller-owned preparation and submission APIs as
-DFX-off capture. Program mode remains eager-only. HBG has no ScopeStats device
+DFX-off capture. Program has no eager/capture mode selection. HBG has no ScopeStats device
 producer; enabling this flag does not add one. A5 capture and framework graph
 capture are outside this collection contract.
 
@@ -257,7 +257,7 @@ During execution, collection can lose samples without introducing a functional
 dependency on DFX.
 
 The native qualification is
-`tests/ut/py/test_tmr_scope_capture.py`: it checks cold recording without user
+`tests/ut/py/a2a3/hardware/test_tmr_scope_capture.py`: it checks cold recording without user
 execution, original-run retirement, three numerical replays with changed input
 contents, actual outer/inner scope samples, model release, zero-replay cancellation
 and a subsequent ordinary eager run. Run it with the usual exclusive `task-submit`

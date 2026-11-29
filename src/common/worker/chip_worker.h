@@ -240,6 +240,7 @@ public:
         const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, void *caller_stream = nullptr
     );
     bool poll_native_run(const ChipWorkerNativeRun &run);
+    void bind_peer_cancel(const ChipWorkerNativeRun &run, const int32_t *request);
     void wait_native_run(const ChipWorkerNativeRun &run);
     void finalize_native_run(const ChipWorkerNativeRun &run);
 
@@ -653,6 +654,8 @@ public:
     uint64_t retained_temp_addr(uint32_t slot_id) const;
     size_t committed_device_memory() const;
     DeviceMemoryInfo device_memory_info() const;
+    bool has_fixed_memory_windows() const noexcept { return initialized_ && get_fixed_memory_window_fn_ != nullptr; }
+    std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id) const;
 
 private:
     using CreateDeviceContextFn = void *(*)();
@@ -668,6 +671,7 @@ private:
     using GetRuntimeAlignmentFn = size_t (*)();
     using GetCommittedDeviceMemoryFn = size_t (*)(void *);
     using GetDeviceMemoryInfoFn = decltype(&device_memory_info_ctx);
+    using GetFixedMemoryWindowFn = decltype(&get_fixed_memory_window_ctx);
     // From host_runtime.so. Single platform-side init that does (a) thread
     // attach + device-id record, (b) executor binary takeover, (c) onboard
     // CANN dlog sync, (d) async-DMA workspace provisioning. Reads the current
@@ -780,6 +784,7 @@ private:
     GetRuntimeAlignmentFn get_runtime_alignment_fn_ = nullptr;
     GetCommittedDeviceMemoryFn device_committed_memory_fn_ = nullptr;
     GetDeviceMemoryInfoFn device_memory_info_fn_ = nullptr;
+    GetFixedMemoryWindowFn get_fixed_memory_window_fn_ = nullptr;
     SimplerInitFn simpler_init_fn_ = nullptr;
     SimplerRegisterCallableFn register_callable_fn_ = nullptr;
     using SimplerRegisterCallableV2Fn = decltype(&simpler_register_callable_v2);
@@ -798,6 +803,7 @@ private:
     SimplerJoinedLaunchFn launch_run_joined_fn_ = nullptr;
     SimplerNativeRunFn poll_run_fn_ = nullptr;
     SimplerNativeRunFn query_run_completion_fn_ = nullptr;
+    decltype(&simpler_bind_peer_cancel) peer_cancel_fn_ = nullptr;
     SimplerNativeRunFn wait_run_fn_ = nullptr;
     SimplerNativeRunFn wait_run_completion_fn_ = nullptr;
     SimplerFinalizeRunFn finalize_run_fn_ = nullptr;
@@ -1012,6 +1018,7 @@ private:
     /** Which operation a lease is being taken for; decides blocking and the admitted phases. */
     enum class NativeRunOp : uint8_t {
         Launch,
+        BindPeerCancel,
         Poll,
         QueryCompletion,
         WaitCompletion,

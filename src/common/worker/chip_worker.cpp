@@ -341,6 +341,7 @@ void ChipWorker::init(
             module->required<DeviceReleaseCallerBuffersCtxFn>("device_release_caller_buffers_ctx");
         device_committed_memory_fn_ = module->required<GetCommittedDeviceMemoryFn>("committed_device_memory_ctx");
         device_memory_info_fn_ = module->required<GetDeviceMemoryInfoFn>("device_memory_info_ctx");
+        get_fixed_memory_window_fn_ = module->optional<GetFixedMemoryWindowFn>("get_fixed_memory_window_ctx");
         copy_to_device_ctx_fn_ = module->required<CopyToDeviceCtxFn>("copy_to_device_ctx");
         copy_from_device_ctx_fn_ = module->required<CopyFromDeviceCtxFn>("copy_from_device_ctx");
         get_runtime_size_fn_ = module->required<GetRuntimeSizeFn>("get_runtime_size");
@@ -364,6 +365,7 @@ void ChipWorker::init(
         launch_run_joined_fn_ = module->required<SimplerJoinedLaunchFn>("simpler_launch_run_joined");
         poll_run_fn_ = module->required<SimplerNativeRunFn>("simpler_poll_run");
         query_run_completion_fn_ = module->optional<SimplerNativeRunFn>("simpler_query_run_completion");
+        peer_cancel_fn_ = module->optional<decltype(&simpler_bind_peer_cancel)>("simpler_bind_peer_cancel");
         wait_run_fn_ = module->required<SimplerNativeRunFn>("simpler_wait_run");
         wait_run_completion_fn_ = module->required<SimplerNativeRunFn>("simpler_wait_run_completion");
         finalize_run_fn_ = module->required<SimplerFinalizeRunFn>("simpler_finalize_run_with_delivery");
@@ -971,6 +973,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     device_release_caller_buffers_ctx_fn_ = nullptr;
     device_committed_memory_fn_ = nullptr;
     device_memory_info_fn_ = nullptr;
+    get_fixed_memory_window_fn_ = nullptr;
     copy_to_device_ctx_fn_ = nullptr;
     copy_from_device_ctx_fn_ = nullptr;
     get_runtime_size_fn_ = nullptr;
@@ -990,6 +993,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     launch_run_joined_fn_ = nullptr;
     poll_run_fn_ = nullptr;
     query_run_completion_fn_ = nullptr;
+    peer_cancel_fn_ = nullptr;
     wait_run_fn_ = nullptr;
     wait_run_completion_fn_ = nullptr;
     finalize_run_fn_ = nullptr;
@@ -1716,6 +1720,7 @@ ChipWorker::RunStorageTag ChipWorker::read_run_storage_tag(const void *storage) 
 
 bool ChipWorker::native_run_op_admits_phase(NativeRunOp op, NativeRunPhase phase) {
     switch (op) {
+    case NativeRunOp::BindPeerCancel:
     case NativeRunOp::Launch:
         return phase == NativeRunPhase::PREPARED;
     case NativeRunOp::Poll:
@@ -2027,6 +2032,19 @@ bool ChipWorker::launch_native_run_joined(
     }
     if (failure != nullptr) std::rethrow_exception(failure);
     return !declined;
+}
+
+void ChipWorker::bind_peer_cancel(const ChipWorkerNativeRun &run, const int32_t *request) {
+    validate_execution_process();
+    void *storage = nullptr;
+    NativeRunOpLease held;
+    const NativeRunLease lease = acquire_native_run_op(run, NativeRunOp::BindPeerCancel, &storage, nullptr, &held);
+    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "bind_peer_cancel");
+    validate_execution_context();
+    const int rc =
+        peer_cancel_fn_ == nullptr ? PTO_RUNTIME_ERR_UNSUPPORTED : peer_cancel_fn_(device_ctx_, storage, request);
+    if (rc != 0 && rc != PTO_RUNTIME_ERR_UNSUPPORTED)
+        throw std::runtime_error("bind_peer_cancel failed with code " + std::to_string(rc));
 }
 
 bool ChipWorker::poll_native_run(const ChipWorkerNativeRun &run) {
@@ -2555,6 +2573,19 @@ DeviceMemoryInfo ChipWorker::device_memory_info() const {
     return info;
 }
 
+std::pair<uint64_t, uint64_t> ChipWorker::get_fixed_memory_window(int32_t core_id) const {
+    if (!initialized_) throw std::runtime_error("ChipWorker not initialized; call init() first");
+    validate_execution_context();
+    if (!has_fixed_memory_windows()) throw UnsupportedRuntimeOperation("platform has no fixed memory windows");
+    uint64_t base = 0, bytes = 0;
+    const int rc = get_fixed_memory_window_fn_(device_ctx_, core_id, &base, &bytes);
+    if (rc == PTO_RUNTIME_ERR_UNSUPPORTED) throw UnsupportedRuntimeOperation("device has no global memory window");
+    if (rc == PTO_RUNTIME_ERR_INVALID_ARGUMENT) throw std::invalid_argument("invalid memory window core ID");
+    if (rc != 0 || bytes == 0)
+        throw std::runtime_error("get_fixed_memory_window failed with code " + std::to_string(rc));
+    return {base, bytes};
+}
+
 size_t ChipWorker::host_dlopen_count() const {
     if (!initialized_) {
         return 0;
@@ -2838,6 +2869,8 @@ uint64_t ChipWorker::malloc(size_t size) {
         throw std::runtime_error("ChipWorker not initialized; call init() first");
     }
     validate_execution_context();
+    if (has_fixed_memory_windows())
+        throw UnsupportedRuntimeOperation("fixed-memory platform: use get_base_addr() instead of malloc()");
     void *ptr = device_malloc_ctx_fn_(device_ctx_, size);
     if (ptr == nullptr) {
         throw std::runtime_error("malloc failed");

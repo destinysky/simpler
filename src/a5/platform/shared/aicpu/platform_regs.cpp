@@ -46,6 +46,14 @@ void platform_signal_aicore_exit(uint64_t reg_addr) { write_reg(reg_addr, RegId:
 // inner_get_deinit_timeout_ticks declaration in platform_regs.h.
 uint64_t platform_aicore_exit_deadline() { return get_sys_cnt_aicpu() + inner_get_deinit_timeout_ticks(); }
 
+void publish_aicore_lifecycle_word(volatile uint32_t *word, uint32_t value) {
+    wmb();
+    __atomic_store_n(word, value, __ATOMIC_RELEASE);
+    // Drain the posted SET before any later publication or release of the lease.
+    (void)__atomic_load_n(word, __ATOMIC_RELAXED);
+    rmb();
+}
+
 void platform_close_aicore_window(uint64_t reg_addr) {
     // Initialize task dispatch register to idle state
     write_reg(reg_addr, RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
@@ -123,6 +131,7 @@ int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t cou
     // passes above already established it.
     int32_t rc = 0;
     for (size_t i = 0; i < count; ++i) {
+        if (remaining != 0 && targets[i].retain_until_all_ack) acknowledged[i] = false;
         if (acknowledged[i]) {
             if (targets[i].uses_dispatch_register) platform_close_aicore_window(targets[i].reg_addr);
         } else {

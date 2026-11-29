@@ -3786,6 +3786,12 @@ NB_MODULE(_task_interface, m) {
         .def("done", &ChipRun::done)
         .def("poll_wait", &ChipRun::poll_wait, nb::call_guard<nb::gil_scoped_release>())
         .def("activate", &ChipRun::activate)
+        .def(
+            "bind_peer_cancel",
+            [](ChipRun &self, uint64_t address) {
+                self.bind_peer_cancel(reinterpret_cast<const int32_t *>(address));
+            }
+        )
         .def("abandon", &ChipRun::abandon, nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("launched", &ChipRun::launched)
         .def("hold_opretry_fault", &ChipRun::hold_opretry_fault)
@@ -4359,6 +4365,19 @@ NB_MODULE(_task_interface, m) {
                 }
             },
             "Return the ACL_HBM_MEM free/total byte snapshot for this worker's device."
+        )
+        .def_prop_ro("has_fixed_memory_windows", &ChipWorker::has_fixed_memory_windows)
+        .def(
+            "get_fixed_memory_window",
+            [](const ChipWorker &self, int32_t core_id) {
+                try {
+                    return self.get_fixed_memory_window(core_id);
+                } catch (const UnsupportedRuntimeOperation &e) {
+                    PyErr_SetString(PyExc_NotImplementedError, e.what());
+                    throw nb::python_error();
+                }
+            },
+            nb::arg("core_id")
         )
         .def("_malloc_shareable", &allocate_shared_buffer, nb::arg("nbytes"))
         .def(

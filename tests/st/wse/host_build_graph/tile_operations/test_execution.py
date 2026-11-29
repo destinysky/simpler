@@ -30,10 +30,21 @@ _GATE = r"""
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
-namespace {std::mutex mutex;std::condition_variable changed;bool entered=false,released=false;unsigned mask=0;}
+#include <stdexcept>
+namespace {
+std::mutex mutex;
+std::condition_variable changed;
+bool entered = false, released = false, fail_on_release = false;
+unsigned mask = 0;
+}
 extern "C" void HOOK(int block){
  std::unique_lock lock(mutex);
- if(block==0){entered=true;changed.notify_all();changed.wait(lock,[]{return released;});}
+ if(block==0){
+    entered=true;
+    changed.notify_all();
+    changed.wait(lock,[]{return released;});
+    if (fail_on_release) throw std::runtime_error("injected SharedTile producer failure");
+ }
  else {mask|=1u<<block;changed.notify_all();}
 }
 extern "C" bool wait_probe(){
@@ -41,6 +52,12 @@ extern "C" bool wait_probe(){
  return changed.wait_for(lock,std::chrono::seconds(15),[]{return entered && (mask & MASK)==MASK;});
 }
 extern "C" void release_probe(){std::lock_guard lock(mutex);released=true;changed.notify_all();}
+extern "C" void reset_probe(int fail){
+    std::lock_guard lock(mutex);
+    entered = released = false;
+    mask = 0;
+    fail_on_release = fail;
+}
 """
 
 
@@ -126,7 +143,7 @@ def test_waiting_thread_holds_its_block_but_not_other_cores(tmp_path, st_platfor
         config = CallConfig()
         config.output_prefix = str(tmp_path)
         run = worker.submit(handle, args, config)
-        assert gate.wait_probe(), "sibling Threads and another Core did not progress while Thread 0 was held"
+        assert gate.wait_probe(), "sibling PEs and another Core did not progress while PE 0 was held"
         with pytest.raises(TimeoutError):
             run.wait(timeout=0.01)
         gate.release_probe()
@@ -134,17 +151,13 @@ def test_waiting_thread_holds_its_block_but_not_other_cores(tmp_path, st_platfor
         copy_from(worker, tensors[1], buffers[1])
         torch.testing.assert_close(tensors[1], torch.relu(tensors[0] @ tensors[0]).expand(320, 2, 2), rtol=0, atol=0)
         events = [json.loads(line) for line in (tmp_path / "wse_events.jsonl").read_text().splitlines()][1:]
-        end = {e["block"]: e["seq"] for e in events if e["kind"] == 5}
-        first_thread_end = next(e["seq"] for e in events if e["kind"] == 17 and e["block"] == 0 and e["value"] == 0)
+        first_pe_end = next(e["seq"] for e in events if e["kind"] == 17 and e["block"] == 0 and e["pe"] == 0)
         assert all(
-            next(e["seq"] for e in events if e["kind"] == 16 and e["block"] == 0 and e["value"] == thread)
-            < first_thread_end
-            for thread in (1, 2, 3)
+            next(e["seq"] for e in events if e["kind"] == 16 and e["block"] == 0 and e["pe"] == pe) < first_pe_end
+            for pe in (1, 2, 3)
         )
-        assert (
-            next(e["seq"] for e in events if e["kind"] == 16 and e["block"] == 1 and e["value"] == 0) < first_thread_end
-        )
-        assert next(e["seq"] for e in events if e["kind"] == 4 and e["block"] == 40) > end[0]
+        assert next(e["seq"] for e in events if e["kind"] == 16 and e["block"] == 1 and e["pe"] == 0) < first_pe_end
+        assert next(e["seq"] for e in events if e["kind"] == 16 and e["block"] == 40 and e["pe"] == 0) > first_pe_end
         for b in buffers:
             release_view(worker, b)
         worker.unregister(handle)
@@ -155,11 +168,33 @@ def test_waiting_thread_holds_its_block_but_not_other_cores(tmp_path, st_platfor
 
 def test_shared_state_between_threads_of_one_block(tmp_path, st_platform):
     gate = load_gate(tmp_path, "wse_shared_probe", 14)
+    tensors = [torch.tensor([[11.0, 12.0], [13.0, 14.0]]), torch.full((4, 2, 2), -99.0)]
+    # Release a failing producer only after all three consumers report WAIT from SharedTile.read(1).
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:
         worker.init()
         handle = worker.register(build_probe(st_platform, True))
-        tensors = [torch.tensor([[11.0, 12.0], [13.0, 14.0]]), torch.full((4, 2, 2), -99.0)]
+        args, buffers = prepare(worker, tensors)
+        gate.reset_probe(1)
+        failed = worker.submit(handle, args)
+        try:
+            assert gate.wait_probe(), "consumers did not reach SharedTile.read before the injected failure"
+        finally:
+            gate.release_probe()
+        with pytest.raises(RuntimeError):
+            failed.wait(timeout=15)
+        for b in buffers:
+            release_view(worker, b)
+    finally:
+        gate.release_probe()
+        worker.close()
+
+    # Execution faults terminate the Worker run lane. Open a new Worker for the successful run.
+    gate.reset_probe(0)
+    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    try:
+        worker.init()
+        handle = worker.register(build_probe(st_platform, True))
         args, buffers = prepare(worker, tensors)
         config = CallConfig()
         config.output_prefix = str(tmp_path)
@@ -167,8 +202,8 @@ def test_shared_state_between_threads_of_one_block(tmp_path, st_platform):
         assert gate.wait_probe(), "consumers did not acknowledge real waits before producer publication"
         with pytest.raises(TimeoutError):
             run.wait(timeout=0.01)
-        with pytest.raises(RuntimeError, match="in.flight"):
-            worker.free(buffers[1].root)
+        with pytest.raises(NotImplementedError):
+            worker.free(buffers[1].address)
         gate.release_probe()
         run.wait()
         copy_from(worker, tensors[1], buffers[1])
