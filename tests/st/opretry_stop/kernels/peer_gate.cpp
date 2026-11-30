@@ -64,7 +64,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         }
     }
     record[2] = static_cast<uint32_t>(mode);
-    if (mode == 6) {
+    if (mode == 5) {
         // Runtime's example/kernel_func/error_OP.cpp uses the same instruction.
         // Publish the handshake evidence before interrupting this AIV; no
         // completion condition or normal kernel return reports this failure.
@@ -86,7 +86,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
                 }
             );
     } else if (mode != 3) {
-        // Modes 4/5 deliberately withhold the protocol notification; both
+        // Mode 4 deliberately withholds the protocol notification; both
         // AIV kernels return and the runtime waits on an unmet condition.
         if (mode == 0) send_notification(peer, 1, pto::comm::NotifyOp::Set);
         save_expected_notification_counter(ctx, signals, 1);

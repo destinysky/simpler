@@ -271,6 +271,33 @@ TEST(RunCompletionFenceTest, CompletionIsStickyAcrossPolls) {
     EXPECT_EQ(fence.poll(kRunA), Completion::Complete);
 }
 
+TEST(RunCompletionFenceTest, NonblockingWaitTimeoutIsNotCompletion) {
+    FakeDevice device;
+    RunCompletionFence fence(device.ops());
+    launch(fence, device, kRunA);
+    NonblockingWait wait;
+
+    // Expire immediately, without sleeping or relying on hardware watchdog order.
+    EXPECT_EQ(fence.poll_wait(kRunA, 0, wait), SIMPLER_NATIVE_RUN_WAIT_TIMEOUT);
+    EXPECT_EQ(fence.poll(kRunA), Completion::Pending);
+    EXPECT_TRUE(fence.has_device_references(kRunA));
+    EXPECT_TRUE(fence.fenced(kRunA));
+    EXPECT_EQ(device.live_events(), 2u);
+
+    // AICPU completion alone still leaves the AICore boundary unproved.
+    device.complete_next(device.aicpu_stream(), 2);
+    EXPECT_EQ(fence.poll_wait(kRunA, 0, wait), SIMPLER_NATIVE_RUN_WAIT_TIMEOUT);
+    EXPECT_EQ(fence.poll(kRunA), Completion::Pending);
+    EXPECT_TRUE(fence.has_device_references(kRunA));
+
+    device.complete_next(device.aicore_stream(), 2);
+    EXPECT_EQ(fence.poll_wait(kRunA, 0, wait), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(fence.poll(kRunA), Completion::Complete);
+    EXPECT_EQ(device.waits(), 0);  // Nonblocking progression never calls the blocking SDK wait.
+    EXPECT_EQ(fence.retire(kRunA), 0);
+    EXPECT_EQ(fence.arm(kRunB), 0);
+}
+
 // The property the whole change exists for: a successor queued behind this run
 // must not hold its completion open.
 TEST(RunCompletionFenceTest, WorkQueuedAfterTheBoundaryDoesNotDelayCompletion) {

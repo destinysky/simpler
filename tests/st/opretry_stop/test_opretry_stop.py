@@ -15,7 +15,6 @@ import re
 import select
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -55,9 +54,8 @@ CASES = {
     "completion-invalid": 1,
     "completion-overflow": 2,
     "protocol-timeout": 4,
-    "host-wait-timeout": 5,
     "give-up": 1,
-    "aiv-trap": 6,
+    "aiv-trap": 5,
 }
 
 
@@ -111,10 +109,9 @@ def test_a5_opretry_stop(st_device_ids, tmp_path, case):
     log = tmp_path / "probe.log"
     ready = tmp_path / "probe.ready"
     env = dict(os.environ)
-    # Select which existing detector observes the same missing notification.
-    # Only host-wait-timeout intentionally puts the host wait ahead of the watchdog.
-    env["SIMPLER_SCHEDULER_TIMEOUT_MS"] = "15000" if case == "host-wait-timeout" else "3000"
-    env["SIMPLER_STREAM_SYNC_TIMEOUT_MS"] = "1000" if case == "host-wait-timeout" else "40000"
+    # Keep the production ordering: scheduler < op execution < stream wait.
+    env["SIMPLER_SCHEDULER_TIMEOUT_MS"] = "3000"
+    env["SIMPLER_STREAM_SYNC_TIMEOUT_MS"] = "40000"
     env["SIMPLER_OP_EXECUTE_TIMEOUT_US"] = "30000000"
     if case == "aiv-trap":
         # Keep the software watchdog behind the injected hardware exception.
@@ -174,8 +171,6 @@ def test_a5_opretry_stop(st_device_ids, tmp_path, case):
             assert "BC_NOT_DISPATCHED" in evidence
         else:
             assert ("GROUP_STOP_FAILED" if case == "give-up" else "GROUP_STOP_SUCCEEDED") in evidence
-    if case == "host-wait-timeout":
-        assert "native completion wait timed out" in evidence, "wrong timeout detector fired"
     expected_status = {
         "orch-fatal": -9,
         "completion-invalid": -101,
@@ -309,27 +304,11 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
             wait_until(lambda: run.done, RUN_TIMEOUT_S, "AIV trap GIVE_UP stranded the run")
         print(f"[OPRETRY_TEST] AIV_TRAP_OUTCOME={'RETAINED' if stopped else 'GIVE_UP'}", flush=True)
     else:
-        waiter = None
-        observation_errors = []
-        if case == "host-wait-timeout":
-
-            def request_observation():
-                try:
-                    run.wait(timeout=3.0)
-                except BaseException as error:
-                    observation_errors.append(error)
-
-            waiter = threading.Thread(target=request_observation)
-            waiter.start()
         wait_until(
             lambda: "GROUP_STOP_SUCCEEDED" in log.read_text(errors="replace"),
             RUN_TIMEOUT_S,
             "group STOP failed or timed out",
         )
-        if waiter is not None:
-            waiter.join(timeout=5)
-            assert not waiter.is_alive(), "observer did not return"
-            assert len(observation_errors) == 1 and isinstance(observation_errors[0], TimeoutError), observation_errors
         assert not run.done, "STOP incorrectly terminated the retained graph"
         assert domain_holder[0] in run._resources.pending_release_domains, (
             "retained run lost its communication domain owner"
