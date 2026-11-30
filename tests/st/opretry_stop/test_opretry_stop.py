@@ -291,7 +291,7 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
         wait_until(
             lambda: "GROUP_STOP_FAILED" in log.read_text(errors="replace"), RUN_TIMEOUT_S, "GIVE_UP not reported"
         )
-        wait_until(run.done, RUN_TIMEOUT_S, "GIVE_UP stranded the run")
+        wait_until(lambda: run.done, RUN_TIMEOUT_S, "GIVE_UP stranded the run")
         print("[OPRETRY_TEST] GIVE_UP_TERMINAL", flush=True)
     elif case == "aiv-trap":
         # Never D2H-read an execution whose stop was not proved. Host dispatch
@@ -303,10 +303,10 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
         )
         stopped = "GROUP_STOP_SUCCEEDED" in log.read_text(errors="replace")
         if stopped:
-            assert not run.done(), "STOP incorrectly terminated the retained graph"
+            assert not run.done, "STOP incorrectly terminated the retained graph"
             assert domain_holder[0] in run._resources.pending_release_domains
         else:
-            wait_until(run.done, RUN_TIMEOUT_S, "AIV trap GIVE_UP stranded the run")
+            wait_until(lambda: run.done, RUN_TIMEOUT_S, "AIV trap GIVE_UP stranded the run")
         print(f"[OPRETRY_TEST] AIV_TRAP_OUTCOME={'RETAINED' if stopped else 'GIVE_UP'}", flush=True)
     else:
         waiter = None
@@ -330,7 +330,7 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
             waiter.join(timeout=5)
             assert not waiter.is_alive(), "observer did not return"
             assert len(observation_errors) == 1 and isinstance(observation_errors[0], TimeoutError), observation_errors
-        assert not run.done(), "STOP incorrectly terminated the retained graph"
+        assert not run.done, "STOP incorrectly terminated the retained graph"
         assert domain_holder[0] in run._resources.pending_release_domains, (
             "retained run lost its communication domain owner"
         )
