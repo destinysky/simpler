@@ -351,10 +351,10 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
     if case.startswith("healthy"):
         worker.close()
     else:
-        # End the retained graph after assertions, then check the whole tree's
-        # teardown. The framework observer permits the original run fault only
-        # after cleanup completes; child cleanup failures must fail the test.
-        worker._worker.close()
+        # Abandon the retained run through the framework. Its references stay
+        # pinned until whole-tree teardown, without per-run domain RPCs after
+        # the native transports close. Cleanup failures still fail this probe.
+        worker._abandon_unsettled_run(run, f"opretry probe gives up after assertions: {case}")
         worker._close_framework()
     print("[OPRETRY_TEST] CLEANUP_CONFIRMED", flush=True)
     if case == "aiv-trap":
