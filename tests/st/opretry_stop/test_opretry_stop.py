@@ -351,9 +351,12 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
     if case.startswith("healthy"):
         worker.close()
     else:
-        # Stage one deliberately has no redispatch/abandon API. End the native
-        # tree only after assertions; public close would wait on the held run.
+        # End the retained graph after assertions, then check the whole tree's
+        # teardown. The framework observer permits the original run fault only
+        # after cleanup completes; child cleanup failures must fail the test.
         worker._worker.close()
+        worker._close_framework()
+    print("[OPRETRY_TEST] CLEANUP_CONFIRMED", flush=True)
     if case == "aiv-trap":
         # A's slot comes from the actual fault, not an assumed ring index.
         # Its callable hash distinguishes chip groups from the host build gate.

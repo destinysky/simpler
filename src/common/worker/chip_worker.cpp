@@ -1351,7 +1351,13 @@ bool ChipWorker::stop_opretry_run(const ChipWorkerNativeRun &run, int timeout_ms
     const auto lease = acquire_native_run_op(run, NativeRunOp::QueryCompletion, &storage, nullptr, &held);
     if (lease != NativeRunLease::Acquired) return false;
     const auto stop = runtime_module_->required<decltype(&simpler_stop_opretry_run)>("simpler_stop_opretry_run");
-    return stop(device_ctx_, storage, timeout_ms) == 0;
+    if (stop(device_ctx_, storage, timeout_ms) != 0) return false;
+    std::lock_guard<std::mutex> lock(native_run_mu_);
+    auto &entry = *native_runs_.at(run.run_epoch);
+    entry.producer_stop_confirmed = true;
+    // Completion waits consume this proof; result observation and finalize still run.
+    if (entry.phase == NativeRunPhase::LAUNCHED) entry.phase = NativeRunPhase::REAPED;
+    return true;
 }
 
 void ChipWorker::configure_launch_depth(unsigned depth) {

@@ -561,7 +561,8 @@ struct ChipRunLaneState {
                 &run->native_context_destroyed
             );
         } catch (...) {
-            finalized = no_submission_released;
+            // A stopped opretry run can report its original fault after successful cleanup.
+            finalized = no_submission_released || (opretry_frozen && run->native_context_destroyed);
             const std::exception_ptr finalize_error = std::current_exception();
             if (run->error == nullptr) run->error = finalize_error;
             if (!finalized) poison_with(run, joined_failure != nullptr ? joined_failure : finalize_error);

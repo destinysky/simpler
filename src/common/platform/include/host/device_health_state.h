@@ -49,14 +49,14 @@
 class DeviceHealthState {
 public:
     /**
-     * A notice naming this device. The device is suspect from here until a
-     * confirmed reset retires the generation, and admission refuses new runs
-     * while it is — see `device_admits_new_run`.
+     * A notice naming this device. Ordinarily it refuses new admission until
+     * a confirmed reset. Opretry may defer isolation while retaining the code
+     * and counters; this never clears an existing suspicion.
      *
      * Returns whether this call is what made it suspect, so a caller can log
      * and recover once per fault rather than once per notice.
      */
-    bool note_own_device_fault(uint32_t error_code) {
+    bool note_own_device_fault(uint32_t error_code, bool defer_isolation = false) {
         own_faults_.fetch_add(1, std::memory_order_acq_rel);
         // First, not last: a fault cascade's later codes are consequences of its
         // first, so the first is the one worth keeping. Same rule as the
@@ -66,7 +66,12 @@ public:
             expected, error_code == 0 ? kUnspecifiedFault : error_code, std::memory_order_acq_rel,
             std::memory_order_relaxed
         );
-        return !suspect_.exchange(true, std::memory_order_acq_rel);
+        return !defer_isolation && !suspect_.exchange(true, std::memory_order_acq_rel);
+    }
+
+    /** Apply recorded isolation at opretry termination without counting the notice again. */
+    bool isolate_recorded_fault() {
+        return first_error_code() != 0 && !suspect_.exchange(true, std::memory_order_acq_rel);
     }
 
     /**
@@ -118,7 +123,7 @@ public:
     // ===== Generation-scoped: retired by a confirmed reset =====
 
     bool suspect() const { return suspect_.load(std::memory_order_acquire); }
-    /** The first fault's code in the current generation, or 0 while healthy. */
+    /** The first recorded fault's code in the current generation, or 0 if none was recorded. */
     uint32_t first_error_code() const { return first_error_code_.load(std::memory_order_acquire); }
     /** How many generations this device has been through. Never retired. */
     uint64_t generation() const { return generation_.load(std::memory_order_acquire); }

@@ -2678,9 +2678,15 @@ int simpler_stop_opretry_run(DeviceContextHandle ctx, RuntimeHandle runtime, int
         if (state == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
         if (state->launch_not_started_proven || state->physical_complete) return 0;
         if (!state->active_execution) return PTO_RUNTIME_ERR_INVALID_STATE;
-        const int rc = state->runner->enter_run_thread();
+        int rc = state->runner->enter_run_thread();
         if (rc != 0) return rc;
-        return state->runner->stop_opretry_execution(*state->active_execution, timeout_ms);
+        rc = state->runner->stop_opretry_execution(*state->active_execution, timeout_ms);
+        if (rc == 0) {
+            // STOP proves last use, not a successful execution verdict or owner retirement.
+            state->physical_complete = true;
+            note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
+        }
+        return rc;
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -2985,13 +2991,14 @@ static int finalize_native_run(
                 // promises — so it can name a fault from an earlier run than this
                 // one, and cannot say whether any run was impaired. `execution_rc`
                 // is settled above and is not read or written here; a matched
-                // notice refuses *future* admission and nothing else.
+                // notice affects future admission, with opretry isolation possibly deferred.
                 const uint64_t own_stream_faults = state->runner->consume_device_fault_notices();
                 if (own_stream_faults != 0) {
                     LOG_WARN(
                         "device fault channel matched %llu notice(s) to this runner's run streams while finalizing "
-                        "%s; this run's own outcome is unchanged and the device refuses further admission",
-                        static_cast<unsigned long long>(own_stream_faults), state->trace_attrs
+                        "%s; this run's own outcome is unchanged (suspect=%d)",
+                        static_cast<unsigned long long>(own_stream_faults), state->trace_attrs,
+                        state->runner->device_health().suspect() ? 1 : 0
                     );
                 }
             }

@@ -118,7 +118,7 @@ struct NativeRunContext {
     }
 
     int await_peer_cancel_progress() {
-        if (peer_cancel_request != nullptr) {
+        if (peer_cancel_request != nullptr && !physical_complete) {
             const int timeout_ms = runner->peer_cancel_wait_timeout_ms();
             const auto start = std::chrono::steady_clock::now();
             // Keep short completions fast, but let a healthy long-running kernel

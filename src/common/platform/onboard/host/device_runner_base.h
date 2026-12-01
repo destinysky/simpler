@@ -1287,9 +1287,9 @@ public:
      * Consume every notification reported since this runner last looked, and
      * return how many named a stream **this runner's runs submit on**.
      *
-     * A notice that matches refuses this runner's *future* admission, through
-     * the suspicion `accepts_new_run` reads. It decides no run: the notice names
-     * a device and a stream, carries no run identity, and can arrive late (16 s
+     * A matched notice normally refuses future admission; opretry may defer
+     * isolation for an execution fault it owns. It decides no run: the notice
+     * names a device and a stream, carries no run identity, and can arrive late (16 s
      * is the longest lag measured, not a bound), so it can name a fault from an
      * earlier run than the one being finalized. It starts no drain, reset or
      * recovery either, and reclaims nothing.
@@ -2180,6 +2180,9 @@ public:
 protected:
     // Architecture-specific bind used by attach_current_thread and teardown.
     virtual int bind_current_thread(int device_id);
+
+    // Only an execution fault already owned by opretry may defer notice isolation.
+    virtual bool defer_device_fault_isolation() const { return false; }
 
     // Context-fixed architecture resources use the real hidden control stream.
     // Per-call thread selection and Program's lazy initialization stay separate.

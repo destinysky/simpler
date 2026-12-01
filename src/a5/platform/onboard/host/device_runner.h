@@ -310,6 +310,7 @@ private:
     // Both keep admission closed until owner recovery or terminal quarantine.
     void mark_device_unusable(int runtime_rc) override;
     void recover_device_or_mark_unusable(int aicore_rc) override;
+    bool defer_device_fault_isolation() const override { return opretry_enabled_ && opretry_deferred_error_ != 0; }
 
     // Force-reset the card via aclrtResetDeviceForce to clear an op-timeout
     // sticky-error that the soft rtDeviceReset cannot (verified: a soft reset

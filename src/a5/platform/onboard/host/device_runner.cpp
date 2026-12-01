@@ -809,6 +809,9 @@ void DeviceRunner::end_opretry() {
     // A completed observer can already have released its carrier. Preserve
     // its deferred SDK failure until terminal teardown takes ownership.
     if (opretry_deferred_error_ != 0) {
+        if (device_health_.isolate_recorded_fault()) {
+            LOG_WARN("[OPRETRY] DEVICE_FAULT_ISOLATION_APPLIED code=%u", device_health_.first_error_code());
+        }
         mark_device_unusable(opretry_deferred_error_);
         opretry_deferred_error_ = 0;
     }

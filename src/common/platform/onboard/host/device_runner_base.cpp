@@ -5264,7 +5264,7 @@ uint64_t DeviceRunnerBase::consume_device_fault_notices() noexcept {
                 return;
             }
             ++own;
-            device_health_.note_own_device_fault(notice.error_code);
+            device_health_.note_own_device_fault(notice.error_code, defer_device_fault_isolation());
         });
     // Counted process-wide: several devices can report into one ring, and it
     // reserves no share per device. An undelivered notice may have named a run
@@ -5288,8 +5288,8 @@ uint64_t DeviceRunnerBase::consume_device_fault_notices() noexcept {
     device_health_.note_undelivered_notices(progress.lost, progress.newly_dropped);
     if (own == 0) return own;
 
-    // A matched notice refuses future admission, and nothing more. `accepts_new_run`
-    // reads the suspicion this recorded; no drain, reset or recovery starts here, and
+    // A matched notice normally refuses future admission; opretry may defer isolation.
+    // No drain, reset or recovery starts here, and
     // the run being finalized keeps the outcome its own channels gave it — a notice
     // carries no run identity and can arrive late (16 s is the longest lag measured,
     // not a bound), so it can name a fault from an earlier run than this one.
@@ -5306,9 +5306,10 @@ uint64_t DeviceRunnerBase::consume_device_fault_notices() noexcept {
     // that faulted underneath it, both measured here.
     LOG_ERROR(
         "device %d: fault channel matched %llu notice(s) to its run streams (first code=%u, generation=%llu). "
-        "Admission is refused until a confirmed reset retires this generation; no run's outcome is changed by it.",
+        "Isolation is %s; no run's outcome is changed by it.",
         device_id_, static_cast<unsigned long long>(own), device_health_.first_error_code(),
-        static_cast<unsigned long long>(device_health_.generation())
+        static_cast<unsigned long long>(device_health_.generation()),
+        device_health_.suspect() ? "required until a confirmed reset" : "deferred to opretry termination"
     );
     return own;
 }
