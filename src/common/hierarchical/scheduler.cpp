@@ -112,6 +112,7 @@ void Scheduler::start(const Config &cfg) {
     opretry_frozen_.store(false);
     opretry_give_up_.store(false);
     opretry_task_ = INVALID_SLOT;
+    opretry_error_.clear();
     opretry_completion_.reset();
 
     {
@@ -162,6 +163,7 @@ void Scheduler::worker_fault(const WorkerCompletion &completion) {
     auto &slot = *cfg_.ring->slot_state(completion.task_slot);
     if (slot.worker_type != WorkerType::NEXT_LEVEL) return;
     opretry_task_ = completion.task_slot;
+    opretry_error_ = completion.error_message;
     opretry_frozen_.store(true, std::memory_order_release);
     const auto deadline =
         cfg_.opretry_timeout_s == 0 ?
@@ -256,10 +258,13 @@ void Scheduler::worker_done(WorkerCompletion completion) {
         cfg_.note_endpoint_capacity_cb(completion.worker_id, completion.admissible_run_resource_sets);
     }
     if (cfg_.opretry_enabled && is_failure(completion.outcome)) worker_fault(completion);
-    bool failure_reported = is_failure(completion.outcome) &&
-                            !(opretry_frozen() && completion.task_slot == opretry_task_ && !opretry_give_up_.load());
+    const bool opretry_member = opretry_frozen() && completion.task_slot == opretry_task_;
+    // A peer's coordinated STOP must not replace the fault that froze this task.
+    const std::string &failure_message = opretry_member ? opretry_error_ : completion.error_message;
+    bool failure_reported =
+        is_failure(completion.outcome) && !(opretry_member && !opretry_give_up_.load() && !stop_requested_.load());
     if (failure_reported && cfg_.on_task_failed_cb) {
-        cfg_.on_task_failed_cb(completion.task_slot, completion.error_message);
+        cfg_.on_task_failed_cb(completion.task_slot, failure_message);
     }
     if (failure_reported) cfg_.manager->request_peer_cancel(s.run_id);
 
@@ -344,8 +349,8 @@ void Scheduler::worker_done(WorkerCompletion completion) {
     }
 
     if (!failure_reported && is_failure(completion.outcome) &&
-        !(opretry_frozen() && completion.task_slot == opretry_task_ && !opretry_give_up_.load())) {
-        if (cfg_.on_task_failed_cb) cfg_.on_task_failed_cb(completion.task_slot, completion.error_message);
+        !(opretry_member && !opretry_give_up_.load() && !stop_requested_.load())) {
+        if (cfg_.on_task_failed_cb) cfg_.on_task_failed_cb(completion.task_slot, failure_message);
         cfg_.manager->request_peer_cancel(s.run_id);
     }
 
@@ -412,7 +417,7 @@ void Scheduler::run() {
         std::lock_guard<std::mutex> loop_lk(loop_mu_);
 
         cfg_.manager->progress();
-        if ((stop_requested_.load() || opretry_give_up_.load()) && opretry_completion_) {
+        if (opretry_give_up_.load() && opretry_completion_) {
             auto completion = std::move(*opretry_completion_);
             opretry_completion_.reset();
             on_task_complete(completion);
@@ -474,6 +479,17 @@ void Scheduler::run() {
                         completion_queue_.pop();
                     }
                     on_task_complete(completion);
+                }
+                if (cfg_.opretry_enabled && opretry_frozen()) {
+                    // Close abandons redispatch. Retained completions and READY roots
+                    // must terminate before the scheduler leaves the graph.
+                    if (opretry_completion_) {
+                        auto completion = std::move(*opretry_completion_);
+                        opretry_completion_.reset();
+                        cfg_.on_task_failed_cb(completion.task_slot, opretry_error_);
+                        on_task_complete(completion);
+                    }
+                    fail_ready_tasks_on_opretry_give_up();
                 }
                 break;  // loop_lk released on scope exit before exiting run()
             }
@@ -589,7 +605,7 @@ void Scheduler::try_consume(TaskSlot slot) {
 }
 
 void Scheduler::fail_ready_tasks_on_opretry_give_up() {
-    // GIVE_UP stops all endpoints; queued roots still owe normal failure propagation.
+    // Opretry termination stops all endpoints; queued roots still owe failure propagation.
     const auto fail = [this](TaskSlot slot) {
         auto &task = *cfg_.ring->slot_state(slot);
         if (task.state.load(std::memory_order_acquire) != TaskState::READY) return;
