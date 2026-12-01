@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include "calendar_sync.h"
 #include "common/hardware_spec.h"
 #include "scheduler/scheduler_graph.h"
 
@@ -45,7 +46,6 @@ struct CalendarRow {
     // Unit-cost earliest start. This is an ordering witness, independent of wall time.
     uint32_t tick;
 };
-inline constexpr uint32_t PE_CALENDAR_VERSION = 6;
 }  // namespace wse
 
 struct WseGraphDescriptor {
@@ -58,7 +58,7 @@ struct WseGraphDescriptor {
     uint64_t calendar_indices_offset, calendar_rows_offset;
     // Each (Core, PE) queue holds uint32_t indices into the Core Block rows.
     uint64_t pe_calendar_indices_offset, pe_calendar_rows_offset;
-    uint32_t pe_calendar_row_count, pe_calendar_version;
+    uint32_t pe_calendar_row_count;
 };
 
 enum class WseEventKind : uint32_t {
@@ -74,25 +74,28 @@ enum class WseEventKind : uint32_t {
     RUN_DONE,
     STOP,
     BLOCK_SKIPPED,
-    OP_PUBLISH,
-    OP_WAIT,
-    OP_READ,
-    OP_CONSUMED,
-    THREAD_BEGIN,
+    THREAD_BEGIN = 16,  // Numeric IDs are persisted in wse_events.jsonl.
     THREAD_END,
-    PE_ARRIVE,
-    SYNC_RELEASE
+    INPUTS_READY,
+    GROUP_START_READY,
+    ROW_BEGIN,
+    READY,
+    READ_ROW,
+    CHECK_PREDECESSORS,
+    WAIT_PREDECESSORS,
+    WAIT_GROUP_START,
+    PREPARE_ARGUMENTS,
+    RETIRE_ROW,
+    ROW_RETIRED
 };
 struct WseEvent {
     uint64_t sequence;
     uint64_t task;
-    uint64_t value;
+    uint64_t value;  // Duration in ns for scheduler phases, event-specific payload otherwise.
     uint32_t core;
     uint32_t pe;
     uint32_t block;
     WseEventKind kind;
-    uint32_t slot;
-    uint64_t generation;
     uint64_t monotonic_ns;
 };
 
@@ -105,7 +108,6 @@ enum class WseSectionKind : uint32_t {
     CORE_CONTROL = 8,
     BLOCK_QUEUE = 9,
     ALLOCATIONS = 10,
-    TASK_SIGNAL = 11,
     PE_CALENDAR = 12,
 };
 inline const char *wse_section_name(WseSectionKind kind) {
@@ -128,8 +130,6 @@ inline const char *wse_section_name(WseSectionKind kind) {
         return "allocations";
     case WseSectionKind::PE_CALENDAR:
         return "pe_calendar";
-    case WseSectionKind::TASK_SIGNAL:
-        return "task_signal";
     }
     return "unknown";
 }
@@ -142,11 +142,10 @@ struct WseMemorySection {
 
 struct WseRun;
 extern "C" {
-// Version 8 records sync-start arrivals from each participating physical PE.
-// A mismatched Host/PE pair must fail at load time.
-WseRun *wse_create_run_v8(
+WseRun *wse_create_run(
     const WseGraphDescriptor *, uint32_t cores, uint64_t epoch, const wse::SramRegion *, uint32_t region_count,
-    const wse::SramAllocation *, uint32_t allocation_count, uint32_t capture_timestamps, char *error, size_t error_size
+    const wse::SramAllocation *, uint32_t allocation_count, const WseCalendarBinding *sync, uint32_t swimlane_level,
+    char *error, size_t error_size
 );
 uint64_t wse_runtime_used(const WseRun *, uint32_t core);
 const WseMemorySection *wse_memory_sections(const WseRun *, uint64_t *count);
@@ -154,6 +153,6 @@ uint64_t wse_control_address(const WseRun *, uint32_t core);
 void wse_destroy_run(WseRun *);
 int wse_execute_pe(WseRun *, uint32_t worker);
 // UINT32_MAX selects logical completions emitted during host preparation.
-const WseEvent *wse_run_events_v8(const WseRun *, uint32_t worker, uint64_t *count);
+const WseEvent *wse_run_events(const WseRun *, uint32_t worker, uint64_t *count);
 uint64_t wse_completed_tasks(const WseRun *);
 }

@@ -4687,6 +4687,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         if not staged.ended_published:
                             # An explicit wait must reach the native bounded wait even
                             # when a hung launch never reports physical END on its own.
+                            # A prepare frame may arrive after this loop's frame scan. Consume it
+                            # before a blocking wait takes the only thread serving this mailbox.
+                            if any(_mailbox_load_i32(addr + _OFF_STATE) == _PREPARE_READY for addr in frame_addrs):
+                                break
                             if opretry_enabled and not staged.chip_run.poll_wait():
                                 continue  # Return to mailbox control before the next wait step.
                             staged.chip_run.wait()

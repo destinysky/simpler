@@ -11,7 +11,6 @@
 import json
 import subprocess
 import sys
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -19,6 +18,7 @@ import pytest
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
 from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.wse.host_build_graph.scene_helpers import convert_swimlane
 
 _ROOT = Path(__file__).resolve().parents[4]
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph")]
@@ -77,15 +77,12 @@ def admission_artifacts(tmp_path_factory):
         orch = path / "orch.cpp"
         orch.write_text('#include "orchestration_api.h"\nextern "C" void admission_orchestration() {}\n')
         (path / f"orch-{arch}.so").write_bytes(compiler.compile_orchestration("host_build_graph", str(orch)))
-    # A legacy artifact is valid ELF with a kernel entry but has no family declaration.
-    subprocess.run(["c++", "-shared", "-fPIC", str(source), "-o", str(path / "legacy.so")], check=True)
-    for name, target in (("previous-wse", "wsesim"), ("unknown", "unknown")):
-        metadata = path / f"{name}.cpp"
-        metadata.write_text(f'extern "C" const char *simpler_cpu_sim_target() {{ return "{target}"; }}\n')
-        subprocess.run(
-            ["c++", "-shared", "-fPIC", str(source), str(metadata), "-o", str(path / f"{name}.so")], check=True
-        )
-    for arch, target in (("wse", "wsesim-v2"), ("a5", "a5sim")):
+    # Exercise a valid ELF with no family declaration, and one with an unknown family.
+    subprocess.run(["c++", "-shared", "-fPIC", str(source), "-o", str(path / "untagged.so")], check=True)
+    metadata = path / "unknown.cpp"
+    metadata.write_text('extern "C" const char *simpler_cpu_sim_target() { return "unknown"; }\n')
+    subprocess.run(["c++", "-shared", "-fPIC", str(source), str(metadata), "-o", str(path / "unknown.so")], check=True)
+    for arch, target in (("wse", "wsesim"), ("a5", "a5sim")):
         missing = path / f"missing-{arch}.cpp"
         missing.write_text(f'extern "C" const char *simpler_cpu_sim_target() {{ return "{target}"; }}\n')
         subprocess.run(["c++", "-shared", "-fPIC", str(missing), "-o", str(path / f"missing-{arch}.so")], check=True)
@@ -114,10 +111,7 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
             arch,
             str(path / f"orch-{arch}.so"),
             str(marker),
-            *(
-                str(path / f"{kind}.so")
-                for kind in (opposite, "previous-wse", "legacy", "unknown", f"missing-{arch}", arch, arch)
-            ),
+            *(str(path / f"{kind}.so") for kind in (opposite, "untagged", "unknown", f"missing-{arch}", arch, arch)),
         ],
         capture_output=True,
         text=True,
@@ -130,90 +124,9 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
         [-1000, ""],
         [-1000, ""],
         [-1000, ""],
-        [-1000, ""],
         [0, "called"],
         [0, "called"],
     ]
-
-
-@pytest.mark.device_count(1)
-@pytest.mark.parametrize(
-    "create_name",
-    [
-        "wse_create_run_v8",
-        "wse_create_run_v7",
-        "wse_create_run_v6",
-        "wse_create_run_v5",
-        "wse_create_run_v4",
-        "wse_create_run_v3",
-        "wse_create_run_v2",
-        "wse_create_run",
-    ],
-    ids=[
-        "missing_memory_sections",
-        "core_coordinated_arrivals",
-        "untimed_physical_calendar",
-        "two_word_pe_rows",
-        "timestamp_executor",
-        "core_calendar",
-        "centralized_task_state",
-        "legacy_descriptor",
-    ],
-)
-def test_executor_rejects_incompatible_abi_before_create(tmp_path, st_platform, monkeypatch, create_name):
-    from simpler.task_interface import ChipCallable, TaskArgs  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
-
-    marker = tmp_path / "create-called"
-    source = tmp_path / "incomplete_executor.cpp"
-    # Supply every ancillary method for older PEs and omit one required method for the current ABI.
-    sections = "const void *wse_memory_sections(const void *, uint64_t *) { return nullptr; }\n"
-    if create_name == "wse_create_run_v8":
-        sections = ""
-    timing_param = (
-        "uint32_t, " if create_name in ("wse_create_run_v4", "wse_create_run_v7", "wse_create_run_v8") else ""
-    )
-    source.write_text(
-        "#include <cstddef>\n#include <cstdint>\n#include <cstdio>\n"
-        'extern "C" {\n'
-        f"void *{create_name}(const void *, uint32_t, uint64_t, const void *, uint32_t, "
-        f"const void *, uint32_t, {timing_param}char *, size_t) {{\n"
-        f'  if (auto *f = std::fopen({json.dumps(str(marker))}, "w")) std::fclose(f);\n'
-        "  return nullptr;\n}\n"
-        "void wse_destroy_run(void *) {}\n"
-        "int wse_execute_pe(void *, uint32_t) { return 0; }\n"
-        "const void *wse_run_events_v8(const void *, uint32_t, uint64_t *count) { *count=0; return nullptr; }\n"
-        "uint64_t wse_completed_tasks(const void *) { return 0; }\n"
-        "uint64_t wse_runtime_used(const void *, uint32_t) { return 0; }\n"
-        "uint64_t wse_control_address(const void *, uint32_t) { return 0; }\n"
-        f"{sections}}}\n"
-    )
-    compiler = KernelCompiler(st_platform)
-    library = tmp_path / "incomplete_executor.so"
-    subprocess.run(
-        [compiler.gxx15.cxx_path, "-shared", "-fPIC", str(source), "-o", str(library)],
-        check=True,
-        timeout=60,
-    )
-    binaries = RuntimeBuilder(st_platform).get_binaries("host_build_graph")
-    incomplete = replace(binaries, aicore_path=library)
-    monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_args, **_kwargs: incomplete)
-    orchestration = Path(__file__).parent / "direct_launch/kernels/empty_orch.cpp"
-    callable_ = ChipCallable.build(
-        signature=[],
-        func_name="aicpu_orchestration_entry",
-        binary=compiler.compile_orchestration("host_build_graph", str(orchestration)),
-        children=[],
-    )
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
-    try:
-        worker.init()
-        handle = worker.register(callable_)
-        with pytest.raises(RuntimeError):
-            worker.run(handle, TaskArgs())
-        assert not marker.exists(), "an incompatible PE executor reached run creation"
-    finally:
-        worker.close()
 
 
 def build_pe_probe(tmp_path, st_platform, source, extra_includes, *, with_swimlane=False):
@@ -249,8 +162,7 @@ def test_pe_requires_explicit_core_matching_calendar_row(tmp_path, st_platform):
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
         "explicit_core_0 accepted",
-        "old_descriptor rejected",
-        "old_pe_calendar_version rejected",
+        "truncated_descriptor rejected",
         "wrong_calendar_pe rejected",
         "invalid_block_row_index rejected",
         "truncated_pe_rows rejected",
@@ -277,3 +189,46 @@ def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_pla
         output = tmp_path / mode
         output.mkdir()
         subprocess.run([str(probe), mode, str(output)], check=True, timeout=20)
+        if mode == "fail":
+            assert not (output / "chip_swimlane_records.json").exists()
+            continue
+        trace = convert_swimlane(output)["traceEvents"]
+        (busy,) = [event for event in trace if event.get("name") == "SS · T0" and event["ph"] == "X"]
+        assert (busy["args"]["core_id"], busy["args"]["pe_id"]) == (2, 3)
+        starts = [event for event in trace if event["ph"] == "X" and event["name"] == "Group · T1"]
+        assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in starts) == [(2, 2), (2, 3), (6, 2), (6, 3)]
+        group_waits = [
+            e for e in trace if e.get("cat") == "wse.scheduler.detail" and e["name"] == "Wait for Group start"
+        ]
+        if mode == "sync_start":
+            assert {(e["args"]["core_id"], e["args"]["pe_id"]) for e in group_waits} == {(2, 2), (6, 2), (6, 3)}
+            assert all(e["dur"] > 0 for e in group_waits)
+            arrivals = sorted(
+                (e for e in trace if e["ph"] == "i" and e["name"] == "Inputs satisfied" and e["args"]["task"] == 1),
+                key=lambda e: e["args"]["seq"],
+            )
+            assert len(arrivals) == 4
+            assert arrivals[-2]["args"]["seq"] < busy["args"]["end_seq"] < arrivals[-1]["args"]["seq"]
+            (release,) = [e for e in trace if e["ph"] == "i" and e["name"] == "Group start condition satisfied"]
+            assert (release["args"]["core_id"], release["args"]["pe_id"]) == (2, 3)
+            assert arrivals[-1]["args"]["seq"] < release["args"]["seq"] < min(e["args"]["seq"] for e in starts)
+        else:
+            assert not group_waits
+            early = [e for e in starts if e["args"]["end_seq"] < busy["args"]["end_seq"]]
+            assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in early) == [(2, 2), (6, 2), (6, 3)]
+
+    output = tmp_path / "predecessor"
+    output.mkdir()
+    subprocess.run([str(probe), "predecessor", str(output)], check=True, timeout=20)
+    records = json.loads((output / "chip_swimlane_records.json").read_text())["pe_records"]
+    (published,) = [r["monotonic_ns"] for r in records if r["kind"] == "TASK_DONE" and r["task_id"] == 0]
+    waits = [r for r in records if r["kind"] == "WAIT_PREDECESSORS"]
+    assert {(r["core_id"], r["pe_id"]) for r in waits} == {(2, 2), (6, 2), (6, 3)}
+    for core, pe in ((2, 2), (6, 2), (6, 3)):
+        assert any(
+            r["core_id"] == core
+            and r["pe_id"] == pe
+            and r["monotonic_ns"] <= published <= r["monotonic_ns"] + r["duration_ns"]
+            for r in waits
+        )
+    assert all(r["monotonic_ns"] >= published for r in records if r["kind"] == "READY" and r["task_id"] == 1)

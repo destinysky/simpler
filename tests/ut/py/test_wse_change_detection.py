@@ -20,6 +20,10 @@ _ROOT = Path(__file__).resolve().parents[3]
 _WSE_PY_UT = "tests/ut/py/wse/test_wse_tile_operations.py"
 
 
+_WSE_TOOL = "simpler_setup/tools/wse/memory_report.html"
+_SHARED_CONVERTER = "simpler_setup/tools/swimlane_converter.py"
+
+
 def _detect(tmp_path, files=None, *, base_sha=None):
     workflow = yaml.safe_load((_ROOT / ".github/workflows/_detect-changes.yml").read_text())
     script = next(step["run"] for step in workflow["jobs"]["detect"]["steps"] if step.get("id") == "check")
@@ -52,7 +56,21 @@ def _detect(tmp_path, files=None, *, base_sha=None):
         ("tests/st/a5/host_build_graph/vector_example/test_vector_example.py", (False, True, False), (True, False)),
         ("tests/support/a5/host_build_graph/spmd/kernels/record_slot_0.cpp", (False, True, False), (True, True)),
         ("src/a2a3/platform/sim/host/device_runner.cpp", (True, False, False), (True, True)),
+        *[
+            (f"tests/st/a2a3/kernel_capture/{path}", (True, True, False), (True, False))
+            for path in (
+                "test_hbg_capture.py",
+                "test_capture_capacity.py",
+                "_capture_capacity.py",
+                "native/capture_capacity_observer.cpp",
+                "native/hbg_step.cpp",
+            )
+        ],
+        ("tests/st/a2a3/kernel_capture/native/capture_recovery_a5.cpp", (False, True, False), (True, False)),
+        ("tests/st/a2a3/kernel_capture/native/capture_recovery_a2a3.cpp", (True, False, False), (True, False)),
         ("simpler_setup/kernel_compiler.py", (True, True, True), (True, True)),
+        (_WSE_TOOL, (False, False, True), (True, True)),
+        (f"{_WSE_TOOL}\n{_SHARED_CONVERTER}", (True, True, True), (True, True)),
         ("tools/foo.py", (True, True, True), (False, True)),
         (".github/workflows/_st-sim-wse.yml", (True, True, True), (True, True)),
         ("unclassified/new_file.cpp", (True, True, True), (True, True)),
@@ -76,9 +94,11 @@ def test_architecture_flags_from_actual_detector(tmp_path, files, arches, catego
     assert tuple(flags[arch + "_changed"] == "true" for arch in ("a2a3", "a5", "wse")) == arches
     assert tuple(flags[category + "_affected"] == "true" for category in ("st", "ut")) == categories
     selected = _selected_jobs(flags)
-    _, a5, wse = arches
+    a2a3, a5, wse = arches
     st, ut = categories
     assert ("ut" in selected) == ut
+    assert ("st-onboard-a2a3" in selected) == (a2a3 and st)
+    assert ("st-onboard-a5" in selected) == (a5 and st)
     assert ("st-framework-a5" in selected) == (a5 and st)
     assert ("st-sim-a5" in selected) == (a5 and st)
     assert ("st-sim-wse" in selected) == (wse and st)
@@ -122,6 +142,8 @@ def _selected_jobs(flags):
     ("files", "cpu_arches", "hardware", "sdk"),
     [
         ("docs/ci.md", "", "", ""),
+        (_WSE_TOOL, "wse", "", ""),
+        (f"{_WSE_TOOL}\n{_SHARED_CONVERTER}", "a2a3,a5,wse", "a2a3,a5", "a2a3,a5"),
         ("tests/st/a5/host_build_graph/test_scene.py", "", "", ""),
         ("tests/st/a5/test_scene.py\n" + _WSE_PY_UT, "wse", "", ""),
         ("tests/st/wse/test_scene.py\ntests/ut/py/a2a3/test_runtime.py", "a2a3", "", ""),

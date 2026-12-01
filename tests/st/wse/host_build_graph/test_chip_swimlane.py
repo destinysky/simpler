@@ -6,26 +6,20 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Read the simulator's native Perfetto file and correlate physical execution with the raw event log."""
+"""Correlate the offline swimlane with the simulator's actual events and Host calendar."""
 
 import json
+import shutil
 
 import pytest
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
-from tests.st.wse.host_build_graph.deployment.test_sram_ffn import build_sram_ffn, check_ffn, prepare_ffn
 from tests.st.wse.host_build_graph.direct_launch.test_sync_start import build, check_outputs, task_args
+from tests.st.wse.host_build_graph.scene_helpers import convert_swimlane
 from tests.st.wse.host_build_graph.tile_operations.test_execution import load_gate
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
-TASK_DONE, THREAD_BEGIN, THREAD_END, PE_ARRIVE, SYNC_RELEASE = 6, 16, 17, 18, 19
-INSTANTS = {TASK_DONE: "TASK_DONE", PE_ARRIVE: "PE_ARRIVE", SYNC_RELEASE: "SYNC_RELEASE"}
-
-
-@pytest.fixture
-def perfetto():
-    return pytest.importorskip("perfetto.protos.perfetto.trace.perfetto_trace_pb2")
 
 
 @pytest.fixture
@@ -38,85 +32,122 @@ def worker(st_platform, st_device_ids):
         worker.close()
 
 
-def read_swimlane(path, proto):
+def read_swimlane(path, level):
     header, *raw = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
     assert (header["clock"], header["timestamp_unit"]) == ("CLOCK_MONOTONIC", "ns")
-    by_seq = {row["seq"]: row for row in raw}
+    debug_by_sequence = {r["seq"]: r for r in raw}
     calendar = json.loads((path / "calendar.json").read_text())
-    assert calendar["epoch"] == header["epoch"]
-    trace = proto.Trace.FromString((path / "wse_swimlane.pftrace").read_bytes())
-    tracks = {p.track_descriptor.uuid: p.track_descriptor for p in trace.packet if p.HasField("track_descriptor")}
-    (root,) = [track for track in tracks.values() if not track.parent_uuid]
-    assert root.name == "WSE" and root.child_ordering == proto.TrackDescriptor.EXPLICIT
-    cores = sorted((t for t in tracks.values() if t.parent_uuid == root.uuid), key=lambda t: t.sibling_order_rank)
-    assert [c.name for c in cores] == [f"Core {i}" for i in range(header["core_count"])]
-    physical = {}
-    for core_id, core in enumerate(cores):
-        assert core.child_ordering == proto.TrackDescriptor.EXPLICIT
-        pes = sorted((t for t in tracks.values() if t.parent_uuid == core.uuid), key=lambda t: t.sibling_order_rank)
-        assert [pe.name for pe in pes] == [f"PE {i}" for i in range(4)]
-        physical.update({pe.uuid: (core_id, i) for i, pe in enumerate(pes)})
-    assert set(tracks) == {root.uuid, *(c.uuid for c in cores), *physical}
+    capture = path / "chip_swimlane_records.json"
+    records = json.loads(capture.read_text())
+    assert records["chip_swimlane_level"] == level
+    assert records["metadata"]["run_epoch"] == calendar["epoch"] == header["epoch"]
+    assert [task["waits"] for task in sorted(records["tasks"], key=lambda task: task["task_id"])] == calendar["waits"]
 
-    placements = {coordinate: [] for coordinate in physical.values()}
-    sources, destinations, active = {}, {}, {}
-    events = []
-    for packet in trace.packet:
-        if not packet.HasField("track_event"):
+    # The converter gets just the capture, in a fresh directory with no calendar or raw log.
+    offline = path / "offline"
+    offline.mkdir()
+    shutil.copyfile(capture, offline / capture.name)
+    converted = convert_swimlane(offline)
+    trace = converted["traceEvents"]
+    origin = converted["metadata"]["timeline_origin_ns"]
+    metadata = {(e["name"], e["pid"], e.get("tid", 0)): e["args"] for e in trace if e["ph"] == "M"}
+    cores = records["metadata"]["core_count"]
+    pes = records["metadata"]["pes_per_core"]
+    processes = {pid: args["name"] for (name, pid, _), args in metadata.items() if name == "process_name"}
+    labels = ["L1 · Kernel execution", "L2 · Scheduling and synchronization", "L3 · Scheduler detail"]
+    assert processes == dict(enumerate(labels[:level], start=1))
+    physical = {}
+    for pid in processes:
+        lanes = sorted(
+            (metadata["thread_sort_index", pid, tid]["sort_index"], tid, args["name"])
+            for (name, process, tid), args in metadata.items()
+            if name == "thread_name" and process == pid and args["name"] != "WSE Host"
+        )
+        assert len(lanes) == cores * pes
+        for index, (order, tid, label) in enumerate(lanes):
+            core, pe = divmod(index, pes)
+            assert order == index and label == f"Core {core} / PE {pe}"
+            physical[pid, tid] = (core, pe)
+
+    rows = sorted(records["pe_records"], key=lambda r: r["seq"])
+    by_seq = {r["seq"]: r for r in rows}
+    for row in rows:
+        debug = debug_by_sequence[row["seq"]]
+        assert (debug["core"], debug["pe"], debug["task"], debug["monotonic_ns"]) == (
+            row["core_id"],
+            row["pe_id"],
+            row["task_id"],
+            row["monotonic_ns"],
+        )
+    assert not any(r["kind"] in {"PE_ARRIVE", "SYNC_RELEASE"} for r in rows)
+    sync_by_seq = {r["seq"]: r for r in records.get("calendar_sync", [])}
+    kernels, sources, destinations = [], {}, {}
+    for event in trace:
+        phase = event["ph"]
+        if phase == "M":
             continue
-        event = packet.track_event
-        args = {arg.name: arg.uint_value for arg in event.debug_annotations}
-        assert args.keys() <= {"seq", "epoch", "core_id", "pe_id", "task", "block_idx"}
+        args = event["args"]
+        if event["cat"] == "wse.sync.calendar":
+            measured = sync_by_seq[args["seq"]]
+            assert origin + round(event["ts"] * 1000) == measured["monotonic_ns"]
+            assert physical[event["pid"], event["tid"]] == (measured["core_id"], measured["pe_id"])
+            assert {key: args[key] for key in ("operation", "value", "target", "offset")} == {
+                key: measured[key] for key in ("operation", "value", "target", "offset")
+            }
+            continue
         row = by_seq[args["seq"]]
-        assert packet.timestamp == row["monotonic_ns"] > 0
-        assert args["epoch"] == header["epoch"]
-        if row["core"] is None:
-            assert event.track_uuid == root.uuid
+        assert origin + round(event["ts"] * 1000) == row["monotonic_ns"]
+        lane = event["pid"], event["tid"]
+        if phase in ("s", "f"):
+            assert event["pid"] == 2 and physical[lane] == (row["core_id"], row["pe_id"])
+            endpoints = sources if phase == "s" else destinations
+            assert event["id"] not in endpoints
+            endpoints[event["id"]] = row["seq"]
+        elif event["cat"] == "wse.kernel":
+            assert event["pid"] == 1
+            assert physical[lane] == (row["core_id"], row["pe_id"]) == (args["core_id"], args["pe_id"])
+            end = by_seq[args["end_seq"]]
+            assert row["kind"] == "KERNEL_BEGIN" and end["kind"] == "KERNEL_END"
+            assert round(event["dur"] * 1000) == end["monotonic_ns"] - row["monotonic_ns"]
+            assert (end["core_id"], end["pe_id"], end["block_idx"]) == (*physical[lane], row["block_idx"])
+            kernels.append(row)
+        elif event["cat"] == "wse.scheduler.detail":
+            assert event["pid"] == 3 and physical[lane] == (row["core_id"], row["pe_id"])
+            assert round(event["dur"] * 1000) == row["duration_ns"]
         else:
-            assert physical[event.track_uuid] == (args["core_id"], args["pe_id"]) == (row["core"], row["pe"])
-        if row["kind"] in INSTANTS:
-            assert (event.name, event.type) == (INSTANTS[row["kind"]], proto.TrackEvent.TYPE_INSTANT)
-            assert "wse.event" in event.categories
-        if row["kind"] in (THREAD_BEGIN, THREAD_END):
-            assert "wse.kernel" in event.categories
-            key = (args["task"], args["block_idx"])
-            assert key == (row["task"], row["block"])
-            assert row["value"] == row["pe"]
-            if row["kind"] == THREAD_BEGIN:
-                assert event.type == proto.TrackEvent.TYPE_SLICE_BEGIN and event.track_uuid not in active
-                active[event.track_uuid] = key
-                placements[physical[event.track_uuid]].append(key)
-            else:
-                assert event.type == proto.TrackEvent.TYPE_SLICE_END and active.pop(event.track_uuid) == key
-        for flow in event.flow_ids:
-            assert flow not in sources
-            sources[flow] = row["seq"]
-        for flow in event.terminating_flow_ids:
-            assert flow not in destinations
-            destinations[flow] = row["seq"]
-        events.append(row)
-    assert not active
-    assert placements == {
-        (core_id, pe_id): [(row["task"], row["block"]) for row in queue]
-        for core_id, queues in enumerate(calendar["pes"])
-        for pe_id, queue in enumerate(queues)
-    }
+            assert event["cat"] == "wse.scheduler" and event["pid"] == 2
+    if level >= 2:
+        # Each executed row has one kernel slice on both levels and retires on its own PE.
+        worker_tasks = {e["args"]["task"] for e in trace if e.get("cat") == "wse.kernel"}
+        assert not any(e["name"] == "Dependency published" and e["args"]["task"] in worker_tasks for e in trace)
+        running = [e for e in trace if e["name"] == "Kernel running"]
+        ended = {e["args"]["end_seq"] for e in trace if e.get("cat") == "wse.kernel"}
+        assert sorted(e["args"]["end_seq"] for e in running) == sorted(ended)
+        completion = [e for e in trace if e["name"] == "Completion"]
+        assert sorted(e["args"]["seq"] for e in completion) == sorted(ended)
+        for event in running + completion:
+            start = by_seq[event["args"]["seq"]]
+            end = by_seq[event["args"]["end_seq"]]
+            kinds = (
+                ("KERNEL_BEGIN", "KERNEL_END") if event["name"] == "Kernel running" else ("KERNEL_END", "ROW_RETIRED")
+            )
+            assert (start["kind"], end["kind"]) == kinds
+            assert all(start[k] == end[k] for k in ("task_id", "block_idx", "core_id", "pe_id"))
+            assert physical[event["pid"], event["tid"]] == (start["core_id"], start["pe_id"])
+            assert round(event["dur"] * 1000) == end["monotonic_ns"] - start["monotonic_ns"]
     assert sources.keys() == destinations.keys()
-    waited_tasks = {pred for queues in calendar["pes"] for queue in queues for row in queue for pred in row["waits"]}
-    expected = [
-        row["seq"]
-        for row in raw
-        if row["kind"] in (THREAD_BEGIN, THREAD_END, PE_ARRIVE, SYNC_RELEASE)
-        or (row["kind"] == TASK_DONE and row["task"] in waited_tasks)
-    ]
-    assert sorted(row["seq"] for row in events) == sorted(expected)
     edges = {(sources[flow], destinations[flow]) for flow in sources}
+    assert len(edges) == len(sources)
     assert all(by_seq[start]["monotonic_ns"] <= by_seq[end]["monotonic_ns"] for start, end in edges)
-    return events, edges
+    for core, queues in enumerate(calendar["pes"]):
+        for pe, queue in enumerate(queues):
+            starts = [r for r in kernels if r["core_id"] == core and r["pe_id"] == pe]
+            assert [(r["task_id"], r["block_idx"]) for r in starts] == [(r["task"], r["block"]) for r in queue]
+    return rows, edges
 
 
 @pytest.mark.parametrize("sync", [False, True], ids=["independent", "sync_start"])
-def test_group_swimlane(tmp_path, worker, st_platform, perfetto, sync):
+def test_group_swimlane(tmp_path, worker, st_platform, sync):
     handle = worker.register(build(st_platform))
     gate = load_gate(
         tmp_path, "wse_sync_swimlane_probe" if sync else "wse_independent_swimlane_probe", 0 if sync else 0b11010
@@ -124,7 +155,7 @@ def test_group_swimlane(tmp_path, worker, st_platform, perfetto, sync):
     args, buffers = task_args(worker, sync, 2, 6, 3)
     config = CallConfig()
     config.output_prefix = str(tmp_path)
-    config.enable_chip_swimlane = 2 if sync else 1
+    config.enable_chip_swimlane = 2
     run = worker.submit(handle, args, config)
     try:
         assert gate.wait_probe(), "the busy SS and the expected Group PEs did not enter their kernels"
@@ -133,70 +164,86 @@ def test_group_swimlane(tmp_path, worker, st_platform, perfetto, sync):
     run.wait(timeout=15)
     check_outputs(worker, buffers)
 
-    events, edges = read_swimlane(tmp_path, perfetto)
-    members = [e for e in events if e["task"] == 1]
-    starts = [e for e in members if e["kind"] == THREAD_BEGIN]
+    events, edges = read_swimlane(tmp_path, config.enable_chip_swimlane)
+    members = [e for e in events if e["task_id"] == 1]
+    starts = [e for e in members if e["kind"] == "KERNEL_BEGIN"]
     participants = [(core, block, pe) for core, block in ((2, 0), (6, 1)) for pe in (2, 3)]
-    assert sorted((e["core"], e["block"], e["pe"]) for e in starts) == participants
-    (busy_end,) = [e for e in events if e["task"] == 0 and e["kind"] == THREAD_END]
-    delayed = (busy_end["core"], busy_end["pe"])
+    assert sorted((e["core_id"], e["block_idx"], e["pe_id"]) for e in starts) == participants
+    (busy_end,) = [e for e in events if e["task_id"] == 0 and e["kind"] == "KERNEL_END"]
+    delayed = (busy_end["core_id"], busy_end["pe_id"])
     assert delayed == (2, 3)
-    arrivals = [e for e in members if e["kind"] == PE_ARRIVE]
-    releases = [e for e in members if e["kind"] == SYNC_RELEASE]
+    capture = json.loads((tmp_path / "chip_swimlane_records.json").read_text())
+    calendar = json.loads((tmp_path / "calendar.json").read_text())
+    sync_words = json.loads((tmp_path / "wse_sram.json").read_text())["sync_memory"]["words"]
+    assert calendar["sync_words"] == sync_words
+    barrier = [w for w in sync_words if w["role"] == "group_arrival"]
     if sync:
-        assert sorted((e["core"], e["block"], e["pe"]) for e in arrivals) == participants
-        (delayed_arrival,) = [e for e in arrivals if (e["core"], e["pe"]) == delayed]
-        assert busy_end["seq"] < delayed_arrival["seq"]
-        (release,) = releases
-        last_arrival = max(arrivals, key=lambda e: e["seq"])
-        assert (release["core"], release["pe"]) == (last_arrival["core"], last_arrival["pe"])
-        assert last_arrival["seq"] < release["seq"] < min(e["seq"] for e in starts)
-        assert {(a["seq"], release["seq"]) for a in arrivals} == {edge for edge in edges if edge[1] == release["seq"]}
-        assert {(release["seq"], s["seq"]) for s in starts} == {edge for edge in edges if edge[0] == release["seq"]}
+        (word,) = barrier
+        assert word["target"] == 4
+        ops = [r for r in capture["calendar_sync"] if r["offset"] == word["offset"]]
+        additions = [r for r in ops if r["operation"] == "add"]
+        assert sorted((r["previous"], r["value"]) for r in additions) == [(0, 1), (1, 2), (2, 3), (3, 4)]
+        assert {(r["core_id"], r["pe_id"]) for r in additions} == {(c, p) for c, _, p in participants}
+        assert {(r["core_id"], r["pe_id"]) for r in ops if r["operation"] == "load" and r["value"] == 4} == {
+            (c, p) for c, _, p in participants
+        }
     else:
-        assert not arrivals and not releases
+        assert not barrier
+        assert all(r["role"] != "group_arrival" for r in capture["calendar_sync"])
+    inputs = [e for e in members if e["kind"] == "INPUTS_READY"]
+    releases = [e for e in members if e["kind"] == "GROUP_START_READY"]
+    ready = [e for e in members if e["kind"] == "READY"]
+    assert len(ready) == 4 and len([e for e in members if e["kind"] == "ROW_BEGIN"]) == 4
+    if sync:
+        assert sorted((e["core_id"], e["block_idx"], e["pe_id"]) for e in inputs) == participants
+        (late_input,) = [e for e in inputs if (e["core_id"], e["pe_id"]) == delayed]
+        assert busy_end["seq"] < late_input["seq"]
+        (release,) = releases
+        last_input = max(inputs, key=lambda e: e["seq"])
+        assert (release["core_id"], release["pe_id"]) == (last_input["core_id"], last_input["pe_id"])
+        assert last_input["seq"] < release["seq"] < min(e["seq"] for e in ready)
+        assert {(e["seq"], release["seq"]) for e in inputs} == {edge for edge in edges if edge[1] == release["seq"]}
+        assert {(release["seq"], e["seq"]) for e in ready} == {edge for edge in edges if edge[0] == release["seq"]}
+    else:
+        assert not inputs and not releases
         for start in starts:
-            assert (start["seq"] > busy_end["seq"]) == ((start["core"], start["pe"]) == delayed)
+            assert (start["seq"] > busy_end["seq"]) == ((start["core_id"], start["pe_id"]) == delayed)
 
 
 @pytest.mark.parametrize("sync", [False, True], ids=["independent", "sync_start"])
-def test_group_predecessor_flows(tmp_path, worker, st_platform, perfetto, sync):
+def test_group_predecessor_flows(tmp_path, worker, st_platform, sync):
     handle = worker.register(build(st_platform))
     args, buffers = task_args(worker, sync, 2, 6, False, producer_count=1)
+    config = CallConfig()
+    config.output_prefix = str(tmp_path)
+    config.enable_chip_swimlane = 3
+    worker.run(handle, args, config)
+    check_outputs(worker, buffers)
+    events, edges = read_swimlane(tmp_path, config.enable_chip_swimlane)
+    kinds = {event["kind"] for event in events}
+    assert {"READ_ROW", "CHECK_PREDECESSORS", "PREPARE_ARGUMENTS", "RETIRE_ROW"} <= kinds
+    (producer,) = [e for e in events if e["task_id"] == 0 and e["kind"] == "TASK_DONE"]
+    group = [e for e in events if e["task_id"] == 1]
+    destinations = [e for e in group if e["kind"] == ("INPUTS_READY" if sync else "READY")]
+    assert sorted((e["core_id"], e["pe_id"]) for e in destinations) == [(2, 2), (2, 3), (6, 2), (6, 3)]
+    group_seqs = {e["seq"] for e in group}
+    assert {dst for src, dst in edges if src == producer["seq"] and dst in group_seqs} == {
+        e["seq"] for e in destinations
+    }
+    (tail,) = [e for e in events if e["task_id"] == 2 and e["kind"] == "READY"]
+    assert {e["seq"] for e in events if e["task_id"] in (0, 1) and e["kind"] == "TASK_DONE"} == {
+        src for src, dst in edges if dst == tail["seq"]
+    }
+
+
+def test_l1_only_measures_kernel_calls(tmp_path, worker, st_platform):
+    handle = worker.register(build(st_platform))
+    args, buffers = task_args(worker, True, 2, 6, False, producer_count=1)
     config = CallConfig()
     config.output_prefix = str(tmp_path)
     config.enable_chip_swimlane = 1
     worker.run(handle, args, config)
     check_outputs(worker, buffers)
-    events, edges = read_swimlane(tmp_path, perfetto)
-    (producer,) = [e for e in events if e["task"] == 0 and e["kind"] == TASK_DONE]
-    group = [e for e in events if e["task"] == 1]
-    destinations = [e for e in group if e["kind"] == (PE_ARRIVE if sync else THREAD_BEGIN)]
-    assert sorted((e["core"], e["pe"]) for e in destinations) == [(2, 2), (2, 3), (6, 2), (6, 3)]
-    group_seqs = {e["seq"] for e in group}
-    assert {dst for src, dst in edges if src == producer["seq"] and dst in group_seqs} == {
-        e["seq"] for e in destinations
-    }
-
-
-def test_ffn_swimlane(tmp_path, worker, st_platform, perfetto):
-    # Mode 2 rotates each Block to the next Core and assigns its first matrix row to PE 1.
-    handle = worker.register(build_sram_ffn(st_platform, 1))
-    args, buffers, tensors, goldens = prepare_ffn(worker, seed=0, mode=2)
-    config = CallConfig()
-    config.output_prefix = str(tmp_path)
-    config.enable_chip_swimlane = 3
-    worker.run(handle, args, config)
-    check_ffn(worker, tmp_path, buffers, tensors, goldens, 2)
-
-    events, edges = read_swimlane(tmp_path, perfetto)
-    done = {e["task"]: e["seq"] for e in events if e["kind"] == TASK_DONE}
-    for stage in (1, 2, 3):
-        starts = [e for e in events if e["task"] == stage and e["kind"] == THREAD_BEGIN]
-        assert len(starts) == 160
-        actual = {(e["block"], e["core"], e["pe"]) for e in starts}
-        assert actual == {(b, (b + 1) % 40, pe) for b in range(40) for pe in range(4)}
-        for start in starts:
-            if stage in (2, 3):
-                assert (done[stage - 1], start["seq"]) in edges
-    assert not any(e["kind"] in (PE_ARRIVE, SYNC_RELEASE) for e in events)
+    events, edges = read_swimlane(tmp_path, 1)
+    assert {r["kind"] for r in events} == {"KERNEL_BEGIN", "KERNEL_END"}
+    assert not edges

@@ -4151,7 +4151,7 @@ Examples:
     parser.add_argument(
         "--func-names",
         help=(
-            "Path to name_map*.json for func_id to function name mapping. "
+            "Path to name_map*.json for callable names or WSE task names. "
             "Defaults to a unique sibling name_map*.json next to the input."
         ),
     )
@@ -4196,6 +4196,14 @@ Examples:
         action="store_true",
         help="Add an 'Overhead Analysis' track (8 counter lines: per-engine "
         "idle/ready/overhead + system all_overhead/has_overhead). Needs deps.json.",
+    )
+    parser.add_argument(
+        "--wse-level", type=int, choices=(1, 2, 3, 4), help="render a WSE capture at this level or lower its detail"
+    )
+    parser.add_argument(
+        "--wse-memory",
+        choices=("none", "remote", "all"),
+        help="display recorded WSE memory accesses (defaults to the captured mode)",
     )
     return parser
 
@@ -4290,16 +4298,19 @@ def _find_sibling_name_map(input_path, companion_dir=None):
     return None
 
 
+def _resolve_name_map_path(args, input_path):
+    if args.func_names:
+        return Path(args.func_names)
+    return None if args.kernel_config else _find_sibling_name_map(input_path)
+
+
 def _load_func_names(args, input_path):
     """Load func_id→name mapping from an explicit or sibling source.
 
     Returns:
         tuple: (func_id_to_name dict, orchestrator_name str or None)
     """
-    func_names_path = Path(args.func_names) if args.func_names else None
-    if func_names_path is None and not args.kernel_config:
-        func_names_path = _find_sibling_name_map(input_path)
-
+    func_names_path = _resolve_name_map_path(args, input_path)
     if func_names_path is not None:
         if args.verbose:
             source = "Auto-discovered" if not args.func_names else "Loading"
@@ -5712,6 +5723,8 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
     for rank, records_path in rank_inputs:
         with records_path.open() as f:
             raw_inputs[rank] = json.load(f)
+        if (raw_inputs[rank].get("metadata") or {}).get("platform") == "wsesim":
+            raise ValueError("WSE captures have per-host clocks; convert each Rank records file independently")
         if _is_recorded_window(raw_inputs[rank]):
             raise ValueError("recorded windows cannot be merged into a single-invocation Host timeline")
         # Resolved once per Rank and reused for every companion read below. For
@@ -5921,6 +5934,11 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
     return output_path, rank_metadata
 
 
+def _require_separate_output(input_path, output_path):
+    if output_path.exists() and output_path.samefile(input_path):
+        raise ValueError("recorded trace output must not replace its raw input")
+
+
 def _convert_recorded_window(data, input_path, output_path):
     """Publish separate traces while leaving the original observations untouched."""
     timeline = dict(data["timeline_metadata"])
@@ -5929,8 +5947,7 @@ def _convert_recorded_window(data, input_path, output_path):
     companion = output_path.with_name(f"{output_path.stem}.host-preparation.{uuid.uuid4().hex}.json")
     destinations = [output_path, companion] if data["host_preparation"] else [output_path]
     for destination in destinations:
-        if destination.resolve() == input_path.resolve() or (destination.exists() and destination.samefile(input_path)):
-            raise ValueError("recorded trace output must not replace its raw input")
+        _require_separate_output(input_path, destination)
     if data["host_preparation"]:
         timeline["host_preparation_file"] = companion.name
         host_timeline = {**timeline, "clock_domain": "host_monotonic_ns", "preparation_only": True}
@@ -5945,6 +5962,26 @@ def _convert_recorded_window(data, input_path, output_path):
     return 0
 
 
+def _reject_wse_options(args):
+    if args.wse_level is not None or args.wse_memory is not None:
+        raise ValueError("WSE detail options require a single WSE capture file")
+
+
+def _convert_wse(args, input_path, raw):
+    from simpler_setup.tools.wse.swimlane import convert_recorded_swimlane, load_task_names  # noqa: PLC0415
+
+    output = _resolve_output_path(args, input_path)
+    _require_separate_output(input_path, output)
+    name_map_path = _resolve_name_map_path(args, input_path)
+    task_names = load_task_names(name_map_path) if name_map_path is not None else None
+    trace = convert_recorded_swimlane(
+        raw, input_path.parent, output, max_level=args.wse_level, memory=args.wse_memory, task_names=task_names
+    )
+    _atomic_json(output, trace)
+    print(f"  Output: {output}")
+    return 0
+
+
 def main():
     args = _build_parser().parse_args()
 
@@ -5954,6 +5991,7 @@ def main():
 
     try:
         if input_path.is_dir():
+            _reject_wse_options(args)
             output_path, rank_metadata = _generate_l3_trace(args, input_path)
             print("\n✓ Multi-Rank conversion complete")
             print(f"  Input:  {input_path}")
@@ -5982,6 +6020,9 @@ def main():
         if args.verbose:
             print(f"Reading performance data from: {input_path}")
         raw, placement = _prepare_capture_clock_alignment(input_path, args.host_log)
+        if (raw.get("metadata") or {}).get("platform") == "wsesim":
+            return _convert_wse(args, input_path, raw)
+        _reject_wse_options(args)
         data = _decode_perf_data(raw, placement=placement)
         if (data.get("timeline_metadata") or {}).get("recorded_window"):
             if args.overhead or args.deps_json:

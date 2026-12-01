@@ -35,12 +35,9 @@ uses `simpler_setup.environment.PROJECT_ROOT` to locate them.
 
 WSE kernel callers explicitly pass `core_type=""`; a homogeneous PE has no
 AIC/AIV compiler-role macro. The common compiler forwards this value unchanged.
-The shared CPU target header identifies the current kernel ABI as `wsesim-v2`.
-Recompile prebuilt kernels marked `wsesim` before registering them with this
-runtime. The loader checks the marker before registering hooks because the
-shared Block slot layout changed. PTO operations retain their A5 CPU semantics.
-Kernel caching uses the existing source-include closure and compiler-logic
-identity; unrelated WSE headers do not invalidate a kernel's cache entry.
+The kernel ELF declares `wsesim` as its simulator family and uses A5 CPU
+instruction semantics. The cache key includes the compiler inputs and the
+headers included by each kernel.
 
 ## Device configuration and memory
 
@@ -50,11 +47,11 @@ The default has 40 Cores, four PEs per Core, and 100 MiB SRAM per Core, includin
 a 256 KiB runtime reservation. Change this build input and rebuild to use another
 fixed device model. Configuration is not changed through Python during execution.
 
-Worker initialization establishes a local SRAM window per Core and an optional
-global memory window per chip. Use `worker.get_base_addr(coreid=...)` for local
-SRAM and `worker.get_base_addr(memory="global")` for chip-global memory. Both support
-byte offsets and ordinary Worker copies. See [device memory layout and ownership](sram.md)
-for the address and lifetime contract.
+Worker initialization maps local SRAM, chip-global memory and the two chip-shared
+synchronization regions. The host gets data addresses with
+`worker.get_base_addr(coreid=...)` or `worker.get_base_addr(memory="global")`.
+A kernel obtains its synchronization region from its execution context with
+`get_kernel_sync_region(args)`. See [device memory layout and ownership](sram.md).
 
 ## Execution
 
@@ -95,16 +92,12 @@ Tensor access sets from all Blocks participate in dependency construction,
 including native Graph recording, rebinding and replay. Application Tensor
 storage is predeclared; no dynamic `TensorCreateInfo` output allocation is
 needed. The vector example demonstrates a four-task DAG with fixed intermediate
-views. Tests cover predicates, cross-Core access, counter publication, SharedTile
-cooperation, Graph replay and FFN computation.
+views. Tests cover predicates, cross-Core access, counter publication and Graph replay.
 
 ## Operations and diagnostics
 
 The temporary operation backend lives in `platform/sim/operations`, with public
-WSE headers in `platform/include/wse`. It provides an FP32 Tile subset, scoped
-SharedTile cooperation, and monotonic counter operations. SharedTile storage
-belongs to one active Block; each slot owns its mutex and condition variable; completion invalidates its scopes before releasing
-the storage. Other Cores and later Blocks have independent storage.
+WSE headers in `platform/include/wse`. It provides per-PE FP32 Tile operations. Kernel synchronization uses ordinary loads, stores and atomics on application sync SRAM.
 
 The current PTO-ISA pin and A5 CPU instruction semantics remain in use for the
 compatible PTO kernels. The temporary WSE operations are not a complete native
@@ -125,29 +118,56 @@ to check the actual execution order. Dependency capture also emits `deps.json`.
 capacity exhaustion, before the execution start gate opens. Device PMU, scope
 statistics and argument dumping are unsupported.
 
+See [wsesim memory capture and visualization](sram.md#trace-application-memory-in-wsesim)
+for measured Tile, scalar and Host transfers. See [sync SRAM capture](sync-capture.md)
+for application synchronization, calendar words and the corresponding PE swimlane.
+
 ### PE swimlane
 
-Set `CallConfig.enable_chip_swimlane = 1` and give `output_prefix` a directory
-before submission. After a successful run, open `wse_swimlane.pftrace` from
-that directory in Perfetto. All enabled levels (1 through 4) select the WSE
-PE trace. To retain several captures, give each run its own output directory.
+Set `CallConfig.enable_chip_swimlane` to the desired collection level and give
+`output_prefix` a separate directory for each run. The level controls the
+samples taken by the simulator. Use the integer `1` for execution only. The
+Python boolean `True` selects level 4.
 
-Tracks follow physical placement: Core 0 contains PE 0 through PE 3, followed
-by Core 1 and its four PEs, in numeric order for every configured Core. Select a
-kernel interval to see its task, Block index, and physical `core_id` and `pe_id`. The time
-axis is the simulator's monotonic clock and includes host thread scheduling.
+| Level | Observation | Question it answers |
+| ----- | ----------- | ------------------- |
+| 1 | Entry and return of each executed PE kernel | Which SS or Group Block ran on this physical PE, and when? |
+| 2 | Level 1 plus first calendar-row read, input readiness for a synchronized Group, Group start condition satisfied, per-PE readiness and row retirement, task completion and predicate skips | What gated this PE, when did its kernel run, and when did it finish its row? |
+| 3 | Level 2 plus measured row reads, predecessor checks, blocked waits, argument preparation and row retirement | Where did the PE spend its scheduling time? |
+| 4 | Same samples as level 3 in wsesim | Use the common four-level configuration. |
 
-For a synchronized Group, each participating PE records `PE_ARRIVE` on its
-own track when it reaches the Group row and its predecessors have completed.
-Producer `TASK_DONE` flows end at those arrivals. The arrivals converge on a
-single `SYNC_RELEASE` on the last arriving PE, with one outgoing flow to each
-participating PE's kernel start. The time from an early arrival to release
-shows how long that PE waited for its peers.
+Convert the raw file offline and open the resulting `merged_swimlane.json` in Perfetto.
 
-With independent start, producer `TASK_DONE` flows lead directly to each
-dependent PE's kernel start. The swimlane displays completion markers only
-for observed dependencies. For startup, shutdown and SharedTile diagnostics,
-use `wse_events.jsonl`. Match a visible event to its raw record by `seq`.
+```bash
+python -m simpler_setup.tools.swimlane_converter path/to/chip_swimlane_records.json
+```
+
+Perfetto displays each level in its own process group. L1 contains kernel
+execution, L2 shows each calendar row from scheduling through completion,
+and L3 contains the measured scheduler phases. Within each group the tracks are flat, ordered
+from `Core 0 / PE 0` through `Core 0 / PE 3`, then `Core 1 / PE 0`. Select a kernel
+to see its task, Block, `core_id` and `pe_id`. A skipped Block has a marker at level 2. The timeline
+uses the simulator monotonic clock and includes Host scheduling. For captures
+using version 2 of the WSE records, `--wse-level 1` can render the execution
+intervals from an existing higher-level capture.
+
+On the L2 PE track, `Kernel running` uses the same entry and return timestamps
+as L1. `Completion` measures the elapsed time from kernel return until that PE
+has retired its calendar row, including reacquiring the simulator lock.
+A dependency arrow starts at the actual publication inside the final PE's
+`Completion` interval. A producer with consumers but no enclosing interval
+(for example, a control task) supplies a point for its outgoing arrows.
+Older captures without a row-retirement timestamp omit the completion interval.
+
+At level 2 a predecessor completion flows to each participating PE when it
+observes its inputs are ready. With independent start, that PE can proceed
+immediately. With synchronized start, the PE also waits for the Group. The
+last participant satisfies the Group start condition. Each PE then observes
+release and prepares to enter its kernel. The view separates time waiting
+for the last participant from time taken to resume after release. At level 3,
+the additional PE detail track shows individual checks and blocking waits.
+
+Startup and shutdown diagnostics remain available in `wse_events.jsonl`.
 
 ## Implementation boundary
 
