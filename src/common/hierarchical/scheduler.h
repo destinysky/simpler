@@ -208,7 +208,6 @@ private:
     std::atomic<bool> opretry_frozen_{false};
     std::atomic<bool> opretry_give_up_{false};
     TaskSlot opretry_task_{INVALID_SLOT};
-    std::string opretry_error_;
     std::optional<WorkerCompletion> opretry_completion_;
     std::thread opretry_thread_;
     void coordinate_opretry_stop(std::string original_error, std::chrono::steady_clock::time_point deadline);

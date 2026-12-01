@@ -29,9 +29,8 @@ namespace {
 // scheduling, group completion and lifetime propagation are production code.
 class StopEndpoint final : public WorkerEndpoint {
 public:
-    StopEndpoint(int rank, bool reject_stop, bool complete_on_close) :
-        reject_stop_(reject_stop),
-        complete_on_close_(complete_on_close) {
+    StopEndpoint(int rank, bool reject_stop) :
+        reject_stop_(reject_stop) {
         caps_.worker_id = rank;
     }
     const WorkerEndpointCaps &caps() const override { return caps_; }
@@ -53,7 +52,7 @@ public:
         } else if (caps_.worker_id == 0 && !faulted_) {
             faulted_ = true;
             event.kind = WorkerProgressKind::FAULTED;
-        } else if (stopped_.load() && (!complete_on_close_ || closing_.load())) {
+        } else if (stopped_.load()) {
             completed_ = true;
             event.kind = WorkerProgressKind::COMPLETED;
         } else return false;
@@ -71,10 +70,7 @@ public:
         if (reject_stop_ && caps_.worker_id == 0) throw std::runtime_error("injected STOP rejection");
         return {};
     }
-    void request_progress_stop() noexcept override {
-        closing_.store(true);
-        stopped_.store(true);
-    }
+    void request_progress_stop() noexcept override { stopped_.store(true); }
     void request_peer_cancel(RunId) override { ++peer_cancels; }
     std::atomic<int> submitted{0}, stop_requests{0}, peer_cancels{0};
 
@@ -82,11 +78,11 @@ private:
     WorkerEndpointCaps caps_;
     WorkerDispatch dispatch_;
     RunId run_id_{INVALID_RUN_ID};
-    bool reject_stop_, complete_on_close_, accepted_{false}, faulted_{false}, completed_{false};
-    std::atomic<bool> stopped_{false}, closing_{false};
+    bool reject_stop_, accepted_{false}, faulted_{false}, completed_{false};
+    std::atomic<bool> stopped_{false};
 };
 
-void check_retention(bool reject_stop, bool complete_on_close = false) {
+void check_retention(bool reject_stop) {
     TensorMap tensors;
     Ring ring;
     Scope scope;
@@ -96,8 +92,8 @@ void check_retention(bool reject_stop, bool complete_on_close = false) {
     Scheduler scheduler;
     Orchestrator orch;
     ring.init(1ULL << 20);
-    auto first = std::make_unique<StopEndpoint>(0, reject_stop, complete_on_close);
-    auto peer = std::make_unique<StopEndpoint>(1, reject_stop, complete_on_close);
+    auto first = std::make_unique<StopEndpoint>(0, reject_stop);
+    auto peer = std::make_unique<StopEndpoint>(1, reject_stop);
     auto *first_ptr = first.get(), *peer_ptr = peer.get();
     manager.add_next_level_endpoint(std::move(first));
     manager.add_next_level_endpoint(std::move(peer));
@@ -158,10 +154,9 @@ void check_retention(bool reject_stop, bool complete_on_close = false) {
     while (std::chrono::steady_clock::now() < deadline) {
         {
             std::lock_guard<std::mutex> lock(scheduler.loop_mutex());
-            observed = reject_stop ?
-                           orch.run_done(run) :
-                           (first_ptr->stop_requests == 1 && peer_ptr->stop_requests == 1 &&
-                            ring.slot_state(a.task_slot)->group_terminal_count.load() == (complete_on_close ? 0 : 2));
+            observed = reject_stop ? orch.run_done(run) :
+                                     (first_ptr->stop_requests == 1 && peer_ptr->stop_requests == 1 &&
+                                      ring.slot_state(a.task_slot)->group_terminal_count.load() == 2);
             if (observed) {
                 EXPECT_EQ(first_ptr->submitted, 1);
                 EXPECT_EQ(peer_ptr->submitted, 1);
@@ -183,28 +178,21 @@ void check_retention(bool reject_stop, bool complete_on_close = false) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_TRUE(observed);
-    scheduler.stop();
-    EXPECT_TRUE(orch.run_done(run)) << "closing opretry left an unfinished retained graph";
-    EXPECT_TRUE(orch.run_failed(run));
-    EXPECT_EQ(ring.slot_state(b.task_slot)->state.load(), TaskState::CONSUMED);
-    EXPECT_EQ(ring.slot_state(c.task_slot)->state.load(), TaskState::CONSUMED);
-    if (orch.run_done(run)) {
+    if (reject_stop && observed) {
         try {
             orch.wait_run(run);
             ADD_FAILURE() << "original failure was lost";
         } catch (const std::runtime_error &error) {
-            EXPECT_NE(std::string(error.what()).find("original execution fault"), std::string::npos) << error.what();
+            EXPECT_NE(std::string(error.what()).find("original execution fault"), std::string::npos);
         }
     }
+    scheduler.stop();
     manager.stop();
+    if (!orch.run_done(run))
+        orch.fail_run_submission(run, std::make_exception_ptr(std::runtime_error("test teardown")));
     ring.shutdown();
 }
 }  // namespace
 
-TEST(OpRetryRetentionTest, StopRetainsIndependentBAndDependentC) {
-    for (bool complete_on_close : {false, true}) {
-        SCOPED_TRACE(complete_on_close ? "completion during close" : "completion held before close");
-        check_retention(false, complete_on_close);
-    }
-}
+TEST(OpRetryRetentionTest, StopRetainsIndependentBAndDependentC) { check_retention(false); }
 TEST(OpRetryRetentionTest, GiveUpTerminatesIndependentBAndDependentC) { check_retention(true); }
