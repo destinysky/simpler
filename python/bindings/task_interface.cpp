@@ -3848,12 +3848,12 @@ NB_MODULE(_task_interface, m) {
                std::optional<CallConfig> prewarm_config, bool enable_sdma, const std::string &sim_context_path,
                const std::string &sdma_warmup_path, bool collect_across_runs, uint64_t workspace_budget_bytes,
                bool manage_workspace, uint32_t requested_pipeline_depth,
-               std::optional<uint64_t> borrowed_context_generation) {
+               std::optional<uint64_t> borrowed_context_generation, bool opretry_enabled) {
                 self.init(
                     host_lib_path, aicpu_path, aicore_path, dispatcher_path, device_id,
                     prewarm_config.has_value() ? &(*prewarm_config) : nullptr, enable_sdma, sim_context_path,
                     sdma_warmup_path, collect_across_runs, workspace_budget_bytes, manage_workspace,
-                    requested_pipeline_depth, borrowed_context_generation
+                    requested_pipeline_depth, borrowed_context_generation, opretry_enabled
                 );
             },
             nb::arg("host_lib_path"), nb::arg("aicpu_path"), nb::arg("aicore_path"), nb::arg("dispatcher_path"),
@@ -3861,6 +3861,7 @@ NB_MODULE(_task_interface, m) {
             nb::arg("sim_context_path") = "", nb::arg("sdma_warmup_path") = "", nb::arg("collect_across_runs") = false,
             nb::arg("workspace_budget_bytes") = 0, nb::arg("manage_workspace") = false,
             nb::arg("requested_pipeline_depth") = 0, nb::kw_only(), nb::arg("borrowed_context_generation") = nb::none(),
+            nb::arg("opretry_enabled") = false,
             // Release the GIL for the (potentially long) native device attach so
             // another Python thread can run during it — e.g. a concurrent close()
             // observing INITIALIZING and failing fast (a GIL held for the whole
@@ -4273,7 +4274,6 @@ NB_MODULE(_task_interface, m) {
         )
         .def("stop_opretry_comm", &ChipWorker::stop_opretry_comm, nb::call_guard<nb::gil_scoped_release>())
         .def("rearm_opretry", &ChipWorker::rearm_opretry, nb::call_guard<nb::gil_scoped_release>())
-        .def("enable_opretry", &ChipWorker::enable_opretry)
         .def("freeze_opretry", &ChipWorker::freeze_opretry, nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro(
             "runtime_buffer_addrs", &ChipWorker::runtime_buffer_addrs,

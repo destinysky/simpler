@@ -153,7 +153,8 @@ public:
         const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config = nullptr,
         bool enable_sdma = false, const std::string &sim_context_path = "", const std::string &sdma_warmup_path = "",
         bool collect_across_runs = false, uint64_t workspace_budget_bytes = 0, bool manage_workspace = false,
-        uint32_t requested_pipeline_depth = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt
+        uint32_t requested_pipeline_depth = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt,
+        bool opretry_enabled = false
     );
 
     /**
@@ -632,7 +633,6 @@ public:
      * resolved to against the backend's contract.
      */
     void configure_launch_depth(unsigned depth);
-    void enable_opretry();
     void end_opretry() noexcept;
     bool poll_opretry_wait(const ChipWorkerNativeRun &run);
     void inspect_opretry_run(const ChipWorkerNativeRun &run);

@@ -286,7 +286,7 @@ void ChipWorker::init(
     const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config, bool enable_sdma,
     const std::string &sim_context_path, const std::string &sdma_warmup_path, bool collect_across_runs,
     uint64_t workspace_budget_bytes, bool manage_workspace, uint32_t requested_pipeline_depth,
-    std::optional<uint64_t> borrowed_context_generation
+    std::optional<uint64_t> borrowed_context_generation, bool opretry_enabled
 ) {
     if (finalized_) {
         throw std::runtime_error("ChipWorker already finalized; cannot reinitialize");
@@ -303,8 +303,8 @@ void ChipWorker::init(
     if (borrowed_context_generation.has_value()) {
         if (*borrowed_context_generation == 0)
             throw std::invalid_argument("borrowed context generation must be nonzero");
-        if (enable_sdma || !sim_context_path.empty() || !sdma_warmup_path.empty()) {
-            throw std::invalid_argument("borrowed initialization does not support SDMA or simulator options");
+        if (opretry_enabled || enable_sdma || !sim_context_path.empty() || !sdma_warmup_path.empty()) {
+            throw std::invalid_argument("borrowed initialization does not support opretry, SDMA or simulator options");
         }
     }
     pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 1, {}};
@@ -603,6 +603,14 @@ void ChipWorker::init(
     int init_rc = 0;
     std::string init_error_detail;
     try {
+        if (opretry_enabled) {
+            const auto enable = module->required<decltype(&simpler_enable_opretry)>("simpler_enable_opretry");
+            if (enable(device_ctx_) != 0) throw std::runtime_error("opretry requires an owned A5 onboard TMR worker");
+            poll_opretry_wait_fn_ = module->required<decltype(poll_opretry_wait_fn_)>("simpler_poll_opretry_wait");
+            inspect_opretry_run_fn_ =
+                module->required<decltype(inspect_opretry_run_fn_)>("simpler_inspect_opretry_run");
+            end_opretry_fn_ = module->required<decltype(end_opretry_fn_)>("simpler_end_opretry");
+        }
         std::vector<uint8_t> aicpu_bytes;
         if (requires_aicpu) {
             aicpu_bytes = read_binary_file(aicpu_path);
@@ -755,7 +763,7 @@ void ChipWorker::init(
     worker_sdma_enabled_ = enable_sdma;
     initialized_ = true;
 
-    opretry_enabled_ = false;
+    opretry_enabled_ = opretry_enabled;
     run_lane_ = std::make_unique<ChipRunLane>(*this);
 }
 
@@ -996,6 +1004,9 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     peer_cancel_fn_ = nullptr;
     wait_run_fn_ = nullptr;
     wait_run_completion_fn_ = nullptr;
+    poll_opretry_wait_fn_ = nullptr;
+    inspect_opretry_run_fn_ = nullptr;
+    end_opretry_fn_ = nullptr;
     finalize_run_fn_ = nullptr;
     transfer_completed_run_fn_ = nullptr;
     observe_framework_submissions_fn_ = nullptr;
@@ -1301,17 +1312,6 @@ bool ChipWorker::holds_live_comm_resources() const {
 }
 
 bool ChipWorker::freeze_opretry(uint64_t dispatch_id) { return run_lane_->freeze_opretry(dispatch_id); }
-
-void ChipWorker::enable_opretry() {
-    if (!initialized_) throw std::logic_error("enable_opretry requires an initialized ChipWorker");
-    const auto enable = runtime_module_->required<decltype(&simpler_enable_opretry)>("simpler_enable_opretry");
-    if (enable(device_ctx_) != 0) throw std::runtime_error("opretry requires an owned A5 onboard TMR worker");
-    poll_opretry_wait_fn_ = runtime_module_->required<decltype(poll_opretry_wait_fn_)>("simpler_poll_opretry_wait");
-    inspect_opretry_run_fn_ =
-        runtime_module_->required<decltype(inspect_opretry_run_fn_)>("simpler_inspect_opretry_run");
-    end_opretry_fn_ = runtime_module_->required<decltype(end_opretry_fn_)>("simpler_end_opretry");
-    opretry_enabled_ = true;
-}
 
 void ChipWorker::end_opretry() noexcept {
     if (!opretry_enabled_) return;

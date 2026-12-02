@@ -4865,9 +4865,8 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             # be decided while nothing has been built against the old one. The parent reads back
             # what was granted after INIT_READY and cannot change it.
             requested_pipeline_depth=pipeline_depth_request,
+            opretry_enabled=opretry_enabled,
         )
-        if opretry_enabled:
-            cw.enable_opretry()
         if automatic_admission:
             # After init, which is what binds the runtime and installs the
             # workspace owner this measures against, and before any run. A

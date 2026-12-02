@@ -186,6 +186,7 @@ struct CommHandle_ {
 
     // Caller-owned: supplied to comm_init, never created or destroyed here.
     aclrtStream stream = nullptr;
+    aclrtContext context = nullptr;
     HcclComm hccl_comm = nullptr;
 
     CommContext host_ctx{};
@@ -210,6 +211,34 @@ struct CommHandle_ {
 // ============================================================================
 
 namespace {
+
+// Communication controls preserve the caller's execution context across the SDK call.
+struct CommContextScope {
+    aclrtContext previous = nullptr;
+    bool switched = false;
+    int rc = ACL_SUCCESS;
+
+    explicit CommContextScope(CommHandle h) {
+        if (h == nullptr) {
+            rc = -1;
+            return;
+        }
+        if (h->context == nullptr) return;
+        rc = aclrtGetCurrentContext(&previous);
+        if (rc == ACL_SUCCESS && previous != h->context) {
+            rc = aclrtSetCurrentContext(h->context);
+            switched = rc == ACL_SUCCESS;
+        }
+        if (rc != ACL_SUCCESS) LOG_ERROR("[comm rank %d] context binding failed: %d", h->rank, rc);
+    }
+
+    ~CommContextScope() {
+        if (switched) {
+            const int restore_rc = aclrtSetCurrentContext(previous);
+            if (restore_rc != ACL_SUCCESS) LOG_ERROR("[comm] context restore failed: %d", restore_rc);
+        }
+    }
+};
 
 static constexpr uint64_t ROOTINFO_MAGIC = 0x50544f5f4843434cULL;  // "PTO_HCCL"
 
@@ -411,6 +440,10 @@ extern "C" CommHandle comm_init(int rank, int nranks, void *stream, const char *
     h->nranks = nranks;
     h->rootinfo_path = rootinfo_path;
     h->stream = static_cast<aclrtStream>(stream);
+    if (aclrtGetCurrentContext(&h->context) != ACL_SUCCESS || h->context == nullptr) {
+        delete h;
+        return nullptr;
+    }
     if (!h->generation_lease.acquire(h->rootinfo_path)) {
         LOG_ERROR("[comm rank %d] generation lease unavailable: %s", rank, rootinfo_path);
         delete h;
@@ -907,6 +940,8 @@ static void ensure_sdma_workspace(CommHandle h) {
 }
 
 extern "C" int comm_stop_opretry(CommHandle h) {
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return -1;
     if (h == nullptr || h->cleanup_failed || h->domain_admission_stopped) return -1;
     if (!h->ccu_registrations.empty() || !h->ccu_run_sets.empty()) return -1;
     // This operation does not stop URMA, RDMA or CCU producers.
@@ -924,6 +959,8 @@ extern "C" int comm_stop_opretry(CommHandle h) {
 }
 
 extern "C" int comm_prepare_opretry(CommHandle h, int timeout_ms) {
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return -1;
     if (h == nullptr || h->cleanup_failed || h->domain_admission_stopped) return -1;
     if (h->sdma_workspace.impl == nullptr) return 0;
     auto *manager = static_cast<pto::comm::sdma::SdmaWorkspaceManager *>(h->sdma_workspace.impl);
@@ -2001,6 +2038,8 @@ static int domain_alloc_via_ipc(
 }  // namespace
 
 extern "C" int comm_alloc_windows(CommHandle h, size_t win_size, uint64_t *device_ctx_out) try {
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return -1;
     if (!h || !device_ctx_out) return -1;
 
     // Idempotency guard: comm_alloc_windows is not re-entrant. The localBuf
@@ -2059,6 +2098,8 @@ extern "C" int comm_derive_context(
     CommHandle h, const uint32_t *rank_ids, size_t rank_count, uint32_t domain_rank, size_t window_offset,
     size_t window_size, uint64_t *device_ctx_out
 ) try {
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return -1;
     if (!h || !rank_ids || !device_ctx_out) return -1;
     if (h->host_ctx.rankNum == 0) {
         LOG_ERROR("[comm rank %d] comm_derive_context: base windows are not allocated", h->rank);
@@ -2122,6 +2163,8 @@ extern "C" int comm_derive_context(
 }
 
 extern "C" int comm_barrier(CommHandle h) {
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return -1;
     if (!h) return -1;
     if (h->cleanup_failed) return COMM_RECLAMATION_UNCONFIRMED;
     aclrtContext caller_context = nullptr;
@@ -2326,6 +2369,8 @@ static int allocate_domain_windows(
     size_t window_size, uint32_t workspace_mask, const char *host_shm_name, uint64_t *device_ctx_out,
     uint64_t *local_window_base_out, size_t *actual_window_size_out, const CommWorkspaceConfig *workspace_config
 ) try {
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return -1;
     if (!h || !rank_ids || !device_ctx_out || !local_window_base_out || !actual_window_size_out) return -1;
     if (host_shm_name != nullptr) {
         if (!comm_domain_onboard::valid_host_shm_name(host_shm_name)) return -1;
@@ -2489,6 +2534,8 @@ extern "C" int comm_register_ccu_callable(
     uint32_t domain_rank, const void *module_package, size_t module_package_size, const uint8_t sdk_build_id[32],
     const uint8_t pto_isa_build_id[32], uint64_t *registration_id
 ) {
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return -1;
     uint64_t pending_id = 0;
     try {
         if (h == nullptr || module_package == nullptr || module_package_size == 0 || sdk_build_id == nullptr ||
@@ -2561,6 +2608,8 @@ extern "C" int comm_register_domain_ccu(
     size_t module_package_size, const uint8_t sdk_build_id[32], const uint8_t pto_isa_build_id[32],
     uint64_t *registration_id
 ) {
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return -1;
     uint64_t pending = 0;
     try {
         if (h && h->cleanup_failed) return COMM_RECLAMATION_UNCONFIRMED;
@@ -2632,6 +2681,8 @@ extern "C" int comm_register_domain_ccu(
 
 extern "C" int comm_release_ccu_registration(CommHandle h, uint64_t id) try {
     if (!h || h->cleanup_failed) return -1;
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return COMM_RECLAMATION_UNCONFIRMED;
     if (h->ccu_abort_pending_registrations.count(id)) return COMM_RECLAMATION_UNCONFIRMED;
     auto found = h->ccu_registrations.find(id);
     if (found == h->ccu_registrations.end()) return -1;
@@ -2697,6 +2748,8 @@ static int abort_ccu_registration(CommHandle h, uint64_t registration_id) {
 extern "C" int comm_prepare_ccu_run_set(
     CommHandle h, const uint64_t *ids, size_t count, uint64_t generation, uint64_t *set_id, uint64_t *workspace
 ) {
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return -1;
     uint64_t pending = 0;
     try {
         if (!h || h->cleanup_failed || h->ccu_admission_closed || !ids || !count || !generation || !set_id ||
@@ -2780,6 +2833,8 @@ extern "C" int comm_prepare_ccu_run_set(
 }
 
 extern "C" int comm_control_ccu_run_set(CommHandle h, uint64_t id, uint32_t operation) try {
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return -1;
     if (!h) return -1;
     const auto found = h->ccu_run_sets.find(id);
     if (found == h->ccu_run_sets.end()) return -1;
@@ -2867,6 +2922,8 @@ extern "C" int comm_control_ccu_run_set(CommHandle h, uint64_t id, uint32_t oper
 extern "C" int comm_prepare_ccu_run(
     CommHandle h, uint64_t registration_id, uint64_t generation, uint64_t allocation_id, uint64_t *workspace
 ) try {
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return -1;
     if (!h || h->cleanup_failed || h->ccu_admission_closed) return -1;
     auto registered = h->ccu_registrations.find(registration_id);
     if (workspace == nullptr || registered == h->ccu_registrations.end()) return -1;
@@ -2894,6 +2951,8 @@ extern "C" int comm_prepare_ccu_run(
 
 extern "C" int
 comm_control_ccu_run(CommHandle h, uint64_t registration_id, uint32_t operation, uint64_t generation) try {
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return -1;
     if (!h) return -1;
     auto found = h->ccu_registrations.find(registration_id);
     if (found == h->ccu_registrations.end() || !found->second->session) return -1;
@@ -2975,6 +3034,8 @@ static int release_domain_windows(
     CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank, bool collective
 ) try {
     if (!h) return -1;
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return COMM_RECLAMATION_UNCONFIRMED;
     auto it = h->domain_allocations.find(allocation_id);
     if (it == h->domain_allocations.end()) {
         LOG_ERROR(
@@ -3076,6 +3137,8 @@ extern "C" int comm_global_domain_release(uint64_t) {
 
 extern "C" int comm_destroy(CommHandle h) try {
     if (!h) return -1;
+    CommContextScope context(h);
+    if (context.rc != ACL_SUCCESS) return COMM_RECLAMATION_UNCONFIRMED;
 
     if (h->cleanup_failed) {
         publish_host_cleanup_failure(h);

@@ -116,6 +116,20 @@ int DeviceRunner::capture_owned_context(int device_id) {
         return rc != 0 ? rc : PTO_RUNTIME_ERR_INVALID_STATE;
     }
     owned_context_ = context;
+    if (opretry_enabled_) {
+        rtContext_t execution = nullptr;
+        const int create_rc = rtCtxCreate(&execution, 0, device_id);
+        if (execution != nullptr) {
+            communication_context_ = context;
+            owned_context_ = execution;
+        }
+        if (create_rc != 0) {
+            device_id_ = device_id;  // Device/context references remain owned by finalize().
+            LOG_ERROR("[OPRETRY] execution context creation failed: %d", create_rc);
+            return create_rc;
+        }
+        LOG_WARN("[OPRETRY] CONTEXTS_READY C=%p E=%p", communication_context_, owned_context_);
+    }
     return 0;
 }
 
@@ -187,7 +201,8 @@ int DeviceRunner::ensure_acl_ready(int device_id) {
 
     const int init_rc = acquire_acl_init_reference();
     if (init_rc != 0) return init_rc;
-    if (acl_device_ref_) return aclrtSetCurrentContext(owned_context_);
+    if (acl_device_ref_)
+        return aclrtSetCurrentContext(communication_context_ != nullptr ? communication_context_ : owned_context_);
 
     const int rc = aclrtSetDevice(device_id);
     if (rc != ACL_SUCCESS) {
@@ -197,7 +212,9 @@ int DeviceRunner::ensure_acl_ready(int device_id) {
     }
     if (device_id_ == -1) device_id_ = device_id;
     acl_device_ref_ = true;
-    return capture_owned_context(device_id);
+    const int context_rc = capture_owned_context(device_id);
+    if (context_rc != 0) return context_rc;
+    return communication_context_ != nullptr ? aclrtSetCurrentContext(communication_context_) : 0;
 }
 
 int DeviceRunner::finalize_unbound() {
@@ -224,6 +241,10 @@ void *DeviceRunner::create_comm_stream() {
 
 int DeviceRunner::destroy_comm_stream(void *stream) {
     if (stream == nullptr) return 0;
+    if (communication_context_ != nullptr) {
+        const int rc = aclrtSetCurrentContext(communication_context_);
+        if (rc != 0) return rc;
+    }
 
     // Best-effort teardown.  HcclBarrier submits async work on the stream;
     // if the caller never blocked for completion (or hit the HCCL 507018
@@ -799,7 +820,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
 }
 
 int DeviceRunner::enable_opretry() {
-    if (execution_mode_latch_.is_kernel()) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    if (execution_mode_latch_.is_kernel() || owned_context_ != nullptr) return PTO_RUNTIME_ERR_UNSUPPORTED;
     opretry_enabled_ = true;
     return 0;
 }
@@ -1436,7 +1457,7 @@ int DeviceRunner::finalize_impl() {
         abandon_shared_collectors_after_device_reset();
         dep_gen_collector_.abandon_after_device_reset();
         int abandon_rc = abandon_common_after_device_failure();
-        owned_context_ = nullptr;
+        owned_context_ = communication_context_ = nullptr;
         rts_device_ref_ = acl_device_ref_ = false;
         const int acl_rc = finalize_unbound();
         if (abandon_rc == 0) abandon_rc = acl_rc;
@@ -1472,6 +1493,19 @@ int DeviceRunner::finalize_impl() {
         // If close later retries only ACL deinitialization, the device is gone.
         // Preserve the actual sweep proof without calling device APIs again.
         device_sweep_clean_ = teardown_proof() == TeardownProof::SweptClean;
+    }
+
+    // Communication owners have closed before runner teardown. Release E only after its resources are gone.
+    if (communication_context_ != nullptr) {
+        const int bind_rc = rtCtxSetCurrent(communication_context_);
+        if (bind_rc != 0) return bind_rc;
+        const int destroy_rc = rtCtxDestroy(owned_context_);
+        if (destroy_rc != 0) {
+            LOG_ERROR("[OPRETRY] execution context destroy failed: %d", destroy_rc);
+            return destroy_rc;
+        }
+        owned_context_ = communication_context_;
+        communication_context_ = nullptr;
     }
 
     // ACL and RTS each retain a device reference when both paths acquired it.
