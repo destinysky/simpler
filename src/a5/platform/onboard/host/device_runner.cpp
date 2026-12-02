@@ -845,12 +845,18 @@ int DeviceRunner::stop_opretry_execution(ActiveExecution &active, int timeout_ms
     // attempt even when the parent opretry deadline expires during this call.
     const int cpu_rc = aclrtStreamAbort(prepared.streams.aicpu);
     const int core_rc = aclrtStreamAbort(prepared.streams.aicore);
-    const int rc = cpu_rc != 0 ? cpu_rc : core_rc;
-    if (rc == 0) prepared.physical_complete = true;
-    else mark_device_unusable(rc);  // Give up; existing terminal cleanup owns device recovery.
+    int rc = cpu_rc != 0 ? cpu_rc : core_rc;
+    if (rc == 0) {
+        prepared.physical_complete = true;
+        rc = queued_waits_->discharge_on_quiescence(prepared.identity);
+        if (rc == 0 && queued_waits_->holds_reference_to(prepared.identity)) rc = PTO_RUNTIME_ERR_INVALID_STATE;
+        if (rc == 0)
+            rc = submission_storage_[prepared.pipeline_slot]->caller_order->discharge(prepared.identity, 0, true);
+        if (rc == 0) note_prepared_waits_consumed(prepared.identity);
+    } else mark_device_unusable(rc);  // Give up; existing terminal cleanup owns device recovery.
     LOG_WARN(
-        "[OPRETRY] STOP_%s epoch=%llu method=abort cpu_rc=%d core_rc=%d", rc == 0 ? "SUCCEEDED" : "FAILED",
-        static_cast<unsigned long long>(epoch), cpu_rc, core_rc
+        "[OPRETRY] STOP_%s epoch=%llu method=abort cpu_rc=%d core_rc=%d rc=%d", rc == 0 ? "SUCCEEDED" : "FAILED",
+        static_cast<unsigned long long>(epoch), cpu_rc, core_rc, rc
     );
     return rc;
 }

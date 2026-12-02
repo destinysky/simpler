@@ -464,6 +464,10 @@ int comm_barrier(CommHandle h);
  */
 int comm_destroy(CommHandle h);
 
+// Opretry retains the communicator and windows. All owners stop before any prepares.
+int comm_stop_opretry(CommHandle h);
+int comm_prepare_opretry(CommHandle h, int timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif

@@ -639,6 +639,9 @@ public:
     bool freeze_opretry(uint64_t dispatch_id);
     bool opretry_enabled() const { return opretry_enabled_; }
     bool stop_opretry_run(const ChipWorkerNativeRun &run, int timeout_ms);
+    void stop_opretry_comm(uint64_t dispatch_id);
+    void rearm_opretry(uint64_t dispatch_id, int timeout_ms);
+    void prepare_opretry_comm(int timeout_ms);
 
     /// Opaque host native-run storage address for every slot the contract
     /// asked for. Two slots hold distinct storage; tests read this to prove

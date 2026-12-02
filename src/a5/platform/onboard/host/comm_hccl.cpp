@@ -906,6 +906,36 @@ static void ensure_sdma_workspace(CommHandle h) {
     h->sdma_workspace = workspace;
 }
 
+extern "C" int comm_stop_opretry(CommHandle h) {
+    if (h == nullptr || h->cleanup_failed || h->domain_admission_stopped) return -1;
+    if (!h->ccu_registrations.empty() || !h->ccu_run_sets.empty()) return -1;
+    // This operation does not stop URMA, RDMA or CCU producers.
+    for (const auto &[id, allocation] : h->domain_allocations) {
+        if (allocation->urma_workspace.impl != nullptr || allocation->ccu_workspace_addr != nullptr) return -1;
+#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
+        if (allocation->rdma_workspace.impl != nullptr) return -1;
+#endif
+    }
+    if (h->sdma_workspace.impl == nullptr) return 0;
+    auto *manager = static_cast<pto::comm::sdma::SdmaWorkspaceManager *>(h->sdma_workspace.impl);
+    const int rc = manager->StopForOpRetry();
+    if (rc != 0) h->cleanup_failed = h->domain_admission_stopped = true;
+    return rc;
+}
+
+extern "C" int comm_prepare_opretry(CommHandle h, int timeout_ms) {
+    if (h == nullptr || h->cleanup_failed || h->domain_admission_stopped) return -1;
+    if (h->sdma_workspace.impl == nullptr) return 0;
+    auto *manager = static_cast<pto::comm::sdma::SdmaWorkspaceManager *>(h->sdma_workspace.impl);
+    if (manager->PrepareForOpRetry(h->stream, timeout_ms)) return 0;
+    h->domain_admission_stopped = true;
+    if (aclrtStreamAbort(h->stream) != ACL_SUCCESS) {
+        h->cleanup_failed = true;
+        return COMM_RECLAMATION_UNCONFIRMED;
+    }
+    return -1;
+}
+
 // Callable-declared workspace injection is not available on a5 yet. Its URMA
 // workspace is sized per communication domain (rank count), not per device;
 // reject required masks before a callable runs instead of silently launching

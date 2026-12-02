@@ -1360,6 +1360,41 @@ bool ChipWorker::stop_opretry_run(const ChipWorkerNativeRun &run, int timeout_ms
     return true;
 }
 
+void ChipWorker::stop_opretry_comm(uint64_t dispatch_id) {
+    if (!opretry_enabled_ || !freeze_opretry(dispatch_id))
+        throw std::runtime_error("opretry communication stop requires a proved execution stop");
+    validate_execution_context();
+    const auto stop = runtime_module_->required<decltype(&comm_stop_opretry)>("comm_stop_opretry");
+    for (const auto &session : comm_sessions_) {
+        if (session.handle == nullptr) continue;
+        const int rc = stop(static_cast<CommHandle>(session.handle));
+        if (rc != 0) throw std::runtime_error("opretry communication stop failed: " + std::to_string(rc));
+    }
+}
+
+void ChipWorker::prepare_opretry_comm(int timeout_ms) {
+    {
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        if (!native_runs_.empty() || native_runs_closing_ || terminal_reclamation_fenced_)
+            throw std::runtime_error("opretry preparation requires all native runs retired");
+    }
+    validate_execution_context();
+    const auto ready =
+        runtime_module_->required<decltype(&simpler_check_opretry_execution)>("simpler_check_opretry_execution");
+    if (ready(device_ctx_) != 0) throw std::runtime_error("opretry execution environment is unavailable");
+    const auto prepare = runtime_module_->required<decltype(&comm_prepare_opretry)>("comm_prepare_opretry");
+    for (const auto &session : comm_sessions_) {
+        if (session.handle == nullptr) continue;
+        const int rc = prepare(static_cast<CommHandle>(session.handle), timeout_ms);
+        if (rc != 0) throw std::runtime_error("opretry communication preparation failed: " + std::to_string(rc));
+    }
+}
+
+void ChipWorker::rearm_opretry(uint64_t dispatch_id, int timeout_ms) {
+    if (!opretry_enabled_) throw std::logic_error("opretry is not enabled");
+    run_lane_->rearm_opretry(dispatch_id, timeout_ms);
+}
+
 void ChipWorker::configure_launch_depth(unsigned depth) {
     if (initialized_) {
         throw std::runtime_error("ChipWorker::configure_launch_depth after init");

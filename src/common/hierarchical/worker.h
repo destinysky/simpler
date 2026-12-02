@@ -132,6 +132,7 @@ public:
 
     // Shut down the Scheduler thread and release resources.
     void close();
+    bool prepare_opretry() { return scheduler_.prepare_opretry(); }
 
     // Accessor: the Orchestrator handle used by the user's orch fn. Valid
     // only between init() and close().

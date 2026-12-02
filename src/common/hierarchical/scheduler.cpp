@@ -112,6 +112,7 @@ void Scheduler::start(const Config &cfg) {
     opretry_frozen_.store(false);
     opretry_give_up_.store(false);
     opretry_task_ = INVALID_SLOT;
+    opretry_stop_confirmed_ = false;
     opretry_completion_.reset();
 
     {
@@ -163,7 +164,7 @@ void Scheduler::worker_fault(const WorkerCompletion &completion) {
     if (slot.worker_type != WorkerType::NEXT_LEVEL) return;
     opretry_task_ = completion.task_slot;
     opretry_frozen_.store(true, std::memory_order_release);
-    const auto deadline =
+    const auto deadline = opretry_deadline_ =
         cfg_.opretry_timeout_s == 0 ?
             std::chrono::steady_clock::time_point::max() :
             std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -176,7 +177,9 @@ void Scheduler::worker_fault(const WorkerCompletion &completion) {
     opretry_thread_ = std::thread(&Scheduler::coordinate_opretry_stop, this, completion.error_message, deadline);
 }
 
-void Scheduler::coordinate_opretry_stop(std::string original_error, std::chrono::steady_clock::time_point deadline) {
+bool Scheduler::control_opretry_group(
+    uint64_t command, const char *operation, std::chrono::steady_clock::time_point deadline
+) {
     std::vector<int32_t> workers;
     std::vector<uint64_t> dispatches;
     uint64_t run_id;
@@ -197,15 +200,15 @@ void Scheduler::coordinate_opretry_stop(std::string original_error, std::chrono:
                     const auto left =
                         bounded ? std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count() :
                                   -1.0;
-                    if (bounded && left <= 0) throw std::runtime_error("opretry STOP deadline expired");
+                    if (bounded && left <= 0) throw std::runtime_error("opretry control deadline expired");
                     if (i >= dispatches.size() || dispatches[i] == 0)
-                        throw std::runtime_error("opretry STOP member has no dispatch identity");
+                        throw std::runtime_error("opretry member has no dispatch identity");
                     const uint64_t packet[] = {
                         run_id, dispatches[i], static_cast<uint64_t>(opretry_task_),
                         bounded ? std::max<uint64_t>(1, static_cast<uint64_t>(left * 1000)) : 0
                     };
                     cfg_.manager->control_payload(
-                        WorkerType::NEXT_LEVEL, workers[i], CTRL_OPRETRY_STOP, packet, sizeof(packet), left
+                        WorkerType::NEXT_LEVEL, workers[i], command, packet, sizeof(packet), left
                     );
                 } catch (const std::exception &error) {
                     errors[i] = error.what();
@@ -213,7 +216,9 @@ void Scheduler::coordinate_opretry_stop(std::string original_error, std::chrono:
             });
         }
     } catch (const std::exception &error) {
-        original_error += std::string("; STOP launch: ") + error.what();
+        HostLogger::get_instance().log(
+            simpler::log::LogLevel::ERROR, __func__, "[OPRETRY] %s control launch failed: %s", operation, error.what()
+        );
     }
     for (auto &control : controls)
         control.join();
@@ -229,9 +234,20 @@ void Scheduler::coordinate_opretry_stop(std::string original_error, std::chrono:
         for (size_t i = 0; i < errors.size(); ++i)
             if (!errors[i].empty())
                 HostLogger::get_instance().log(
-                    simpler::log::LogLevel::ERROR, __func__, "[OPRETRY] STOP_FAILED worker=%d: %s", workers[i],
+                    simpler::log::LogLevel::ERROR, __func__, "[OPRETRY] %s_FAILED worker=%d: %s", operation, workers[i],
                     errors[i].c_str()
                 );
+    }
+    return stopped;
+}
+
+void Scheduler::coordinate_opretry_stop(std::string original_error, std::chrono::steady_clock::time_point deadline) {
+    const bool stopped = control_opretry_group(CTRL_OPRETRY_STOP, "STOP", deadline);
+    {
+        std::lock_guard<std::mutex> lock(loop_mu_);
+        opretry_stop_confirmed_ = stopped;
+    }
+    if (!stopped) {
         {
             std::lock_guard<std::mutex> lock(loop_mu_);
             // The run error precedes release of its held completion.
@@ -245,6 +261,26 @@ void Scheduler::coordinate_opretry_stop(std::string original_error, std::chrono:
         stopped ? "SUCCEEDED" : "FAILED", static_cast<long long>(opretry_task_)
     );
     notify_ready();
+}
+
+bool Scheduler::prepare_opretry() {
+    std::chrono::steady_clock::time_point deadline;
+    {
+        std::lock_guard<std::mutex> lock(loop_mu_);
+        if (!cfg_.opretry_enabled || !opretry_frozen() || opretry_give_up_.load() || stop_requested_.load() ||
+            !opretry_stop_confirmed_)
+            throw std::runtime_error("opretry preparation requires a confirmed group stop");
+        opretry_stop_confirmed_ = false;  // One preparation consumes this group's stop proof.
+        deadline = opretry_deadline_;
+    }
+    // No rank rewrites its workspace until every rank's communication stop has returned success.
+    const bool prepared = control_opretry_group(CTRL_OPRETRY_COMM_STOP, "COMM_STOP", deadline) &&
+                          control_opretry_group(CTRL_OPRETRY_PREPARE, "PREPARE", deadline);
+    HostLogger::get_instance().log(
+        simpler::log::LogLevel::WARN, __func__, "[OPRETRY] GROUP_PREPARE_%s task_slot=%lld",
+        prepared ? "SUCCEEDED" : "FAILED", static_cast<long long>(opretry_task_)
+    );
+    return prepared;  // Ordinary dispatch remains frozen; redispatch owns the next authorization.
 }
 
 void Scheduler::worker_done(WorkerCompletion completion) {

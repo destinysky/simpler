@@ -949,7 +949,9 @@ _FIXED_WINDOW_UNAVAILABLE = 1
 _FIXED_WINDOW_INVALID_CORE = 2
 # Mirrors worker_manager.h::CTRL_OPRETRY_STOP; the existing control frame carries the request.
 _CTRL_OPRETRY_STOP = 32
-_OPRETRY_STOP_REQUEST = struct.Struct("QQQQ")
+_CTRL_OPRETRY_COMM_STOP = 33
+_CTRL_OPRETRY_PREPARE = 34
+_OPRETRY_CONTROL_REQUEST = struct.Struct("QQQQ")
 _CTRL_OP_NAMES[_CTRL_DFX_FLUSH] = "flush_diagnostics"
 # The native flush wait takes a millisecond count in a C `int`. The wire field
 # is 64-bit, so a malformed frame is clamped here rather than left to fail
@@ -4126,26 +4128,38 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_FAULTED)
                 staged.fault_published = True
 
-        def handle_opretry_stop() -> tuple[int, str]:
+        def handle_opretry_control(sub_cmd: int) -> tuple[int, str]:
             nonlocal opretry_stopping
             opretry_stopping = True
-            request, payload, size = _open_ctrl_payload(buf, what="opretry STOP")
+            request, payload, size = _open_ctrl_payload(buf, what="opretry control")
             try:
-                if size != _OPRETRY_STOP_REQUEST.size:
-                    raise ValueError("invalid opretry STOP request size")
-                run_id, dispatch_id, task_slot, timeout_ms = _OPRETRY_STOP_REQUEST.unpack_from(payload)
+                if size != _OPRETRY_CONTROL_REQUEST.size:
+                    raise ValueError("invalid opretry control request size")
+                run_id, dispatch_id, task_slot, timeout_ms = _OPRETRY_CONTROL_REQUEST.unpack_from(payload)
                 target = None
                 for staged in staged_runs.values():
                     if staged.identity[1] == run_id and staged.identity[4] == dispatch_id:
                         if staged.identity[5] != task_slot:
-                            raise RuntimeError("opretry STOP task identity mismatch")
+                            raise RuntimeError("opretry control task identity mismatch")
                         publish_opretry_fault(staged, "coordinated opretry STOP")
-                        target = staged.chip_run
+                        target = staged
                         break
-                stopped = target.stop_opretry(timeout_ms) if target is not None else cw.freeze_opretry(dispatch_id)
-                return (0, "") if stopped else (1, "opretry STOP failed or a successor already launched")
+                if sub_cmd == _CTRL_OPRETRY_STOP:
+                    stopped = (
+                        target.chip_run.stop_opretry(timeout_ms)
+                        if target is not None
+                        else cw.freeze_opretry(dispatch_id)
+                    )
+                    return (0, "") if stopped else (1, "opretry STOP failed or a successor already launched")
+                if sub_cmd == _CTRL_OPRETRY_COMM_STOP:
+                    cw.stop_opretry_comm(dispatch_id)
+                else:
+                    cw.rearm_opretry(dispatch_id, timeout_ms or -1)
+                    if target is not None:
+                        publish_completed_run(target, opretry_retired=True)
+                return 0, ""
             except Exception as error:  # noqa: BLE001
-                return 1, _format_exc("opretry STOP", error)
+                return 1, _format_exc("opretry control", error)
             finally:
                 payload.release()
                 request.close()
@@ -4375,7 +4389,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             if _publish_native_promotion(staged.entry_addr, staged.entry_buf, staged.identity, disposition):
                 staged.published_disposition = disposition
 
-        def publish_completed_run(staged: _StagedRun, ccu_error: Exception | None = None) -> tuple[int, str]:
+        def publish_completed_run(
+            staged: _StagedRun, ccu_error: Exception | None = None, *, opretry_retired: bool = False
+        ) -> tuple[int, str]:
             code = 0
             msg = ""
             try:
@@ -4389,7 +4405,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     terminal_staged_runs.append(staged)
                 code = 1
                 msg = _format_exc(f"chip_process dev={device_id}: chip run", e)
-            if code != 0 and opretry_enabled:
+            if code != 0 and opretry_enabled and not opretry_retired:
                 publish_opretry_fault(staged, msg)
                 return code, msg
             if import_registry.host_mappings is not None and (
@@ -4403,13 +4419,14 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     code = 1
                     msg = _format_exc(f"chip_process dev={device_id}: task completion hook", e)
             code, msg = finish_task_logging(staged.config, code, msg)
-            if code != 0 and opretry_enabled:
+            if code != 0 and opretry_enabled and not opretry_retired:
                 publish_opretry_fault(staged, msg)
                 return code, msg
             # rc and text first, the terminal state last: from the instant the parent observes
             # that state it is the entry's sole accessor, so everything it will read has to be
             # in place before the store that hands it over. This is the child's final access.
-            _write_entry_error(staged.entry_buf, code, msg)
+            if not staged.fault_published:
+                _write_entry_error(staged.entry_buf, code, msg)
             # What this endpoint can hold, measured after this run released its
             # own resources. Published here for the same reason and under the
             # same ordering as the rc: the parent reads it only once it owns the
@@ -4525,7 +4542,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         defer_control = defer_control or task_frame_references_digest(_read_control_digest(buf))
                     if not defer_control:
                         code, msg = (
-                            handle_opretry_stop() if sub_cmd == _CTRL_OPRETRY_STOP else handle_control(int(sub_cmd))
+                            handle_opretry_control(int(sub_cmd))
+                            if sub_cmd in (_CTRL_OPRETRY_STOP, _CTRL_OPRETRY_COMM_STOP, _CTRL_OPRETRY_PREPARE)
+                            else handle_control(int(sub_cmd))
                         )
                         ccu_control_requires_idle = None
                         _write_error(buf, code, msg)
@@ -10322,6 +10341,13 @@ class Worker:
                 deadline,
             )
         return os.fork()
+
+    def _prepare_opretry(self) -> bool:
+        # Keep close from tearing down the tree while the control round is active.
+        with self._operation_lease("opretry preparation"):
+            if self._worker is None:
+                raise RuntimeError("opretry preparation requires an initialized Worker")
+            return self._worker.prepare_opretry()
 
     def _start_hierarchical(self) -> None:  # noqa: PLR0912, PLR0915 -- local fork loops and remote activation share one startup deadline
         """Start every local child, await the subtree, register endpoints, start the scheduler.

@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""A5 SDMA fault -> coordinated stop and retained A/B/C; no redispatch."""
+"""A5 SDMA fault -> coordinated stop, optional in-place preparation and retained A/B/C."""
 
 import array
 import importlib.util
@@ -56,6 +56,10 @@ CASES = {
     "protocol-timeout": 4,
     "give-up": 1,
     "aiv-trap": 5,
+    "prepare-orch-fatal": 3,
+    "prepare-completion-invalid": 1,
+    "prepare-protocol-timeout": 4,
+    "prepare-aiv-trap": 5,
 }
 
 
@@ -106,6 +110,7 @@ def discard_session(session_id):
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("case", CASES)
 def test_a5_opretry_stop(st_device_ids, tmp_path, case):
+    fault = case.removeprefix("prepare-")
     log = tmp_path / "probe.log"
     ready = tmp_path / "probe.ready"
     env = dict(os.environ)
@@ -113,7 +118,7 @@ def test_a5_opretry_stop(st_device_ids, tmp_path, case):
     env["SIMPLER_SCHEDULER_TIMEOUT_MS"] = "3000"
     env["SIMPLER_STREAM_SYNC_TIMEOUT_MS"] = "40000"
     env["SIMPLER_OP_EXECUTE_TIMEOUT_US"] = "30000000"
-    if case == "aiv-trap":
+    if fault == "aiv-trap":
         # Keep the software watchdog behind the injected hardware exception.
         env["SIMPLER_SCHEDULER_TIMEOUT_MS"] = "20000"
         cann_logs = tmp_path / "ascend"
@@ -146,7 +151,7 @@ def test_a5_opretry_stop(st_device_ids, tmp_path, case):
             discard_session(process.pid)
             print(log.read_text(errors="replace"), flush=True)
     evidence = log.read_text(errors="replace")
-    if case == "aiv-trap":
+    if fault == "aiv-trap":
         # RTS may expose the vector exception in a plog instead of stdout.
         # Codes here classify test evidence, never production retry eligibility.
         fault_pattern = r"\b5070(?:15|35|36)\b|(?i:aivector error exception|vector core (?:trap )?exception)"
@@ -160,13 +165,13 @@ def test_a5_opretry_stop(st_device_ids, tmp_path, case):
         assert faults, "no RTS AIV/AI Core execution exception; a software timeout alone is insufficient"
     assert code == 0, evidence
     assert f"[OPRETRY_TEST] PASS case={case}" in evidence
-    if case != "aiv-trap":
+    if fault != "aiv-trap":
         assert "507014" not in evidence
     if case.startswith("healthy"):
         assert "[OPRETRY] FAULT" not in evidence
     else:
         assert "[OPRETRY] FAULT" in evidence
-        if case == "aiv-trap":
+        if fault == "aiv-trap":
             assert "AIV_TRAP_OUTCOME=" in evidence
             assert "BC_NOT_DISPATCHED" in evidence
         else:
@@ -176,7 +181,15 @@ def test_a5_opretry_stop(st_device_ids, tmp_path, case):
         "completion-invalid": -101,
         "completion-overflow": -102,
         "protocol-timeout": -100,
-    }.get(case)
+    }.get(fault)
+    if case.startswith("prepare-"):
+        if fault == "aiv-trap":
+            assert "[OPRETRY_TEST] AIV_PREPARE_OUTCOME=PREPARED" in evidence
+        assert "GROUP_PREPARE_SUCCEEDED" in evidence
+        assert "[OPRETRY_TEST] PREPARE_DUPLICATE_REJECTED" in evidence
+        assert "[OPRETRY_TEST] PREPARE_RETAINED_PASS" in evidence
+    elif case == "give-up":
+        assert "[OPRETRY_TEST] PREPARE_WITHOUT_STOP_REJECTED" in evidence
     if expected_status is not None:
         assert re.search(
             rf"(?:runtime_status=|native execution verdict failed with code ){expected_status}\b", evidence
@@ -184,7 +197,8 @@ def test_a5_opretry_stop(st_device_ids, tmp_path, case):
 
 
 def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
-    configure_logging("timing" if case == "aiv-trap" else "warning")
+    fault = case.removeprefix("prepare-")
+    configure_logging("timing" if fault == "aiv-trap" else "warning")
     options = (
         {}
         if case == "healthy-off"
@@ -288,7 +302,10 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
         )
         wait_until(lambda: run.done, RUN_TIMEOUT_S, "GIVE_UP stranded the run")
         print("[OPRETRY_TEST] GIVE_UP_TERMINAL", flush=True)
-    elif case == "aiv-trap":
+        with pytest.raises(RuntimeError, match="opretry preparation requires a confirmed group stop"):
+            worker._prepare_opretry()
+        print("[OPRETRY_TEST] PREPARE_WITHOUT_STOP_REJECTED", flush=True)
+    elif fault == "aiv-trap":
         # Never D2H-read an execution whose stop was not proved. Host dispatch
         # traces remain observable even when RTS refuses all device control.
         wait_until(
@@ -315,7 +332,7 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
         )
         print("[OPRETRY_TEST] RETAINED_RUN domains=1 submitted=ABC", flush=True)
 
-    if case not in ("give-up", "aiv-trap"):
+    def verify_outputs():
         for rank in range(2):
             for label in "ABC":
                 for field in ("fetch", "result", "evidence"):
@@ -348,6 +365,45 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
                             assert values[1] == 1, "peer never registered its wait"
                 print(f"[OPRETRY_TEST] EVIDENCE rank={rank} task={label} verified=1", flush=True)
 
+    if fault not in ("give-up", "aiv-trap"):
+        verify_outputs()
+    if case == "prepare-aiv-trap" and not stopped:
+        with pytest.raises(RuntimeError, match="opretry preparation requires a confirmed group stop"):
+            worker._prepare_opretry()
+        print("[OPRETRY_TEST] AIV_PREPARE_OUTCOME=STOP_FAILED", flush=True)
+    elif case.startswith("prepare-"):
+        domain = domain_holder[0]
+
+        def domain_bindings():
+            # These are retained host bindings, not a snapshot of HCCL's private resources.
+            return domain.allocation_id, tuple(
+                (
+                    context.device_ctx,
+                    context.local_window_base,
+                    context.actual_window_size,
+                    tuple((name, buffer.base) for name, buffer in context.buffers.items()),
+                )
+                for context in domain.contexts.values()
+            )
+
+        before = domain_bindings()
+        prepared = worker._prepare_opretry()
+        if fault != "aiv-trap":
+            assert prepared, "group SDMA preparation failed"
+        with pytest.raises(RuntimeError, match="opretry preparation requires a confirmed group stop"):
+            worker._prepare_opretry()
+        print("[OPRETRY_TEST] PREPARE_DUPLICATE_REJECTED", flush=True)
+        assert not run.done, "preparation incorrectly terminated the retained graph"
+        assert domain in run._resources.pending_release_domains and not domain.freed
+        assert domain_bindings() == before, "preparation changed retained domain bindings"
+        if fault != "aiv-trap":
+            verify_outputs()
+        if prepared:
+            print(f"[OPRETRY_TEST] PREPARE_RETAINED_PASS case={case} bindings={before}", flush=True)
+        if fault == "aiv-trap":
+            # The strict preparation verdict follows terminal cleanup.
+            print(f"[OPRETRY_TEST] AIV_PREPARE_OUTCOME={'PREPARED' if prepared else 'PREPARE_FAILED'}", flush=True)
+
     if case.startswith("healthy"):
         worker.close()
     else:
@@ -357,7 +413,7 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
         worker._abandon_unsettled_run(run, f"opretry probe gives up after assertions: {case}")
         worker._close_framework()
     print("[OPRETRY_TEST] CLEANUP_CONFIRMED", flush=True)
-    if case == "aiv-trap":
+    if fault == "aiv-trap":
         # A's slot comes from the actual fault, not an assumed ring index.
         # Its callable hash distinguishes chip groups from the host build gate.
         text = log.read_text(errors="replace")
@@ -372,6 +428,9 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
         chip_dispatches = [line for line in dispatches if re.search(rf"\bhid={callable_hash}\b", line)]
         assert len(chip_dispatches) == 2, "B/C or an unrequested retry was dispatched"
         print("[OPRETRY_TEST] BC_NOT_DISPATCHED members=0,1", flush=True)
+    if case == "prepare-aiv-trap":
+        assert stopped, "AIV preparation failed: STOP_FAILED"
+        assert prepared, "AIV preparation failed: PREPARE_FAILED"
     print(f"[OPRETRY_TEST] PASS case={case}", flush=True)
 
 

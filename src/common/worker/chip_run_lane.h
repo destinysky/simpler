@@ -112,6 +112,7 @@ public:
 
     void drain();
     bool freeze_opretry(uint64_t dispatch_id);
+    void rearm_opretry(uint64_t dispatch_id, int timeout_ms);
 
     /**
      * Stop admitting runs, and finish every run that has not yet launched

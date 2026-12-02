@@ -4271,6 +4271,8 @@ NB_MODULE(_task_interface, m) {
             "does, no run is ordered behind another: those regions are released before the child's "
             "device reset."
         )
+        .def("stop_opretry_comm", &ChipWorker::stop_opretry_comm, nb::call_guard<nb::gil_scoped_release>())
+        .def("rearm_opretry", &ChipWorker::rearm_opretry, nb::call_guard<nb::gil_scoped_release>())
         .def("enable_opretry", &ChipWorker::enable_opretry)
         .def("freeze_opretry", &ChipWorker::freeze_opretry, nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro(

@@ -394,6 +394,8 @@ static constexpr uint64_t CTRL_DEVICE_MEMORY_INFO = 25;
 // child writes one DfxFlushReport at CTRL_OFF_RESULT.
 static constexpr uint64_t CTRL_DFX_FLUSH = 27;
 static constexpr uint64_t CTRL_OPRETRY_STOP = 32;
+static constexpr uint64_t CTRL_OPRETRY_COMM_STOP = 33;
+static constexpr uint64_t CTRL_OPRETRY_PREPARE = 34;
 // 26 is reserved by the Python delegated-region control. It carries the DRCT
 // envelope on control_payload at every hop of the recursive single-owner
 // region protocol, so no C++ endpoint method claims it.

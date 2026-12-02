@@ -688,6 +688,7 @@ inline void bind_worker(nb::module_ &m) {
         // Worker before native init/close. Both release the GIL: close may wait
         // for outbound credit supplied by a Python transport progress thread.
         .def("configure_opretry", &Worker::configure_opretry, nb::arg("timeout_s"))
+        .def("prepare_opretry", &Worker::prepare_opretry, nb::call_guard<nb::gil_scoped_release>())
         .def("init", &Worker::init, nb::call_guard<nb::gil_scoped_release>(), "Start the Scheduler thread.")
         .def("close", &Worker::close, nb::call_guard<nb::gil_scoped_release>(), "Stop the Scheduler thread.")
 

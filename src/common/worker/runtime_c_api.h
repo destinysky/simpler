@@ -1196,6 +1196,7 @@ int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 // Opt-in A5 stop support; zero means enabled successfully.
 int simpler_enable_opretry(DeviceContextHandle ctx);
+int simpler_check_opretry_execution(DeviceContextHandle ctx);
 int simpler_poll_opretry_wait(DeviceContextHandle ctx, RuntimeHandle runtime);
 int simpler_inspect_opretry_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 void simpler_end_opretry(DeviceContextHandle ctx);

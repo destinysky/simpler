@@ -1581,6 +1581,32 @@ bool ChipRunLane::freeze_opretry(uint64_t dispatch_id) {
            (state_->last_launch_attempt_dispatch_id < dispatch_id || state_->last_proved_dispatch_id >= dispatch_id);
 }
 
+void ChipRunLane::rearm_opretry(uint64_t dispatch_id, int timeout_ms) {
+    state_->validate_process();
+    std::lock_guard<std::mutex> lock(state_->mu);
+    if (!state_->opretry_frozen || state_->closed || state_->admission_stopped || state_->retention_fenced ||
+        state_->last_launch_attempt_dispatch_id > dispatch_id ||
+        state_->last_proved_dispatch_id < state_->last_launch_attempt_dispatch_id)
+        throw std::runtime_error("opretry preparation has no exclusive stopped execution");
+    // Unrelated preparations are retained; this operation never discards a successor.
+    for (const auto &run : state_->fifo)
+        if (run->dispatch_id != dispatch_id) throw std::runtime_error("opretry lane still owns another run");
+    for (const auto &run : state_->completed)
+        if (run->dispatch_id != dispatch_id) throw std::runtime_error("opretry lane still owns another result");
+    auto retire = [&](std::shared_ptr<ChipRunState> run) {
+        state_->finish(run);
+        if (!run->native_context_destroyed || !run->caller_last_use_proven)
+            throw std::runtime_error("opretry failed attempt retirement is unconfirmed");
+    };
+    while (!state_->fifo.empty())
+        retire(state_->fifo.front());
+    while (!state_->completed.empty())
+        retire(state_->completed.back());
+    state_->worker->prepare_opretry_comm(timeout_ms);
+    state_->poison = nullptr;
+    state_->opretry_frozen = false;
+}
+
 bool ChipRun::launched() const {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();

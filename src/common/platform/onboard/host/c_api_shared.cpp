@@ -2637,6 +2637,12 @@ int simpler_enable_opretry(DeviceContextHandle ctx) {
     return static_cast<DeviceRunnerBase *>(ctx)->enable_opretry();
 }
 
+int simpler_check_opretry_execution(DeviceContextHandle ctx) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+    auto *runner = static_cast<DeviceRunnerBase *>(ctx);
+    return runner->accepts_new_run() ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
+}
+
 void simpler_end_opretry(DeviceContextHandle ctx) {
     if (ctx != nullptr) static_cast<DeviceRunnerBase *>(ctx)->end_opretry();
 }
