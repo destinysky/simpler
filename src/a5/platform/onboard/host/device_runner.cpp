@@ -1091,17 +1091,16 @@ void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool launched)
 
     // Before anything is released, and before the poison is read: a queued
     // stream wait naming one of this run's boundaries must not outlive the
-    // events it names. On the paths that reached the drain's fallible discharge
-    // this finds nothing to do; on the paths that did not, no completion proof
-    // is available, so the ladder falls through to the bounded synchronize and,
-    // failing that, stops admission and keeps the reference retained instead of
-    // releasing an event the device may still name.
+    // events it names. An opretry attempt's physical-completion proof covers
+    // its own queued waits even when stream observation reports an error.
+    // Other waits still require their own consumption or quiescence proof;
+    // an unproved reference stays retained and stops admission.
     //
     // The order matters: this call can be what poisons the runner, so reading
     // `device_unusable_` before it would decide the release path from a snapshot
     // taken while the device was still believed healthy.
     if (!device_unusable_.load(std::memory_order_acquire)) {
-        discharge_boundary_waits_noexcept(prepared, /*boundaries_complete=*/false);
+        discharge_boundary_waits_noexcept(prepared, opretry_enabled_ && prepared.physical_complete);
     }
     clear_whole_operator_boundary(prepared);
 
