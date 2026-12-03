@@ -198,6 +198,8 @@ nav:
       - Python Callable Serialization: python-callable-serialization.md
   - Multi-chip and comm:
       - Communication Domains: comm-domain.md
+      - A3 IN_DIE RDMA:
+          - 设计与接口: zh-cn/design/rdma-a3-simpler.md
       - A5 Host-source Domains: a5-host-comm-domain.md
       - L3-L2 Orchestrator Comm: l3-l2-orch-comm.md
       - L3-L2 Message Queue: l3-l2-message-queue.md
@@ -237,6 +239,7 @@ nav:
           - Adding a C++ unit test: testing/adding-a-cpp-unit-test.md
           - Scene-test device-memory fixtures: testing/child-memory.md
       - CI Pipeline: ci.md
+      - PR hardware test commands: ci/pr-commands.md
       - Python Packaging: python-packaging.md
       - Sanitizers: sanitizers.md
       - Sim Multi-Device Isolation: sim-multi-device-isolation.md

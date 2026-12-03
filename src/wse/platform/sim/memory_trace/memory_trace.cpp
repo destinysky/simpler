@@ -23,12 +23,13 @@
 #include <limits>
 #include <map>
 #include <new>
+#include <string>
 
 namespace {
 struct Window {
     uintptr_t owner, base, bytes;
     int32_t core;
-    uintptr_t app_bytes;
+    uintptr_t app_bytes, dma_bytes;
 };
 enum class TileDetail { SEMANTIC, OPERANDS, TILE_ONLY };
 // Each map entry stores [begin, end); byte counts retain repeated accesses.
@@ -74,9 +75,10 @@ struct Session {
     file_t output;
     process_id_t pid;
     std::vector<Window> windows;
+    std::string raw_path, capture_id, detail_name;
     bool remote_only, sync;
     TileDetail detail;
-    uint64_t host_records{0}, pe_records{0}, tile_records{0}, sync_records{0};
+    uint64_t host_records{0}, pe_records{0}, tile_records{0}, sync_records{0}, dma_records{0};
 };
 Session *session;
 reg_id_t tls_register;
@@ -122,13 +124,38 @@ uint64_t now() {
     if (clock_gettime(CLOCK_MONOTONIC, &t)) fail("CLOCK_MONOTONIC unavailable");
     return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
 }
+void open_capture(void *wrap, void **) {
+    Lock lock;
+    const auto pid = dr_get_process_id();
+    if (session->output != INVALID_FILE) fail("expected one Worker memory context per chip process");
+    // A local L3 forks its chip workers before they map their windows.
+    const auto path = pid == session->pid ? session->raw_path : session->raw_path + "." + std::to_string(pid);
+    session->output = dr_open_file(path.c_str(), DR_FILE_WRITE_REQUIRE_NEW | DR_FILE_CLOSE_ON_FORK);
+    if (session->output == INVALID_FILE) fail("cannot exclusively create raw output");
+    session->pid = pid;
+    emit(
+        "{\"kind\":\"capture\",\"version\":2,\"pid\":%d,\"device_id\":%d,\"gm_domain_id\":%d,"
+        "\"backing_device\":%llu,\"backing_inode\":%llu,\"mode\":\"%s\",\"capture_id\":\"%s\",\"tile_detail\":\"%s\","
+        "\"sync_capture\":%s}\n",
+        pid, static_cast<int>(arg(wrap, 0)), static_cast<int>(arg(wrap, 1)), arg(wrap, 2), arg(wrap, 3),
+        session->remote_only ? "remote" : "all", session->capture_id.c_str(), session->detail_name.c_str(),
+        session->sync ? "true" : "false"
+    );
+}
 void window(void *wrap, void **) {
     Lock lock;
-    if (dr_get_process_id() != session->pid) fail("record one Worker process per trace");
+    if (session->output == INVALID_FILE || session->pid != dr_get_process_id()) fail("window outside capture");
     const auto core = static_cast<int32_t>(arg(wrap, 1));
-    Window w{arg(wrap, 0), arg(wrap, 2), arg(wrap, 3), core, core == -2 ? arg(wrap, 4) : arg(wrap, 3)};
+    Window w{
+        arg(wrap, 0),
+        arg(wrap, 2),
+        arg(wrap, 3),
+        core,
+        core == -2 ? arg(wrap, 4) : arg(wrap, 3),
+        core == -2 ? arg(wrap, 5) : 0
+    };
     if (w.bytes > std::numeric_limits<uintptr_t>::max() - w.base) fail("memory window address overflow");
-    if (w.app_bytes > w.bytes) fail("invalid application window prefix");
+    if (w.app_bytes > w.bytes || w.dma_bytes > w.bytes - w.app_bytes) fail("invalid application window prefix");
     session->windows.push_back(w);
     emit(
         "{\"kind\":\"window\",\"owner\":%llu,\"base\":%llu,\"bytes\":%llu,\"core_id\":%d", w.owner, w.base, w.bytes,
@@ -315,6 +342,19 @@ void tile_end(void *, void **) {
     tile.declared = false;
 }
 
+void dma_complete(void *wrap, void **) {
+    Lock lock;
+    if (session->windows.empty() || lane()) fail("DMA completion outside an engine thread with live SRAM");
+    ++session->dma_records;
+    emit(
+        "{\"kind\":\"dma\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,\"request_id\":%llu,"
+        "\"dst\":%llu,\"src\":%llu,\"rows\":%llu,\"row_bytes\":%llu,\"src_stride_bytes\":%llu,"
+        "\"dst_stride_bytes\":%llu,\"monotonic_ns\":%llu}\n",
+        session->windows.front().owner, arg(wrap, 0), arg(wrap, 1), arg(wrap, 2), arg(wrap, 3), arg(wrap, 4),
+        arg(wrap, 5), arg(wrap, 6), arg(wrap, 7), arg(wrap, 8), arg(wrap, 9)
+    );
+}
+
 void module_load(void *, const module_data_t *module, bool) {
     if (dr_get_proc_address(module->handle, "wse_pto_memory_probe")) {
         auto *begin = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_pto_begin"));
@@ -332,8 +372,9 @@ void module_load(void *, const module_data_t *module, bool) {
         void (*post)(void *, void *);
     };
     for (auto probe :
-         {Probe{"wse_memory_window", window, nullptr}, Probe{"wse_memory_close", close_window, nullptr},
-          Probe{"wse_memory_copy", copy, nullptr}, Probe{"wse_invoke_pe_kernel", enter, leave}}) {
+         {Probe{"wse_memory_open", open_capture, nullptr}, Probe{"wse_memory_window", window, nullptr},
+          Probe{"wse_memory_close", close_window, nullptr}, Probe{"wse_memory_copy", copy, nullptr},
+          Probe{"wse_memory_dma", dma_complete, nullptr}, Probe{"wse_invoke_pe_kernel", enter, leave}}) {
         auto *pc = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, probe.symbol));
         const bool required = probe.pre == enter ? has_executor : has_host;
         if (!pc && required) fail(probe.symbol);
@@ -350,8 +391,17 @@ void record(
             if (address < w.base || bytes > w.bytes - (address - w.base)) fail("operand crosses a memory window", pc);
             if (who.owner != w.owner) fail("PE accessed another Worker's window", pc);
             const bool sync = w.core == -2;
-            if (sync && (address - w.base > w.app_bytes || bytes > w.app_bytes - (address - w.base)))
-                fail("kernel accessed private calendar synchronization SRAM", pc);
+            if (sync && (address - w.base > w.app_bytes || bytes > w.app_bytes - (address - w.base))) {
+                // A kernel calling the DMA port also executes the platform's slot bookkeeping
+                // on its own thread. Direct kernel accesses to private words remain invalid.
+                if (address - w.base < w.bytes - w.dma_bytes)
+                    fail("kernel accessed private calendar synchronization SRAM", pc);
+                auto *module = dr_lookup_module(pc);
+                const bool platform = module && dr_get_proc_address(module->handle, "wse_memory_dma");
+                if (module) dr_free_module_data(module);
+                if (platform) return;
+                fail("kernel accessed private synchronization SRAM", pc);
+            }
             if (sync && !session->sync) return;
             if (!sync && session->detail == TileDetail::TILE_ONLY && (!who.tile.opcode || who.tile.declared)) return;
             if (!sync && session->remote_only && (w.core < 0 || static_cast<uintptr_t>(w.core) == who.core)) return;
@@ -624,12 +674,14 @@ dr_signal_action_t handle_signal(void *, dr_siginfo_t *info) {
     return DR_SIGNAL_DELIVER;
 }
 void finish() {
-    if (dr_get_process_id() == session->pid) {
+    if (session->output != INVALID_FILE && dr_get_process_id() == session->pid) {
         if (!session->windows.empty()) fail("Worker did not close its windows");
         emit(
-            "{\"kind\":\"end\",\"host_records\":%llu,\"pe_records\":%llu,\"tile_records\":%llu,\"sync_records\":%llu}"
+            "{\"kind\":\"end\",\"host_records\":%llu,\"pe_records\":%llu,\"tile_records\":%llu,\"sync_records\":%llu,"
+            "\"dma_records\":%llu}"
             "\n",
-            session->host_records, session->pe_records, session->tile_records, session->sync_records
+            session->host_records, session->pe_records, session->tile_records, session->sync_records,
+            session->dma_records
         );
         dr_close_file(session->output);
     }
@@ -653,15 +705,8 @@ DR_EXPORT void dr_client_main(client_id_t, int argc, const char *argv[]) {
     else if (!std::strcmp(argv[4], "operands")) detail = TileDetail::OPERANDS;
     else if (!std::strcmp(argv[4], "tile_only")) detail = TileDetail::TILE_ONLY;
     else fail("unknown WSE Tile detail");
-    auto fd = dr_open_file(argv[1], DR_FILE_WRITE_REQUIRE_NEW | DR_FILE_CLOSE_ON_FORK);
-    if (fd == INVALID_FILE) fail("cannot exclusively create raw output");
-    session = new Session{dr_mutex_create(), fd, dr_get_process_id(), {}, remote_only, argc == 6, detail};
-    emit(
-        "{\"kind\":\"capture\",\"version\":2,\"pid\":%d,\"mode\":\"%s\",\"capture_id\":\"%s\",\"tile_detail\":\"%s\","
-        "\"sync_capture\":%s}"
-        "\n",
-        session->pid, mode, id, argv[4], session->sync ? "true" : "false"
-    );
+    session = new Session{dr_mutex_create(), INVALID_FILE, dr_get_process_id(), {},    argv[1], id,
+                          argv[4],           remote_only,  argc == 6,           detail};
     if (!drmgr_init() || !drwrap_init() || !drutil_init() || !dr_raw_tls_calloc(&tls_register, &tls_offset, 3, 0))
         fail("DynamoRIO initialization failed");
     if (!drmgr_register_bb_instrumentation_event(nullptr, instrument, nullptr) ||

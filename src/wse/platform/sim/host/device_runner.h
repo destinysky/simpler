@@ -13,11 +13,13 @@
 #include "sim_run_completion.h"
 #include "launch.h"
 #include "sram_storage.h"
+#include "dma_engine.h"
 
 class DeviceRunner : public WseHostRunner {
 public:
     DeviceRunner();
     void *allocate_tensor(size_t bytes) override;
+    void bind_global_memory(int fd, bool charge_capacity) { sram_.bind_global_memory(fd, charge_capacity); }
     void initialize_fixed_memory() override;
     wse::MemoryWindow fixed_memory_window(int32_t core) const { return sram_.window(core); }
     void *allocate_graph_storage(size_t bytes) override;
@@ -46,6 +48,7 @@ private:
     void clear_fixed_memory();
     void unload_executor();
     wse::SramStorage sram_;
+    std::vector<std::unique_ptr<wse::DmaEngine>> dma_engines_;
     MemoryAllocator host_graph_storage_;
     struct ActiveRun;
     std::unique_ptr<ActiveRun> active_run_;

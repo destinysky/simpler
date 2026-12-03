@@ -622,6 +622,10 @@ int device_memory_info_ctx(DeviceContextHandle ctx, DeviceMemoryInfo *info);
  */
 int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64_t *base, uint64_t *bytes);
 
+/* Optional for a simulator with shared global windows. Borrow fd during this
+ * pre-init call and charge its capacity to one participant in the domain. */
+int bind_global_memory_ctx(DeviceContextHandle ctx, int fd, int charge_capacity);
+
 /**
  * Let the swimlane collector hold a run past its own boundary. Latched once at
  * device init.
@@ -1197,7 +1201,6 @@ int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 // Opt-in A5 stop support; zero means enabled successfully.
 int simpler_enable_opretry(DeviceContextHandle ctx);
 int simpler_check_opretry_execution(DeviceContextHandle ctx);
-int simpler_poll_opretry_wait(DeviceContextHandle ctx, RuntimeHandle runtime);
 int simpler_inspect_opretry_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 void simpler_end_opretry(DeviceContextHandle ctx);
 int simpler_stop_opretry_run(DeviceContextHandle ctx, RuntimeHandle runtime, int timeout_ms);
@@ -1216,6 +1219,16 @@ int simpler_bind_peer_cancel(DeviceContextHandle ctx, RuntimeHandle runtime, con
  * An error retains unresolved debt and does not prove device stop.
  */
 int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime);
+
+/**
+ * Cooperatively advance a requested physical completion wait. Zero with
+ * *complete == 0 keeps the run live; zero with *complete == 1 proves owned
+ * retirement. Nonzero preserves the actual wait error without proving stop.
+ * The runtime owns the same per-synchronization budgets as its blocking wait.
+ * Healthy pending work does not block the progress owner; expiry may perform
+ * the SDK's bounded final check. The semantic observer is still separate.
+ */
+int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runtime, int *complete);
 
 /**
  * Observe the actual run streams once; may include later queued work.

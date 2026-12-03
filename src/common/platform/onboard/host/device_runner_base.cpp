@@ -31,7 +31,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -40,6 +39,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <string_view>
 
@@ -63,6 +63,7 @@
 #include "host/run_boundary.h"
 #include "host/run_resource_growth.h"
 #include "host/run_resource_trim.h"
+#include "host/runtime_image_storage.h"
 #include "host_log.h"
 #include "platform_comm/comm.h"
 #include "runtime_c_api.h"
@@ -1351,7 +1352,58 @@ int DeviceRunnerBase::stage_launch_metadata(
     uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count, std::vector<HbgImageReference> *owner
 ) {
     if (pipeline_slot >= submission_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    return submission_storage_[pipeline_slot]->args.staged_launch_metadata.prepare(regions, count, true, owner);
+    auto &slot = submission_storage_[pipeline_slot]->args;
+    if (slot.arena_initialization_enabled && count == 1 && regions != nullptr && !regions[0].execution_image &&
+        regions[0].device_target != nullptr && regions[0].host_source != nullptr && regions[0].bytes != 0) {
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        const auto &image = regions[0];
+        const bool cached =
+            prebuilt_runtime_arena_cache_.owns_image(image.device_target, image.host_source, image.bytes);
+        const bool ordered_tmr_reuse = PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE &&
+                                       std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer" &&
+                                       execution_mode_latch().is_latched() && !execution_mode_latch().is_kernel();
+        if (cached && prebuilt_runtime_arena_cache_.initialized() &&
+            (active_native_run_count_ == 0 || ordered_tmr_reuse)) {
+            // Ordered A3 TMR entry checks the device arena's recovery state after
+            // the predecessor boundary; a host observation may still be pending.
+            return slot.staged_launch_metadata.prepare(nullptr, 0);
+        }
+        if (active_native_run_count_ == 0) {
+            invalidate_arena_initialization();
+            const int rc =
+                rtMemcpy(image.device_target, image.bytes, image.host_source, image.bytes, RT_MEMCPY_HOST_TO_DEVICE);
+            if (rc == 0) {
+                // This proof records a completed initialization, independent of user-kernel execution.
+                if (cached) prebuilt_runtime_arena_cache_.mark_initialized();
+                else initialized_arena_image_ = image;
+                return slot.staged_launch_metadata.prepare(nullptr, 0);
+            }
+            if (rc != ACL_ERROR_RT_CAPTURE_MODE_NOT_SUPPORT) return rc;
+        }
+    }
+    // An ordered publication may be partial or may never execute. It does not
+    // establish a new synchronous-initialization proof.
+    invalidate_arena_initialization();
+    std::shared_ptr<const RuntimeImageStorage> image_owner;
+    if (regions != nullptr && pipeline_slot < run_image_stagings_.size()) {
+        const auto &staging = run_image_stagings_[pipeline_slot];
+        if (staging) {
+            for (size_t i = 0; i < count; ++i) {
+                if (regions[i].execution_image) {
+                    if (staging->holds_image(regions[i].host_source, regions[i].bytes)) image_owner = staging;
+                    break;
+                }
+            }
+        }
+    }
+    return slot.staged_launch_metadata.prepare(regions, count, true, owner, std::move(image_owner));
+}
+
+void DeviceRunnerBase::configure_arena_initialization(uint32_t slot, bool enabled) {
+    submission_storage_[slot]->args.arena_initialization_enabled = enabled;
+    if (!enabled) invalidate_arena_initialization();
+    // Only a successful synchronous copy in this bind may certify its store.
+    initialized_arena_image_ = {};
 }
 
 int DeviceRunnerBase::publish_graph_section(
@@ -1457,11 +1509,33 @@ int DeviceRunnerBase::acquire_sm_mirror(uint32_t pipeline_slot, size_t bytes, si
 }
 
 int DeviceRunnerBase::acquire_run_image_staging(
-    uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out
+    uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out, size_t image_reference_count
 ) {
     if (addr_out == nullptr) return -1;
     *addr_out = nullptr;
-    if (pipeline_slot >= run_image_stagings_.size()) return -1;
+    if (pipeline_slot >= run_image_stagings_.size() || alignment == 0 || (alignment & (alignment - 1)) != 0) return -1;
+    if (image_reference_count != 0 && alignment <= HBG_IMAGE_ALIGNMENT) {
+        if (pipeline_slot >= submission_storage_.size()) return -1;
+        const size_t graph_bytes = submission_storage_[pipeline_slot]->args.graph_section_bytes;
+        const size_t prefix_bytes = graph_bytes == 0 ? sizeof(KernelArgs) : LAUNCH_ENVELOPE_HEADER_BYTES + graph_bytes;
+        RuntimeImagePacketLayout layout{};
+        if (!RuntimeImagePacketLayout::make(
+                prefix_bytes, RUNTIME_LAUNCH_DESCRIPTOR_BYTES, alignof(DeviceRuntimeLaunchDesc), bytes,
+                image_reference_count, layout
+            ))
+            return -1;
+        void *base = nullptr;
+        if (PreparedRunResources::acquire_image(
+                run_image_stagings_[pipeline_slot], layout.packet_bytes, HBG_IMAGE_ALIGNMENT, &base
+            ) != 0)
+            return -1;
+        auto &owner = *run_image_stagings_[pipeline_slot];
+        owner.packet_base = static_cast<std::byte *>(base);
+        owner.packet_layout = layout;
+        owner.image_bytes = bytes;
+        *addr_out = owner.packet_base + layout.data_offset;
+        return 0;
+    }
     return PreparedRunResources::acquire_image(run_image_stagings_[pipeline_slot], bytes, alignment, addr_out) == 0 ?
                0 :
                -1;
@@ -1580,6 +1654,11 @@ void DeviceRunnerBase::mark_prebuilt_runtime_arena_cached(
     prebuilt_runtime_arena_cache_.store(
         hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off, image_data, image_size
     );
+    if (initialized_arena_image_.device_target == runtime_arena_base &&
+        initialized_arena_image_.host_source == image_data && initialized_arena_image_.bytes == image_size) {
+        prebuilt_runtime_arena_cache_.mark_initialized();
+    }
+    initialized_arena_image_ = {};
 }
 
 int DeviceRunnerBase::setup_static_arena(
@@ -4852,49 +4931,41 @@ int DeviceRunnerBase::poll_run_fence(const PreparedExecution &prepared) {
     return SIMPLER_NATIVE_RUN_POLL_ERROR;
 }
 
-int DeviceRunnerBase::poll_execution_wait(ActiveExecution &active) {
-    if (!active.prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
-    auto &prepared = *active.prepared;
-    const int timeout = timeout_config_.stream_sync_timeout_ms;
-    if (!prepared.physical_complete) {
-        const int rc =
-            run_fence(prepared.pipeline_slot).poll_wait(prepared.identity, timeout, prepared.completion_wait);
-        if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return rc;
-        run_boundaries_observed_.note(prepared.identity, RunCompletionFence::Completion::Complete);
-        prepared.physical_complete = true;
-    }
-    const int caller_rc = submission_storage_[prepared.pipeline_slot]->caller_order->poll_discharge(
-        prepared.identity, true, &prepared.completion_wait, timeout
-    );
-    if (caller_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return caller_rc;
-    const int rc = queued_waits_->discharge(prepared.identity, true, timeout, false, &prepared.completion_wait);
-    if (rc != 0) return rc;
-    if (queued_waits_->holds_reference_to(prepared.identity)) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
-    note_prepared_waits_consumed(prepared.identity);
-    return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+int DeviceRunnerBase::wait_execution_proofs(ActiveExecution &active) {
+    return *advance_execution_proofs(active, false);
 }
 
-int DeviceRunnerBase::wait_execution_completion(ActiveExecution &active) {
+std::optional<int> DeviceRunnerBase::progress_execution_proofs(ActiveExecution &active) {
+    return advance_execution_proofs(active, true);
+}
+
+std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &active, bool cooperative) {
     if (active.prepared == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     PreparedExecution &prepared = *active.prepared;
+    const int timeout_ms = timeout_config_.stream_sync_timeout_ms;
     if (!prepared.physical_complete) {
         const RunBoundaryWait observed = wait_and_retain_run_boundaries(
-            run_fence(prepared.pipeline_slot), run_boundaries_observed_, prepared.identity,
-            timeout_config_.stream_sync_timeout_ms
+            run_fence(prepared.pipeline_slot), run_boundaries_observed_, prepared.identity, timeout_ms,
+            cooperative ? std::optional(EventObservationBudget::Clock::now()) : std::nullopt
         );
         if (observed.rc != 0) return observed.rc;
+        if (observed.completion == RunCompletionFence::Completion::Pending) return std::nullopt;
         if (observed.completion != RunCompletionFence::Completion::Complete) return PTO_RUNTIME_ERR_INTERNAL;
         prepared.physical_complete = true;
     }
-    const int caller_rc = submission_storage_[prepared.pipeline_slot]->caller_order->discharge(
-        prepared.identity, timeout_config_.stream_sync_timeout_ms, true, false
-    );
-    if (caller_rc != 0) return caller_rc;
-    const int wait_rc = queued_waits_->discharge(prepared.identity, true, timeout_config_.stream_sync_timeout_ms);
-    if (wait_rc != 0) return wait_rc;
+    auto &caller_order = *submission_storage_[prepared.pipeline_slot]->caller_order;
+    const std::optional<int> caller_rc =
+        cooperative ?
+            caller_order.progress_discharge(prepared.identity, timeout_ms, EventObservationBudget::Clock::now()) :
+            std::optional<int>(caller_order.discharge(prepared.identity, timeout_ms, true, false));
+    if (!caller_rc || *caller_rc != 0) return caller_rc;
+    const std::optional<int> wait_rc =
+        cooperative ?
+            queued_waits_->progress_discharge(prepared.identity, timeout_ms, EventObservationBudget::Clock::now()) :
+            std::optional<int>(queued_waits_->discharge(prepared.identity, true, timeout_ms));
+    if (!wait_rc || *wait_rc != 0) return wait_rc;
     if (queued_waits_->holds_reference_to(prepared.identity)) return PTO_RUNTIME_ERR_INTERNAL;
-    const int retire_rc = retire_completed_execution(active);
-    return retire_rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+    return 0;
 }
 
 int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared) {

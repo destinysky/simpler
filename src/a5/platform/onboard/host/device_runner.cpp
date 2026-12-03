@@ -820,6 +820,11 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
 }
 
 int DeviceRunner::enable_opretry() {
+    // opretry supports only TMR arenas without ordered overlapping reuse.
+    if (PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE) {
+        LOG_ERROR("opretry does not support ordered TMR arena reuse");
+        return PTO_RUNTIME_ERR_UNSUPPORTED;
+    }
     if (execution_mode_latch_.is_kernel() || owned_context_ != nullptr) return PTO_RUNTIME_ERR_UNSUPPORTED;
     opretry_enabled_ = true;
     return 0;

@@ -11,7 +11,6 @@
 
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -154,7 +153,7 @@ public:
         bool enable_sdma = false, const std::string &sim_context_path = "", const std::string &sdma_warmup_path = "",
         bool collect_across_runs = false, uint64_t workspace_budget_bytes = 0, bool manage_workspace = false,
         uint32_t requested_pipeline_depth = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt,
-        bool opretry_enabled = false
+        std::optional<std::pair<int, bool>> global_memory_backing = std::nullopt, bool opretry_enabled = false
     );
 
     /**
@@ -634,7 +633,6 @@ public:
      */
     void configure_launch_depth(unsigned depth);
     void end_opretry() noexcept;
-    bool poll_opretry_wait(const ChipWorkerNativeRun &run);
     void inspect_opretry_run(const ChipWorkerNativeRun &run);
     bool freeze_opretry(uint64_t dispatch_id);
     bool opretry_enabled() const { return opretry_enabled_; }
@@ -771,7 +769,6 @@ private:
 
     bool opretry_enabled_{false};
     decltype(&simpler_end_opretry) end_opretry_fn_{nullptr};
-    decltype(&simpler_poll_opretry_wait) poll_opretry_wait_fn_{nullptr};
     decltype(&simpler_inspect_opretry_run) inspect_opretry_run_fn_{nullptr};
     std::shared_ptr<RuntimeModule> runtime_module_;
     CreateDeviceContextFn create_device_context_fn_ = nullptr;
@@ -809,6 +806,7 @@ private:
     decltype(&simpler_bind_peer_cancel) peer_cancel_fn_ = nullptr;
     SimplerNativeRunFn wait_run_fn_ = nullptr;
     SimplerNativeRunFn wait_run_completion_fn_ = nullptr;
+    decltype(&simpler_progress_run_observation) progress_run_observation_fn_ = nullptr;
     SimplerFinalizeRunFn finalize_run_fn_ = nullptr;
     SimplerNativeRunFn transfer_completed_run_fn_ = nullptr;
     ObserveFrameworkSubmissionsFn observe_framework_submissions_fn_ = nullptr;
@@ -1045,6 +1043,8 @@ private:
         bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare
     );
     void submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream);
+    bool progress_native_run_observation(const ChipWorkerNativeRun &run);
+    bool poll_native_run_impl(const ChipWorkerNativeRun &run, bool observation_requested);
     void wait_native_run_completion(const ChipWorkerNativeRun &run);
     void cleanup_native_runs_noexcept() noexcept;
     std::exception_ptr stop_and_cleanup_native_runs();

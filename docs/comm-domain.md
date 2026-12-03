@@ -431,7 +431,7 @@ symmetric window is realized:
 | Window memory | POSIX shm + `ftruncate`, mmap'd per rank | a2a3: Fabric V2 handle exchange (`ACL_MEM_SHARE_HANDLE_TYPE_FABRIC`), falling back to VMM + shareable-handle IPC where Fabric is unsupported. a5: VMM shareable handles for peer-mapped windows. Explicit P2P enablement applies to the a2a3 IPC fallback and the a5 peer-mapped Device path. Successful a2a3 Fabric V2 imports skip this step. A5 URMA and RDMA use peer MRs |
 | Subset barrier | shm-header atomic, `allocation_id`-scoped | file barriers, `allocation_id`-scoped |
 | Window init | window zeroed before the subset barrier (`memset`) | window zeroed before the handle is announced (`aclrtMemset`) |
-| Async-DMA workspace | opt-in per Worker (`enable_sdma`, provisions inert 16 KiB scratch without STARS streams) | a2a3: opt-in per Worker (`enable_sdma`); a5: domain-selected SDMA/URMA/RDMA; RDMA retains its optional build gate |
+| Async-DMA workspace | opt-in per Worker (`enable_sdma`, provisions inert 16 KiB scratch without STARS streams) | a2a3: Worker-owned SDMA and A3 TMR domain-owned IN_DIE RDMA; a5: domain-selected SDMA/URMA/RDMA; RDMA retains its optional build gate |
 
 The window is zero-initialized on both backends so scratch/signal protocols see
 a known starting state (matching the historical static-path contract).
@@ -444,8 +444,7 @@ point can erase a signal the owner has not yet waited on, and the owner then
 waits on it forever. The rank skew that opens that window grows with host load,
 so the resulting hang shows up only under a loaded box.
 
-On a2a3, async-DMA resources are a Worker-level opt-in, not a
-communication-domain property. Construct the Worker with `enable_sdma=True` and
+On a2a3, SDMA resources are a Worker-level opt-in. Construct the Worker with `enable_sdma=True` and
 the runtime provisions the SDMA workspace once at init, latches its address into
 the resident `KernelArgs`, and injects it into every run's kernel
 `GlobalContext` (`get_dma_workspace`). A Worker without `enable_sdma` creates no
@@ -460,7 +459,58 @@ it borrows the device workspace allocated by simpler. These are separate
 lifetimes. On A2/A3, the opaque Worker owner records both the manager and the
 original allocation, including when `Init` fails before binding the address.
 On A5, SDMA's manager/allocation belong to the communication handle; URMA and
-RDMA's belong to each domain allocation.
+RDMA's belong to each domain allocation. A3 IN_DIE RDMA also belongs to each
+domain allocation, independently of Worker SDMA provisioning.
+
+### A3 IN_DIE RDMA domains
+
+For same-Host, two-rank A3 `a2a3` TMR, request a dedicated DEVICE domain with
+`workspace_engines={"rdma": RdmaConfig(qp_num=2)}` (or `("rdma",)` for defaults).
+`RdmaConfig` is exported by `simpler.workspace_config`; its immutable fields are
+`qp_num` (1–8), optional `base_port` (1–65535), and optional `roce_ips` in member
+order, using fewer than 64 ASCII bytes per address without embedded NULs.
+Invalid addresses are rejected before collective allocation. Nondefault RDMA options are rejected on A5 until that provider supports
+them. RDMA cannot be combined with peer-mapping engines in the same domain.
+
+With the existing `SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON` build setting, the A3
+allocator reserves a device/port lock, confirms the candidate across the domain's
+members, allocates the local HBM window, and gathers member RoCE addresses,
+physical device IDs and registered window bases. It builds a `WorkspaceRequest`,
+sizes the workspace with `PtoCommGetWorkspaceSize`, and invokes PTO
+`CreateWorkspace(DmaEngine::RDMA, ...)`. A subset Host exchange carries metadata;
+it does not use the base communicator's
+full-rank collective. No per-transfer Host network proxy is involved. Peer window
+addresses are MR addresses for AIV RDMA and must not be dereferenced locally.
+
+A3 RDMA AIV kernels use the IN_DIE submission-only adapter: a full SQ or CQ
+returns an unsubmitted result without consuming CQEs. The AICPU scheduler alone
+checks registered targets and returns successful CQ/SQ credits using the backend
+CQ doorbell encoding. External PTO `Progress/Wait/Test` consumers must not share
+these QPs. The standalone builtin reports an unsubmitted request as a task error;
+fused callers can handle its false return before deciding whether to retry.
+
+`get_or_allocate_domain` compares the original port request, not the chosen
+automatic port. Reuse preserves the business window, MR, QPs and workspace;
+`device_context(worker, workspace_engines=("rdma",))` records the domain's use in
+each run, including scalar-only submissions. After producers stop, A3 RDMA
+cleanup reads every local peer/QP's SQ head, SQ tail and CQ tail before entering
+the release barrier. All three counters must match; unreadable or invalid queue
+state retains the entire domain and returns `COMM_RECLAMATION_UNCONFIRMED`.
+Run exit alone, including after a cancellation timeout, is not a drain proof.
+The Host does not consume CQEs or advance queue counters. Only after every member
+passes this check and the barrier may cleanup destroy PTO resources and release
+external GM and the port. The current `DestroyWorkspace` API
+returns void; checked provider cleanup and failure recovery are tracked separately
+in [#2823](https://github.com/hw-native-sys/simpler/issues/2823).
+
+The [direct SDK example](../examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/)
+uses ordinary callable compilation and six dynamic scalar arguments. Host,
+AICPU and AIV builds have been checked with CANN 9.3.0-beta.1 and the fixed PTO
+revision in `pto_isa.pin`. Same-Host two-rank NIC smoke tests passed four PUT/GET
+example runs and 12 payload/QP combinations, including a rerun after the upstream
+rebase. CQ wrap under load, concurrent producers, controlled FIN/CQ ordering and
+fault recovery remain hardware acceptance tasks. More ranks, HBG, L4 and
+Host-backed A3 RDMA are outside this backend's scope.
 
 Initialization rollback and normal teardown check the external `aclrtFree`
 result. When reclamation is unconfirmed, the owner and allocation identity stay
@@ -612,12 +662,13 @@ storage scales with their actual depths. Workspace descriptor bytes exclude
 HCCL-owned queue storage and must not be reported as total communication memory.
 Different AIVs never share a producer queue.
 
-Each GET/PUT request is split into chunks of at most 256 MiB. Chunk `i` uses
-jetty `i % J` within that sender's group; its absolute row is
-`peer * rowsPerPeer + urma_sender_id * J + i % J`. Every request restarts at
-jetty zero, including consecutive small requests. There is no persistent
-round-robin cursor and no implicit ordering across different queues. Requests
-that require ordering must establish completion dependencies.
+Each GET/PUT request is split into chunks of at most 256 MiB. A fresh
+session starts at jetty zero. A reused session continues from its native
+`nextWqeSeq` cursor. Chunk `i` uses jetty `(start + i) % J` in the executing
+AIV's group, where `start` is the initial 32-bit cursor and the addition
+wraps at 32 bits. The absolute row is
+`peer * rowsPerPeer + session.qpIdxBase + jetty`. Requests that require
+ordering across queues must establish completion dependencies.
 
 Before posting, the runtime checks the entire request against each queue's
 actual chunk count and the task's remaining completion capacity. Each chunk
@@ -626,23 +677,18 @@ All participating queue targets must complete before dependent tasks start.
 See the [multi-jetty acceptance tests](../tests/st/a5/tensormap_and_ringbuffer/urma_multi_jetty/README.md)
 for real queue-counter checks, boundary cases and the timing comparison.
 
-`get_async_ctx(args)` carries `urma_sender_id`, the scheduler's contiguous
-resident AIV ordinal, including distinct identities for both lanes of a MIX
-cluster. It remains the same across tasks and both dispatch buffers. It is
-neither a hardware core ID nor a task-local block index. AIC and unbound
-contexts have no valid sender and cannot submit URMA requests.
+PTO ISA constructs the session on the executing AIV using
+`pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>`. The builder
+selects the queue group from the physical block and subblock, including both
+AIVs in a MIX block. AIC requests are rejected before posting. Gather/Scatter uses the same physical AIV to select its
+staging slice. AIVs in one domain share the workspace base. A kernel can
+supply the domain workspace with each request or reuse a native
+`pto::comm::AsyncSession` built on the same AIV and workspace.
 
-The URMA adapter constructs its session directly from this identity and the
-chosen workspace; it does not use CCE block IDs. It checks the workspace
-layout, peer and queue bounds before posting. The same adapter binds AIV
-requests to Host or Device URMA workspaces without changing peer MR addressing.
-ISA-specific session activation is isolated in the adapter's session helper
-and must be checked when updating the ISA pin.
-
-The A5 common request layer (`src/a5/runtime/urma/urma_request.h`) handles
-session binding, queue preflight, chunking and conversion of ISA events into
-workspace/queue-row/BB/CQE completion targets. Its runtime adapter supplies the
-sender identity, checks and reserves completion capacity before the first post,
+The A5 common request layer (`src/a5/runtime/urma/urma_request.h`) checks
+workspace layout, peer and queue bounds, splits tensor transfers into chunks
+and converts ISA events into workspace/queue-row/BB/CQE completion targets.
+Its runtime adapter checks and reserves completion capacity before the first post,
 registers each actual target, finishes the reservation on success or partial
 failure, and records the first error. TMR converts these targets into its
 existing completion tokens and publishes the slab at the kernel request entry.

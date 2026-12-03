@@ -41,7 +41,6 @@
 
 #include <runtime/rt.h>
 
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -351,6 +350,7 @@ public:
      * per-thread device bind off a borrowed device.
      */
     ExecutionModeLatch &execution_mode_latch() { return execution_mode_latch_; }
+    const ExecutionModeLatch &execution_mode_latch() const { return execution_mode_latch_; }
 
     /** True only after simpler_init succeeds and before teardown begins. */
     bool program_initialized() const { return program_initialized_; }
@@ -484,6 +484,8 @@ public:
 
     int free_tensor(void *dev_ptr);
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
+    void configure_arena_initialization(uint32_t slot, bool enabled);
+    void invalidate_arena_initialization() { prebuilt_runtime_arena_cache_.forget_initialization(); }
     int stage_launch_metadata(
         uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count,
         std::vector<HbgImageReference> *owner = nullptr
@@ -614,7 +616,9 @@ public:
      * separate step, so the source has to outlive the preparation that wrote
      * it rather than dying with the caller's frame.
      */
-    int acquire_run_image_staging(uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **addr_out);
+    int acquire_run_image_staging(
+        uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **addr_out, size_t image_reference_count
+    );
     int clear_temporary_buffer();
 
     /**
@@ -1643,6 +1647,7 @@ public:
             kernel_args(std::move(other.kernel_args)),
             prepared_resources(std::move(other.prepared_resources)),
             streams(std::exchange(other.streams, RunStreams{})),
+            stream_owner(std::exchange(other.stream_owner, nullptr)),
             stream_lifetime(std::move(other.stream_lifetime)),
             artifact_identity(other.artifact_identity),
             caller_stream(std::exchange(other.caller_stream, nullptr)),
@@ -1655,7 +1660,6 @@ public:
             joinable_boundary(other.joinable_boundary),
             join(other.join),
             physical_complete(other.physical_complete),
-            completion_wait(other.completion_wait),
             retirement_diagnostics_rc(other.retirement_diagnostics_rc),
             scheduler_runtime_mode(other.scheduler_runtime_mode) {}
         PreparedExecution &operator=(PreparedExecution &&) = delete;
@@ -1686,6 +1690,10 @@ public:
         // an aliased CPU stream. Neither preparation nor moving this state
         // transfers ownership of the streams themselves.
         RunStreams streams{};
+        // The runner owns this pair until teardown; the call's lifetime lease
+        // retains its actual handles. An exclusive pool also excludes reuse
+        // while the call still holds that lease.
+        RunStreamPair *stream_owner{nullptr};
         std::shared_ptr<void> stream_lifetime;
         /**
          * This run's whole published identity, copied from its descriptor.
@@ -1723,7 +1731,6 @@ public:
          */
         NativeRunJoin join{};
         bool physical_complete{false};
-        NonblockingWait completion_wait;
         int retirement_diagnostics_rc{0};
         uint32_t scheduler_runtime_mode{0};
     };
@@ -1929,8 +1936,10 @@ public:
     // Releases execution resources only after a nonblocking last-use proof.
     // The live call retains its original streams and result storage for wait.
     virtual int retire_completed_execution(ActiveExecution &active) { return poll_execution(active); }
-    int wait_execution_completion(ActiveExecution &active);
-    int poll_execution_wait(ActiveExecution &active);
+    // Prove the own boundaries and named waits. The native run context owns
+    // the subsequent execution and workspace retirement as one sequence.
+    int wait_execution_proofs(ActiveExecution &active);
+    std::optional<int> progress_execution_proofs(ActiveExecution &active);
     virtual int enable_opretry() { return PTO_RUNTIME_ERR_UNSUPPORTED; }
     virtual void end_opretry() {}
     virtual int stop_opretry_execution(ActiveExecution &, int) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
@@ -2178,6 +2187,9 @@ public:
     const std::string &output_prefix() const { return output_prefix_; }
 
 protected:
+    // No value means one physical synchronization still needs progress.
+    std::optional<int> advance_execution_proofs(ActiveExecution &active, bool cooperative);
+
     // Architecture-specific bind used by attach_current_thread and teardown.
     virtual int bind_current_thread(int device_id);
 
@@ -3375,6 +3387,7 @@ protected:
     // publication that moved a base leaves it invalid and a transaction that
     // changed nothing leaves it answerable.
     PrebuiltRuntimeArenaCache prebuilt_runtime_arena_cache_;
+    HostMetadataRegion initialized_arena_image_{};
 
     // Persistent AICPU / AICore streams created in
     // `initialize_program_device()` and torn down in the subclass's

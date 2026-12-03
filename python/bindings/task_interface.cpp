@@ -3784,7 +3784,7 @@ NB_MODULE(_task_interface, m) {
 
     nb::class_<ChipRun>(m, "_ChipRun")
         .def("done", &ChipRun::done)
-        .def("poll_wait", &ChipRun::poll_wait, nb::call_guard<nb::gil_scoped_release>())
+        .def("_progress_observation", &ChipRun::progress_observation, nb::call_guard<nb::gil_scoped_release>())
         .def("activate", &ChipRun::activate)
         .def(
             "bind_peer_cancel",
@@ -3848,12 +3848,13 @@ NB_MODULE(_task_interface, m) {
                std::optional<CallConfig> prewarm_config, bool enable_sdma, const std::string &sim_context_path,
                const std::string &sdma_warmup_path, bool collect_across_runs, uint64_t workspace_budget_bytes,
                bool manage_workspace, uint32_t requested_pipeline_depth,
-               std::optional<uint64_t> borrowed_context_generation, bool opretry_enabled) {
+               std::optional<uint64_t> borrowed_context_generation,
+               std::optional<std::pair<int, bool>> global_memory_backing, bool opretry_enabled) {
                 self.init(
                     host_lib_path, aicpu_path, aicore_path, dispatcher_path, device_id,
                     prewarm_config.has_value() ? &(*prewarm_config) : nullptr, enable_sdma, sim_context_path,
                     sdma_warmup_path, collect_across_runs, workspace_budget_bytes, manage_workspace,
-                    requested_pipeline_depth, borrowed_context_generation, opretry_enabled
+                    requested_pipeline_depth, borrowed_context_generation, global_memory_backing, opretry_enabled
                 );
             },
             nb::arg("host_lib_path"), nb::arg("aicpu_path"), nb::arg("aicore_path"), nb::arg("dispatcher_path"),
@@ -3861,7 +3862,7 @@ NB_MODULE(_task_interface, m) {
             nb::arg("sim_context_path") = "", nb::arg("sdma_warmup_path") = "", nb::arg("collect_across_runs") = false,
             nb::arg("workspace_budget_bytes") = 0, nb::arg("manage_workspace") = false,
             nb::arg("requested_pipeline_depth") = 0, nb::kw_only(), nb::arg("borrowed_context_generation") = nb::none(),
-            nb::arg("opretry_enabled") = false,
+            nb::arg("global_memory_backing") = nb::none(), nb::arg("opretry_enabled") = false,
             // Release the GIL for the (potentially long) native device attach so
             // another Python thread can run during it — e.g. a concurrent close()
             // observing INITIALIZING and failing fast (a GIL held for the whole
@@ -4430,11 +4431,16 @@ NB_MODULE(_task_interface, m) {
             [](ChipWorker &self, uint64_t comm_handle, uint64_t allocation_id, const std::vector<uint32_t> &rank_ids,
                uint32_t domain_rank, size_t window_size, uint64_t commit_flag_address, uint32_t workspace_mask,
                const std::string &host_shm_name, uint32_t urma_jetties_per_aiv, uint32_t urma_sq_depth,
-               uint32_t ccu_mode) {
+               uint32_t ccu_mode, uint32_t rdma_qp_num, uint32_t rdma_base_port, const std::string &rdma_local_ip) {
                 if (commit_flag_address == 0 || commit_flag_address % alignof(uint64_t) != 0) {
                     throw std::invalid_argument("comm_alloc_domain_windows: commit flag address is invalid");
                 }
-                const CommWorkspaceConfig config{urma_jetties_per_aiv, urma_sq_depth, ccu_mode};
+                if (rdma_local_ip.size() >= 64 || rdma_local_ip.find('\0') != std::string::npos) {
+                    throw std::invalid_argument("rdma_local_ip must fit the NUL-terminated workspace configuration");
+                }
+                CommWorkspaceConfig config{urma_jetties_per_aiv, urma_sq_depth,  ccu_mode,
+                                           rdma_qp_num,          rdma_base_port, {}};
+                std::memcpy(config.rdma_local_ip, rdma_local_ip.data(), rdma_local_ip.size());
                 auto [device_ctx, local_window_base, actual_window_size] = self.comm_alloc_domain_windows(
                     comm_handle, allocation_id, rank_ids, domain_rank, window_size, workspace_mask,
                     reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(commit_flag_address)), host_shm_name, &config
@@ -4444,7 +4450,8 @@ NB_MODULE(_task_interface, m) {
             nb::arg("comm_handle"), nb::arg("allocation_id"), nb::arg("rank_ids"), nb::arg("domain_rank"),
             nb::arg("window_size"), nb::arg("commit_flag_address"), nb::arg("workspace_mask") = 0,
             nb::arg("host_shm_name") = "", nb::arg("urma_jetties_per_aiv") = 1, nb::arg("urma_sq_depth") = 0,
-            nb::arg("ccu_mode") = uint32_t{COMM_CCU_MODE_SCHED},
+            nb::arg("ccu_mode") = uint32_t{COMM_CCU_MODE_SCHED}, nb::arg("rdma_qp_num") = 1,
+            nb::arg("rdma_base_port") = 0, nb::arg("rdma_local_ip") = "",
             "Collectively allocate a fresh per-rank pool for a subset; returns "
             "(device_ctx, local_window_base, actual_window_size) for this rank. The ownership reply is 1 for retained "
             "resources or 2 for a confirmed rejection without resources; zero means no reply. Ownership does not "
