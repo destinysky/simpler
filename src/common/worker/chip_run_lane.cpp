@@ -53,6 +53,8 @@ struct ChipRunState {
     bool pipeline_leased{true};
     bool activated{false};
     bool crossed_launch_fence{false};
+    // This attempt's cleanup contract survives terminal Worker shutdown.
+    bool opretry_managed{false};
     bool depth_one_fallback{false};
     // Its prepare asked to wait: the device resources it needs are held by a
     // consumer this worker will finish, and its saved plan is what the next
@@ -561,8 +563,8 @@ struct ChipRunLaneState {
                 &run->native_context_destroyed
             );
         } catch (...) {
-            // A stopped opretry run can report its original fault after successful cleanup.
-            finalized = no_submission_released || (opretry_frozen && run->native_context_destroyed);
+            // An opretry attempt can report failure after confirmed carrier destruction.
+            finalized = no_submission_released || (run->opretry_managed && run->native_context_destroyed);
             const std::exception_ptr finalize_error = std::current_exception();
             if (run->error == nullptr) run->error = finalize_error;
             if (!finalized) poison_with(run, joined_failure != nullptr ? joined_failure : finalize_error);
@@ -1719,6 +1721,7 @@ ChipRun ChipRunLane::submit(
         throw RunPreparationRefused("chip run lane cannot reorder before an active dispatch");
     }
     auto run = std::make_shared<ChipRunState>();
+    run->opretry_managed = state_->worker->opretry_enabled();
     run->callable_id = callable_id;
     run->args = args;
     run->config = config;
@@ -1834,6 +1837,7 @@ ChipRun ChipRunLane::submit(
     ++state_->direct_generation;
 
     auto run = std::make_shared<ChipRunState>();
+    run->opretry_managed = state_->worker->opretry_enabled();
     run->callable_id = callable_id;
     run->args = args;
     run->config = config;

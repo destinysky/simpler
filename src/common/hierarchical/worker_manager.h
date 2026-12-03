@@ -797,6 +797,8 @@ private:
         bool ended_reported{false};
         // Fault notification or STOP has reserved this entry for opretry.
         bool opretry_claimed{false};
+        // The matching STOP reply proves physical end, not successful execution.
+        bool opretry_stop_confirmed{false};
         bool activation_requested{false};
         bool activation_published{false};
         // The disposition this run was last reported with. A staged run may be

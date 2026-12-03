@@ -1495,7 +1495,7 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
                 progress.completion = terminal_completion(record, entry, MailboxState::TASK_FAILED);
                 return true;
             }
-            continue;
+            if (!record.opretry_stop_confirmed || record.ended_reported) continue;
         }
         if (state == MailboxState::FRAME_STAGED) {
             if (!entry_identity_matches(record, entry)) {
@@ -1536,7 +1536,8 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
             continue;
         }
 
-        if (state == MailboxState::TASK_ENDED && !record.ended_reported) {
+        // A successful STOP is the same physical-end fact as TASK_ENDED, independent of the verdict.
+        if ((state == MailboxState::TASK_ENDED || record.opretry_stop_confirmed) && !record.ended_reported) {
             if (!entry_identity_matches(record, entry)) {
                 poison_progress("stale run-state entry identity at physical end");
                 break;
@@ -2162,6 +2163,20 @@ std::vector<uint8_t> LocalMailboxEndpoint::control_payload(
     } catch (...) {
         if (read_mailbox_state() == MailboxState::IDLE) pending_payload_.reset();
         throw;
+    }
+    if (sub_cmd == CTRL_OPRETRY_STOP) {
+        struct {
+            uint64_t run_id, dispatch_id, task_slot, timeout_ms;
+        } request{};
+        if (payload_size == sizeof(request)) {
+            std::memcpy(&request, payload, sizeof(request));
+            std::lock_guard<std::mutex> progress_lock(progress_mu_);
+            for (auto &entry : entries_)
+                if (entry.occupied && entry.run_id == request.run_id &&
+                    entry.dispatch.dispatch_id == request.dispatch_id &&
+                    static_cast<uint64_t>(entry.dispatch.task_slot) == request.task_slot)
+                    entry.opretry_stop_confirmed = true;
+        }
     }
     const auto *result = static_cast<const uint8_t *>(pending_payload_->staging->addr());
     std::vector<uint8_t> reply(result, result + payload_size);
