@@ -245,12 +245,14 @@ void Worker::init() {
             // A terminal-only endpoint also returns physical credit here.
             // Its new capacity bounds the leases that retirement may wake.
             orchestrator_.note_endpoint_capacity(completion.worker_id, completion.admissible_run_resource_sets);
-            orchestrator_.mark_task_ended(completion.task_slot, completion.group_index);
-            scheduler_.worker_done(std::move(completion));
+            if (opretry_enabled_) scheduler_.worker_done(completion);
+            if (!opretry_enabled_ || !scheduler_.opretry_holds(completion.task_slot))
+                orchestrator_.mark_task_ended(completion.task_slot, completion.group_index);
+            if (!opretry_enabled_) scheduler_.worker_done(std::move(completion));
         },
         [this](WorkerDispatch dispatch) {
-            orchestrator_.mark_task_accepted(dispatch.task_slot);
-            if (opretry_enabled_) scheduler_.note_opretry_dispatch(dispatch);
+            if (!opretry_enabled_ || !scheduler_.opretry_accepted(dispatch))
+                orchestrator_.mark_task_accepted(dispatch.task_slot);
         },
         [this](WorkerDispatch dispatch) {
             TaskSlotState *slot = allocator_.slot_state(dispatch.task_slot);
@@ -258,7 +260,8 @@ void Worker::init() {
         },
         [this](WorkerCompletion ended) {
             orchestrator_.note_endpoint_capacity(ended.worker_id, ended.admissible_run_resource_sets);
-            orchestrator_.mark_task_ended(ended.task_slot, ended.group_index);
+            if (!opretry_enabled_ || !scheduler_.opretry_holds(ended.task_slot))
+                orchestrator_.mark_task_ended(ended.task_slot, ended.group_index);
         },
         [this](RunId run_id) noexcept {
             return orchestrator_.run_observation_requested(run_id);
@@ -275,14 +278,17 @@ void Worker::init() {
     );
 
     if (opretry_enabled_) {
-        manager_.set_on_fault([this](WorkerDispatch dispatch, WorkerCompletion completion) {
-            scheduler_.note_opretry_dispatch(dispatch);
+        manager_.set_on_fault([this](WorkerDispatch, WorkerCompletion completion) {
             scheduler_.worker_fault(completion);
         });
     }
     Scheduler::Config cfg;
     cfg.opretry_enabled = opretry_enabled_;
     cfg.opretry_timeout_s = opretry_timeout_s_;
+    cfg.opretry_retry_count = opretry_retry_count_;
+    cfg.on_opretry_committed_cb = [this](TaskSlot task) {
+        orchestrator_.mark_task_ended(task);
+    };
     cfg.ring = &allocator_;
     cfg.ready_sub_queue = &ready_sub_queue_;
     cfg.ready_next_level_queues = &ready_next_level_queues_;

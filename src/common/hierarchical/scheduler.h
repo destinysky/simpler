@@ -147,6 +147,9 @@ public:
         std::function<void()> after_group_phase_cb;
         bool opretry_enabled{false};
         double opretry_timeout_s{0};
+        uint32_t opretry_retry_count{1};
+        // Logical END is withheld for the failed task until replay commits.
+        std::function<void(TaskSlot)> on_opretry_committed_cb;
     };
 
     void start(const Config &cfg);
@@ -164,9 +167,9 @@ public:
     // Called by WorkerManager after endpoint progress reaches a terminal outcome.
     void worker_done(WorkerCompletion completion);
     void worker_fault(const WorkerCompletion &completion);
-    void note_opretry_dispatch(const WorkerDispatch &dispatch);
     bool opretry_frozen() const { return opretry_frozen_.load(std::memory_order_acquire); }
-    bool prepare_opretry();
+    bool opretry_holds(TaskSlot slot) const { return opretry_frozen() && slot == opretry_task_; }
+    bool opretry_accepted(const WorkerDispatch &dispatch);
 
     // Called by Orchestrator after it pushes a newly-ready root task. ReadyQueue
     // has its own condition variable, but the Scheduler waits on completion_cv_.
@@ -220,12 +223,25 @@ private:
     std::atomic<bool> opretry_frozen_{false};
     std::atomic<bool> opretry_give_up_{false};
     TaskSlot opretry_task_{INVALID_SLOT};
-    bool opretry_stop_confirmed_{false};
+    std::string opretry_error_;
+    // Protected by loop_mu_; endpoint callbacks run inside that same loop.
+    std::condition_variable opretry_cv_;
+    bool opretry_faulted_{false};
+    // AttemptActive includes acceptance, execution and success settlement.
+    // Finished publishes completion of coordination; the thread still needs joining.
+    enum class OpRetryPhase { Idle, Coordinating, DispatchPending, AttemptActive, Finished };
+    OpRetryPhase opretry_phase_{OpRetryPhase::Idle};
+    uint32_t opretry_attempt_{0};
+    uint32_t opretry_accepted_count_{0};
     std::chrono::steady_clock::time_point opretry_deadline_;
     std::optional<WorkerCompletion> opretry_completion_;
     std::thread opretry_thread_;
-    void coordinate_opretry_stop(std::string original_error, std::chrono::steady_clock::time_point deadline);
-    bool control_opretry_group(uint64_t command, const char *operation, std::chrono::steady_clock::time_point deadline);
+    void coordinate_opretry();
+    void advance_opretry();
+    void give_up_opretry();
+    void dispatch_opretry();
+    std::chrono::steady_clock::time_point opretry_deadline() const;
+    void control_opretry_group(uint64_t command, const char *operation, std::chrono::steady_clock::time_point deadline);
     void run();
     void on_task_complete(const WorkerCompletion &completion);
     void poison_task(TaskSlot slot, const std::string &root_message);

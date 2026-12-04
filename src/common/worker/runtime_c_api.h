@@ -1203,6 +1203,7 @@ int simpler_enable_opretry(DeviceContextHandle ctx);
 int simpler_check_opretry_execution(DeviceContextHandle ctx);
 int simpler_inspect_opretry_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 void simpler_end_opretry(DeviceContextHandle ctx);
+int simpler_commit_opretry(DeviceContextHandle ctx);
 int simpler_stop_opretry_run(DeviceContextHandle ctx, RuntimeHandle runtime, int timeout_ms);
 
 /** Optional terminal preflight. Observe physical completion without retiring execution or releasing run storage. */

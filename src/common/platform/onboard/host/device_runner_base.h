@@ -1942,6 +1942,7 @@ public:
     std::optional<int> progress_execution_proofs(ActiveExecution &active);
     virtual int enable_opretry() { return PTO_RUNTIME_ERR_UNSUPPORTED; }
     virtual void end_opretry() {}
+    virtual int commit_opretry() { return PTO_RUNTIME_ERR_UNSUPPORTED; }
     virtual int stop_opretry_execution(ActiveExecution &, int) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 
     /**

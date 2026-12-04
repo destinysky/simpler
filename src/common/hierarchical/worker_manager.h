@@ -394,8 +394,8 @@ static constexpr uint64_t CTRL_DEVICE_MEMORY_INFO = 25;
 // child writes one DfxFlushReport at CTRL_OFF_RESULT.
 static constexpr uint64_t CTRL_DFX_FLUSH = 27;
 static constexpr uint64_t CTRL_OPRETRY_STOP = 32;
-static constexpr uint64_t CTRL_OPRETRY_COMM_STOP = 33;
-static constexpr uint64_t CTRL_OPRETRY_PREPARE = 34;
+static constexpr uint64_t CTRL_OPRETRY_PREPARE = 33;
+static constexpr uint64_t CTRL_OPRETRY_COMMIT = 34;
 // 26 is reserved by the Python delegated-region control. It carries the DRCT
 // envelope on control_payload at every hop of the recursive single-owner
 // region protocol, so no C++ endpoint method claims it.
@@ -901,9 +901,9 @@ public:
         start(ring, on_complete, on_accept, {}, std::move(endpoint));
     }
 
-    // Submit a dispatch to the endpoint. Non-blocking.
-    void dispatch(WorkerDispatch d);
-    void dispatch_prepared(WorkerDispatch d);
+    // Submit without waiting for acceptance; return the assigned publication identity (or zero).
+    uint64_t dispatch(WorkerDispatch d);
+    uint64_t dispatch_prepared(WorkerDispatch d);
     // Complete a slot the scheduler already claimed when publication fails.
     // No endpoint capacity was consumed, but the run-level acceptance waiter
     // still needs its conservative terminal fallback.
@@ -1106,7 +1106,7 @@ private:
     std::unordered_set<uint64_t> accepted_dispatch_ids_;
     std::unordered_map<uint64_t, std::string> accept_errors_;
 
-    SubmitDispatchResult submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expected_run_id = INVALID_RUN_ID);
+    SubmitDispatchResult submit_dispatch(WorkerDispatch &d, size_t lane_index, RunId expected_run_id = INVALID_RUN_ID);
     static constexpr size_t kActiveLane = 0;
     static constexpr size_t kFirstStagedLane = 1;
     LaneState &lane(LaneKind kind) { return lanes_[static_cast<size_t>(kind)]; }

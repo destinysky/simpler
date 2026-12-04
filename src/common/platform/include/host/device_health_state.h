@@ -69,6 +69,13 @@ public:
         return !defer_isolation && !suspect_.exchange(true, std::memory_order_acq_rel);
     }
 
+    /** A globally successful replay settles deferred evidence without retiring the device generation. */
+    bool settle_opretry_fault() {
+        if (suspect()) return false;
+        first_error_code_.store(0, std::memory_order_release);
+        return true;
+    }
+
     /** Apply recorded isolation at opretry termination without counting the notice again. */
     bool isolate_recorded_fault() {
         return first_error_code() != 0 && !suspect_.exchange(true, std::memory_order_acq_rel);

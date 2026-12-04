@@ -125,17 +125,17 @@ public:
         orchestrator_.configure_pipeline_depth(depth, pending_depth, launch_depth, initial_admission_depth);
     }
 
-    void configure_opretry(double timeout_s) {
+    void configure_opretry(double timeout_s, uint32_t retry_count = 1) {
         if (initialized_) throw std::logic_error("configure_opretry after init");
         if (!std::isfinite(timeout_s) || timeout_s < 0)
             throw std::invalid_argument("opretry timeout must be nonnegative and finite");
         opretry_enabled_ = true;
         opretry_timeout_s_ = timeout_s;
+        opretry_retry_count_ = retry_count;
     }
 
     // Shut down the Scheduler thread and release resources.
     void close();
-    bool prepare_opretry() { return scheduler_.prepare_opretry(); }
 
     // Accessor: the Orchestrator handle used by the user's orch fn. Valid
     // only between init() and close().
@@ -277,6 +277,7 @@ private:
     bool initialized_{false};
     bool opretry_enabled_{false};
     double opretry_timeout_s_{0};
+    uint32_t opretry_retry_count_{1};
 
     struct MailboxMapping;
     // Destroyed after every component that can access a mailbox.

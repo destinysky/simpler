@@ -112,7 +112,9 @@ void Scheduler::start(const Config &cfg) {
     opretry_frozen_.store(false);
     opretry_give_up_.store(false);
     opretry_task_ = INVALID_SLOT;
-    opretry_stop_confirmed_ = false;
+    opretry_faulted_ = false;
+    opretry_phase_ = OpRetryPhase::Idle;
+    opretry_attempt_ = opretry_accepted_count_ = 0;
     opretry_completion_.reset();
 
     {
@@ -130,6 +132,10 @@ void Scheduler::start(const Config &cfg) {
 
 void Scheduler::request_stop() {
     stop_requested_.store(true, std::memory_order_release);
+    if (cfg_.opretry_enabled) {
+        std::lock_guard<std::mutex> lock(loop_mu_);
+        if (opretry_frozen()) give_up_opretry();
+    }
     if (running_.load(std::memory_order_acquire)) cfg_.manager->stop_workers();
     {
         std::lock_guard<std::mutex> lk(completion_mu_);
@@ -151,33 +157,48 @@ void Scheduler::stop() {
 // Endpoint completion callback
 // =============================================================================
 
-void Scheduler::note_opretry_dispatch(const WorkerDispatch &dispatch) {
-    if (!cfg_.opretry_enabled) return;
-    auto &slot = *cfg_.ring->slot_state(dispatch.task_slot);
-    if (slot.opretry_dispatch_ids.empty()) slot.opretry_dispatch_ids.resize(slot.group_size());
-    slot.opretry_dispatch_ids.at(dispatch.group_index) = dispatch.dispatch_id;
+bool Scheduler::opretry_accepted(const WorkerDispatch &dispatch) {
+    if (!opretry_holds(dispatch.task_slot) || opretry_attempt_ == 0) return false;
+    // A late accept still belongs to this logical task, but cannot satisfy its coordination deadline.
+    if (std::chrono::steady_clock::now() < opretry_deadline_) ++opretry_accepted_count_;
+    opretry_cv_.notify_all();
+    return true;  // A replay is not a second logical submission of this TaskSlot.
+}
+
+std::chrono::steady_clock::time_point Scheduler::opretry_deadline() const {
+    return cfg_.opretry_timeout_s == 0 ?
+               std::chrono::steady_clock::time_point::max() :
+               std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                      std::chrono::duration<double>(cfg_.opretry_timeout_s)
+                                                  );
 }
 
 void Scheduler::worker_fault(const WorkerCompletion &completion) {
-    if (stop_requested_.load() || opretry_frozen() || !cfg_.opretry_enabled) return;
+    if (stop_requested_.load() || !cfg_.opretry_enabled) return;
+    if (opretry_frozen()) {
+        if (opretry_holds(completion.task_slot) && opretry_phase_ == OpRetryPhase::AttemptActive && !opretry_faulted_) {
+            opretry_faulted_ = true;
+            opretry_deadline_ = opretry_deadline();
+            opretry_cv_.notify_all();
+        }
+        return;
+    }
     auto &slot = *cfg_.ring->slot_state(completion.task_slot);
     if (slot.worker_type != WorkerType::NEXT_LEVEL) return;
     opretry_task_ = completion.task_slot;
+    opretry_error_ = completion.error_message;
+    opretry_phase_ = OpRetryPhase::Coordinating;
+    opretry_attempt_ = 0;
+    opretry_deadline_ = opretry_deadline();
     opretry_frozen_.store(true, std::memory_order_release);
-    const auto deadline = opretry_deadline_ =
-        cfg_.opretry_timeout_s == 0 ?
-            std::chrono::steady_clock::time_point::max() :
-            std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                                   std::chrono::duration<double>(cfg_.opretry_timeout_s)
-                                               );
     HostLogger::get_instance().log(
         simpler::log::LogLevel::WARN, __func__, "[OPRETRY] FAULT task_slot=%lld worker=%d: %s",
         static_cast<long long>(completion.task_slot), completion.worker_id, completion.error_message.c_str()
     );
-    opretry_thread_ = std::thread(&Scheduler::coordinate_opretry_stop, this, completion.error_message, deadline);
+    opretry_thread_ = std::thread(&Scheduler::coordinate_opretry, this);
 }
 
-bool Scheduler::control_opretry_group(
+void Scheduler::control_opretry_group(
     uint64_t command, const char *operation, std::chrono::steady_clock::time_point deadline
 ) {
     std::vector<int32_t> workers;
@@ -222,65 +243,172 @@ bool Scheduler::control_opretry_group(
     }
     for (auto &control : controls)
         control.join();
-    const bool stopped = controls.size() == workers.size() && !workers.empty() &&
-                         std::all_of(
-                             errors.begin(), errors.end(),
-                             [](const auto &error) {
-                                 return error.empty();
-                             }
-                         ) &&
-                         std::chrono::steady_clock::now() < deadline;
-    if (!stopped) {
+    const bool succeeded = controls.size() == workers.size() && !workers.empty() &&
+                           std::all_of(
+                               errors.begin(), errors.end(),
+                               [](const auto &error) {
+                                   return error.empty();
+                               }
+                           ) &&
+                           std::chrono::steady_clock::now() < deadline;
+    HostLogger::get_instance().log(
+        simpler::log::LogLevel::WARN, __func__, "[OPRETRY] GROUP_%s_%s task_slot=%lld", operation,
+        succeeded ? "SUCCEEDED" : "FAILED", static_cast<long long>(opretry_task_)
+    );
+    if (!succeeded) {
         for (size_t i = 0; i < errors.size(); ++i)
             if (!errors[i].empty())
                 HostLogger::get_instance().log(
                     simpler::log::LogLevel::ERROR, __func__, "[OPRETRY] %s_FAILED worker=%d: %s", operation, workers[i],
                     errors[i].c_str()
                 );
+        throw std::runtime_error(std::string("opretry group ") + operation + " failed");
     }
-    return stopped;
 }
 
-void Scheduler::coordinate_opretry_stop(std::string original_error, std::chrono::steady_clock::time_point deadline) {
-    const bool stopped = control_opretry_group(CTRL_OPRETRY_STOP, "STOP", deadline);
-    {
-        std::lock_guard<std::mutex> lock(loop_mu_);
-        opretry_stop_confirmed_ = stopped;
-    }
-    if (!stopped) {
+void Scheduler::give_up_opretry() {
+    if (!opretry_give_up_.exchange(true, std::memory_order_acq_rel) && cfg_.on_task_failed_cb)
+        cfg_.on_task_failed_cb(opretry_task_, opretry_error_);
+    opretry_cv_.notify_all();
+}
+
+void Scheduler::coordinate_opretry() {
+    try {
+        std::unique_lock<std::mutex> lock(loop_mu_);
+        const auto interrupted = [&] {
+            return stop_requested_.load() || opretry_give_up_.load();
+        };
+        const auto wait = [&](auto ready, std::chrono::steady_clock::time_point deadline) {
+            const auto done = [&] {
+                return interrupted() || ready();
+            };
+            if (deadline == std::chrono::steady_clock::time_point::max()) opretry_cv_.wait(lock, done);
+            else if (!opretry_cv_.wait_until(lock, deadline, done))
+                throw std::runtime_error("opretry coordination timeout expired");
+            if (interrupted()) throw std::runtime_error("opretry interrupted");
+        };
+        for (;;) {
+            const auto deadline = opretry_deadline_;
+            opretry_phase_ = OpRetryPhase::Coordinating;
+            lock.unlock();
+            control_opretry_group(CTRL_OPRETRY_STOP, "STOP", deadline);
+            lock.lock();
+            if (interrupted() || opretry_attempt_ >= cfg_.opretry_retry_count)
+                throw std::runtime_error("opretry retry count exhausted or execution closing");
+            lock.unlock();
+            // STOP includes each owner's SDMA stop. Workspace preparation starts only after all ACKs.
+            control_opretry_group(CTRL_OPRETRY_PREPARE, "PREPARE", deadline);
+            lock.lock();
+            // PREPARE retires native ownership; progress must collect every old endpoint result.
+            wait(
+                [&] {
+                    return opretry_completion_.has_value();
+                },
+                deadline
+            );
+            opretry_faulted_ = false;
+            opretry_accepted_count_ = 0;
+            ++opretry_attempt_;
+            opretry_phase_ = OpRetryPhase::DispatchPending;
+            notify_ready();
+            wait(
+                [&] {
+                    return opretry_faulted_ ||
+                           (opretry_phase_ == OpRetryPhase::AttemptActive &&
+                            opretry_accepted_count_ == cfg_.ring->slot_state(opretry_task_)->target_worker_ids.size());
+                },
+                deadline
+            );
+            if (opretry_faulted_) continue;
+            // Execution uses the native completion observer's existing per-wait timeouts.
+            wait(
+                [&] {
+                    return opretry_faulted_ || opretry_completion_.has_value();
+                },
+                std::chrono::steady_clock::time_point::max()
+            );
+            if (opretry_faulted_ || is_failure(opretry_completion_->outcome)) continue;
+            lock.unlock();
+            control_opretry_group(CTRL_OPRETRY_COMMIT, "COMMIT", opretry_deadline());
+            break;
+        }
+    } catch (const std::exception &error) {
+        HostLogger::get_instance().log(
+            simpler::log::LogLevel::ERROR, __func__, "[OPRETRY] GIVE_UP task_slot=%lld: %s",
+            static_cast<long long>(opretry_task_), error.what()
+        );
         {
             std::lock_guard<std::mutex> lock(loop_mu_);
-            // The run error precedes release of its held completion.
-            cfg_.on_task_failed_cb(opretry_task_, original_error);
-            opretry_give_up_.store(true, std::memory_order_release);
+            give_up_opretry();
         }
         cfg_.manager->stop_workers();
     }
-    HostLogger::get_instance().log(
-        simpler::log::LogLevel::WARN, __func__, "[OPRETRY] GROUP_STOP_%s task_slot=%lld",
-        stopped ? "SUCCEEDED" : "FAILED", static_cast<long long>(opretry_task_)
-    );
+    {
+        std::lock_guard<std::mutex> lock(loop_mu_);
+        opretry_phase_ = OpRetryPhase::Finished;
+    }
     notify_ready();
 }
 
-bool Scheduler::prepare_opretry() {
-    std::chrono::steady_clock::time_point deadline;
-    {
-        std::lock_guard<std::mutex> lock(loop_mu_);
-        if (!cfg_.opretry_enabled || !opretry_frozen() || opretry_give_up_.load() || stop_requested_.load() ||
-            !opretry_stop_confirmed_)
-            throw std::runtime_error("opretry preparation requires a confirmed group stop");
-        opretry_stop_confirmed_ = false;  // One preparation consumes this group's stop proof.
-        deadline = opretry_deadline_;
+void Scheduler::advance_opretry() {
+    if (opretry_phase_ == OpRetryPhase::Finished) {
+        opretry_thread_.join();
+        opretry_phase_ = OpRetryPhase::Idle;
+        if (!opretry_give_up_.load()) {
+            if (cfg_.on_opretry_committed_cb) cfg_.on_opretry_committed_cb(opretry_task_);
+            HostLogger::get_instance().log(
+                simpler::log::LogLevel::WARN, __func__, "[OPRETRY] RETRY_COMMIT task_slot=%lld attempt=%u",
+                static_cast<long long>(opretry_task_), opretry_attempt_
+            );
+            opretry_frozen_.store(false, std::memory_order_release);
+        }
+        if (opretry_completion_) {
+            auto completion = std::move(*opretry_completion_);
+            opretry_completion_.reset();
+            on_task_complete(completion);
+        }
     }
-    // No rank rewrites its workspace until every rank's communication stop has returned success.
-    const bool prepared = control_opretry_group(CTRL_OPRETRY_COMM_STOP, "COMM_STOP", deadline) &&
-                          control_opretry_group(CTRL_OPRETRY_PREPARE, "PREPARE", deadline);
+    if (opretry_phase_ == OpRetryPhase::DispatchPending && !stop_requested_.load() && !opretry_give_up_.load())
+        dispatch_opretry();
+    if (opretry_give_up_.load()) fail_ready_tasks_on_opretry_give_up();
+}
+
+void Scheduler::dispatch_opretry() {
+    if (std::chrono::steady_clock::now() >= opretry_deadline_) return;
+    auto &slot = *cfg_.ring->slot_state(opretry_task_);
+    if (slot.state.load() != TaskState::RUNNING || (cfg_.active_run_cb && cfg_.active_run_cb() != slot.run_id)) {
+        give_up_opretry();
+        return;
+    }
+    std::vector<WorkerThread *> workers;
+    for (int32_t id : slot.target_worker_ids) {
+        auto *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
+        // A fresh dispatch cannot overtake another endpoint-owned entry in its FIFO.
+        if (worker->busy()) {
+            HostLogger::get_instance().log(
+                simpler::log::LogLevel::ERROR, __func__,
+                "[OPRETRY] RETRY_REJECTED worker=%d still owns another dispatch", id
+            );
+            give_up_opretry();
+            return;
+        }
+        if (!worker->can_dispatch()) return;
+        workers.push_back(worker);
+    }
+    if (slot.is_group()) {
+        std::lock_guard<std::mutex> lock(slot.group_mu);
+        reset_group_state_locked(slot, GroupMemberState::RUNNING);
+    }
+    // Keep the old failure until every worker can accept the replacement.
+    opretry_completion_.reset();
+    opretry_phase_ = OpRetryPhase::AttemptActive;
     HostLogger::get_instance().log(
-        simpler::log::LogLevel::WARN, __func__, "[OPRETRY] GROUP_PREPARE_%s task_slot=%lld",
-        prepared ? "SUCCEEDED" : "FAILED", static_cast<long long>(opretry_task_)
+        simpler::log::LogLevel::WARN, __func__, "[OPRETRY] RETRY_DISPATCH task_slot=%lld attempt=%u",
+        static_cast<long long>(opretry_task_), opretry_attempt_
     );
-    return prepared;  // Ordinary dispatch remains frozen; redispatch owns the next authorization.
+    for (size_t i = 0; i < workers.size(); ++i)
+        dispatch_claimed(workers[i], WorkerDispatch{opretry_task_, static_cast<int32_t>(i)}, false);
+    opretry_cv_.notify_all();
 }
 
 void Scheduler::worker_done(WorkerCompletion completion) {
@@ -456,12 +584,6 @@ void Scheduler::run() {
         std::unique_lock<std::mutex> loop_lk(loop_mu_);
 
         cfg_.manager->progress();
-        if ((stop_requested_.load() || opretry_give_up_.load()) && opretry_completion_) {
-            auto completion = std::move(*opretry_completion_);
-            opretry_completion_.reset();
-            on_task_complete(completion);
-        }
-
         // Phase 1: drain completions
         [[maybe_unused]] uint64_t drained = 0;
         while (true) {
@@ -480,11 +602,11 @@ void Scheduler::run() {
         const int64_t drain_end_ns = trace_loop ? simpler::host_trace::now_ns() : 0;
 #endif
 
+        if (cfg_.opretry_enabled && opretry_frozen()) advance_opretry();
+
         // Phase 2: dispatch ready tasks. Once teardown publishes stop, the
         // existing endpoint-owned work drains but no new slot enters a worker.
-        if (cfg_.opretry_enabled && opretry_give_up_.load(std::memory_order_acquire))
-            fail_ready_tasks_on_opretry_give_up();
-        else if (!stop_requested_.load(std::memory_order_acquire)) dispatch_ready(wake_advanced || drained != 0);
+        if (!stop_requested_.load(std::memory_order_acquire)) dispatch_ready(wake_advanced || drained != 0);
 
 #if SIMPLER_HOST_STRACE
         const uint64_t dispatched = dispatched_total_.load(std::memory_order_relaxed) - dispatched_before;
@@ -505,9 +627,9 @@ void Scheduler::run() {
         }
 #endif
 
-        // Exit when stop requested and all workers idle
+        // Exit after endpoint ownership and the coordinator have both returned.
         if (stop_requested_.load(std::memory_order_acquire)) {
-            if (!cfg_.manager->any_busy()) {
+            if (!cfg_.manager->any_busy() && !opretry_thread_.joinable()) {
                 // Final drain
                 while (true) {
                     WorkerCompletion completion;
@@ -533,17 +655,22 @@ void Scheduler::run() {
 // =============================================================================
 
 void Scheduler::on_task_complete(const WorkerCompletion &completion) {
-    if (opretry_frozen() && completion.task_slot == opretry_task_ && !stop_requested_.load() &&
-        !opretry_give_up_.load()) {
+    const bool retry_target = opretry_holds(completion.task_slot);
+    // The coordinator may still reference this TaskSlot during terminal cleanup.
+    if (retry_target && opretry_thread_.joinable()) {
         opretry_completion_ = completion;
+        opretry_cv_.notify_all();
         return;
     }
     TaskSlot slot = completion.task_slot;
     TaskSlotState &s = *cfg_.ring->slot_state(slot);
-    bool failed = is_failure(completion.outcome);
+    bool failed = is_failure(completion.outcome) || (retry_target && opretry_give_up_.load());
 
     std::string failure_message;
-    if (failed) failure_message = completion.error_message;
+    if (failed) {
+        failure_message = completion.error_message;
+        if (retry_target && failure_message.empty()) failure_message = "opretry abandoned";
+    }
 
     // The transition and the consumer snapshot are one decision, taken under
     // fanout_mu. A task wiring itself onto this slot holds the same lock while
@@ -564,7 +691,7 @@ void Scheduler::on_task_complete(const WorkerCompletion &completion) {
     }
     for (TaskSlot consumer : consumers) {
         if (failed) {
-            poison_task(consumer, completion.error_message);
+            poison_task(consumer, s.failure_message);
             continue;
         }
         TaskSlotState &cs = *cfg_.ring->slot_state(consumer);
@@ -728,10 +855,11 @@ void Scheduler::dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, 
     // Retrying here after that callback starts can duplicate a partially
     // published completion. The callback contract is the same non-throwing
     // contract used by ordinary endpoint completions.
-    if (prepared) {
-        worker->dispatch_prepared(dispatch);
-    } else {
-        worker->dispatch(dispatch);
+    dispatch.dispatch_id = prepared ? worker->dispatch_prepared(dispatch) : worker->dispatch(dispatch);
+    if (cfg_.opretry_enabled) {
+        auto &slot = *cfg_.ring->slot_state(dispatch.task_slot);
+        if (slot.opretry_dispatch_ids.empty()) slot.opretry_dispatch_ids.resize(slot.group_size());
+        slot.opretry_dispatch_ids.at(dispatch.group_index) = dispatch.dispatch_id;
     }
 }
 

@@ -12,10 +12,16 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class OpRetryConfig:
-    """Bound opretry coordination; terminal cleanup may outlast this timeout."""
+    """Opt in to replayable tasks. Each fault-to-accept round and final settlement
+    use timeout_s independently; execution keeps its native wait timeouts.
+    retry_count excludes the original execution. Zero timeout is unbounded.
+    """
 
     timeout_s: float = 30.0
+    retry_count: int = 1
 
     def __post_init__(self) -> None:
+        if type(self.retry_count) is not int or self.retry_count < 0:
+            raise ValueError("opretry retry_count must be a nonnegative integer")
         if not math.isfinite(self.timeout_s) or self.timeout_s < 0:
             raise ValueError("opretry timeout_s must be nonnegative and finite (0 means no coordination deadline)")

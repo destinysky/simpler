@@ -1320,6 +1320,12 @@ bool ChipWorker::holds_live_comm_resources() const {
 
 bool ChipWorker::freeze_opretry(uint64_t dispatch_id) { return run_lane_->freeze_opretry(dispatch_id); }
 
+void ChipWorker::commit_opretry() {
+    const auto commit = runtime_module_->required<decltype(&simpler_commit_opretry)>("simpler_commit_opretry");
+    const int rc = commit(device_ctx_);
+    if (rc != 0) throw std::runtime_error("opretry settlement failed: " + std::to_string(rc));
+}
+
 void ChipWorker::end_opretry() noexcept {
     if (!opretry_enabled_) return;
     // Terminal teardown resumes the original fatal-error policy, even if STOP

@@ -26,19 +26,23 @@
 constexpr int kReadyWord = 16;
 constexpr uint64_t kReadyTimeoutTicks = 5ULL * PLATFORM_PROF_SYS_CNT_FREQ;
 
+constexpr uint64_t kTransientFault = 1ULL << 8;
+constexpr uint64_t kFaultModeMask = kTransientFault - 1;
+
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     auto ctx = get_async_ctx(args);
     auto *token = reinterpret_cast<__gm__ Tensor *>(args[1]);
     auto *evidence = reinterpret_cast<__gm__ Tensor *>(args[2]);
     auto *signal_tensor = reinterpret_cast<__gm__ Tensor *>(args[3]);
     auto *comm = reinterpret_cast<__gm__ CommContext *>(args[4]);
-    const int mode = static_cast<int>(args[5]);
+    int mode = static_cast<int>(args[5]) & kFaultModeMask;
     auto *record = reinterpret_cast<__gm__ uint32_t *>(evidence->buffer.addr) + evidence->start_offset;
     auto *signals =
         reinterpret_cast<volatile __gm__ uint32_t *>(signal_tensor->buffer.addr) + signal_tensor->start_offset;
     const auto offset = reinterpret_cast<uint64_t>(signals) - comm->windowsIn[comm->rankId];
     auto *peer = reinterpret_cast<__gm__ uint32_t *>(comm->windowsIn[1 - comm->rankId] + offset);
     auto *done = reinterpret_cast<__gm__ float *>(token->buffer.addr) + token->start_offset;
+    if ((args[5] & kTransientFault) != 0 && record[0] != 0) mode = 0;
     record[0] += 1;
     *done = 1.0f;
     pto2::detail::defer_flush_range(done, sizeof(float));

@@ -11,6 +11,9 @@
 #include "orchestration_api.h"
 #include "platform_comm/comm_context.h"
 
+constexpr uint64_t kTransientFault = 1ULL << 8;
+constexpr uint64_t kFaultModeMask = kTransientFault - 1;
+
 extern "C" {
 __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
     return OrchestrationConfig{.expected_arg_count = 9};
@@ -34,10 +37,12 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     gate.add_scalar(mode);
     const auto gate_output = rt_submit_aiv_task(1, gate);
 
-    if (mode == 3 && comm->rankId == 0) {
+    if ((mode & kFaultModeMask) == 3 && comm->rankId == 0) {
         uint32_t index[1] = {0};
         (void)get_tensor_data<float>(args.tensor(2).ref(), 1, index, gate_output.task_id());
-        rt_report_fatal(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL, "opretry test: peer waiting after SDMA read");
+        const auto attempts = get_tensor_data<uint32_t>(args.tensor(4).ref(), 1, index, gate_output.task_id());
+        if ((mode & kTransientFault) == 0 || attempts == 1)
+            rt_report_fatal(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL, "opretry test: peer waiting after SDMA read");
     }
     CoreTaskArgs consume;
     consume.add_input(args.tensor(1).ref());

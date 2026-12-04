@@ -633,6 +633,7 @@ public:
      */
     void configure_launch_depth(unsigned depth);
     void end_opretry() noexcept;
+    void commit_opretry();
     void inspect_opretry_run(const ChipWorkerNativeRun &run);
     bool freeze_opretry(uint64_t dispatch_id);
     bool opretry_enabled() const { return opretry_enabled_; }

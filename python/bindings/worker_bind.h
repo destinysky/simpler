@@ -705,8 +705,7 @@ inline void bind_worker(nb::module_ &m) {
             "Register a directed MPI-backed L2 or L3 endpoint after HELLO READY."
         )
 
-        .def("configure_opretry", &Worker::configure_opretry, nb::arg("timeout_s"))
-        .def("prepare_opretry", &Worker::prepare_opretry, nb::call_guard<nb::gil_scoped_release>())
+        .def("configure_opretry", &Worker::configure_opretry, nb::arg("timeout_s"), nb::arg("retry_count") = 1)
 #ifdef SIMPLER_NATIVE_MPI
         .def(
             "set_mpi_direct_progress",

@@ -111,6 +111,7 @@ public:
     int poll_execution(const ActiveExecution &active) override;
     int enable_opretry() override;
     void end_opretry() override;
+    int commit_opretry() override;
     int stop_opretry_execution(ActiveExecution &active, int timeout_ms) override;
     int retire_completed_execution(ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &active) override;

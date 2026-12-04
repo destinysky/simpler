@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""A5 SDMA fault -> coordinated stop, optional in-place preparation and retained A/B/C."""
+"""A5 SDMA fault -> automatic stop/prepare/retry -> original A/B/C completion."""
 
 import array
 import importlib.util
@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 import pytest
+from simpler import OpRetryConfig, Worker
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
     CallConfig,
@@ -29,12 +30,11 @@ from simpler.task_interface import (
     TaskArgs,
     TensorArgType,
 )
+
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.log_config import configure_logging
 from simpler_setup.pto_isa import ensure_pto_isa_root
-
-from simpler import OpRetryConfig, Worker
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -54,13 +54,12 @@ CASES = {
     "completion-invalid": 1,
     "completion-overflow": 2,
     "protocol-timeout": 4,
-    "give-up": 1,
     "aiv-trap": 5,
-    "prepare-orch-fatal": 3,
-    "prepare-completion-invalid": 1,
-    "prepare-protocol-timeout": 4,
-    "prepare-aiv-trap": 5,
+    "persistent": 1,
+    "give-up": 1,
 }
+# Fault modes are transient on both ranks unless the case requests persistence.
+TRANSIENT_FAULT = 1 << 8
 
 
 def build_callable(directory):
@@ -110,7 +109,7 @@ def discard_session(session_id):
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("case", CASES)
 def test_a5_opretry_stop(st_device_ids, tmp_path, case):
-    fault = case.removeprefix("prepare-")
+    fault = "completion-invalid" if case in ("persistent", "give-up") else case
     log = tmp_path / "probe.log"
     ready = tmp_path / "probe.ready"
     env = dict(os.environ)
@@ -171,34 +170,31 @@ def test_a5_opretry_stop(st_device_ids, tmp_path, case):
         assert "[OPRETRY] FAULT" not in evidence
     else:
         assert "[OPRETRY] FAULT" in evidence
-        if fault == "aiv-trap":
-            assert "AIV_TRAP_OUTCOME=" in evidence
-            assert "BC_NOT_DISPATCHED" in evidence
+        if case in ("give-up", "persistent"):
+            assert "[OPRETRY] GIVE_UP" in evidence
+            assert "RETRY_COMMIT" not in evidence
+            assert evidence.count("[OPRETRY] RETRY_DISPATCH") == (1 if case == "persistent" else 0)
+            assert "[OPRETRY_TEST] BC_NOT_DISPATCHED" in evidence
         else:
-            assert ("GROUP_STOP_FAILED" if case == "give-up" else "GROUP_STOP_SUCCEEDED") in evidence
-    expected_status = {
-        "orch-fatal": -9,
-        "completion-invalid": -101,
-        "completion-overflow": -102,
-        "protocol-timeout": -100,
-    }.get(fault)
-    if case.startswith("prepare-"):
-        if fault == "aiv-trap":
-            assert "[OPRETRY_TEST] AIV_PREPARE_OUTCOME=PREPARED" in evidence
-        assert "GROUP_PREPARE_SUCCEEDED" in evidence
-        assert "[OPRETRY_TEST] PREPARE_DUPLICATE_REJECTED" in evidence
-        assert "[OPRETRY_TEST] PREPARE_RETAINED_PASS" in evidence
-    elif case == "give-up":
-        assert "[OPRETRY_TEST] PREPARE_WITHOUT_STOP_REJECTED" in evidence
-    if expected_status is not None:
-        assert re.search(
-            rf"(?:runtime_status=|native execution verdict failed with code ){expected_status}\b", evidence
-        ), "the requested device fault was not reported"
+            assert "GROUP_STOP_SUCCEEDED" in evidence
+            assert "GROUP_PREPARE_SUCCEEDED" in evidence
+            assert evidence.count("[OPRETRY] RETRY_DISPATCH") == 1
+            assert evidence.count("[OPRETRY] RETRY_COMMIT") == 1
+            assert "[OPRETRY_TEST] ORIGINAL_GRAPH_CONTINUED" in evidence
+        expected_status = {
+            "orch-fatal": -9,
+            "completion-invalid": -101,
+            "completion-overflow": -102,
+            "protocol-timeout": -100,
+        }.get(fault)
+        if expected_status is not None:
+            assert re.search(
+                rf"(?:runtime_status=|native execution verdict failed with code ){expected_status}\b", evidence
+            )
 
 
 def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
-    fault = case.removeprefix("prepare-")
-    configure_logging("timing" if fault == "aiv-trap" else "warning")
+    configure_logging("timing")
     options = (
         {}
         if case == "healthy-off"
@@ -277,7 +273,11 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
                         )
                         args.add_tensor(gate_buffer.tensor((1,), DataType.UINT32), TensorArgType.INPUT)
                         args.add_scalar(domain[rank].device_ctx)
-                        args.add_scalar(CASES[case] if label == "A" else 0)
+                        args.add_scalar(
+                            (CASES[case] | (0 if case in ("persistent", "give-up") else TRANSIENT_FAULT))
+                            if label == "A" and CASES[case]
+                            else 0
+                        )
                         if label == "C":
                             args.add_dep_wait(tasks["A"])
                         group.append(args)
@@ -294,143 +294,59 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
     assert submitted == ["A", "B", "C"]
     (directory / "probe.ready").touch()
     log = directory / "probe.log"
-    if case.startswith("healthy"):
-        run.wait(timeout=RUN_TIMEOUT_S)
-    elif case == "give-up":
-        wait_until(
-            lambda: "GROUP_STOP_FAILED" in log.read_text(errors="replace"), RUN_TIMEOUT_S, "GIVE_UP not reported"
-        )
-        wait_until(lambda: run.done, RUN_TIMEOUT_S, "GIVE_UP stranded the run")
-        print("[OPRETRY_TEST] GIVE_UP_TERMINAL", flush=True)
-        with pytest.raises(RuntimeError, match="opretry preparation requires a confirmed group stop"):
-            worker._prepare_opretry()
-        print("[OPRETRY_TEST] PREPARE_WITHOUT_STOP_REJECTED", flush=True)
-    elif fault == "aiv-trap":
-        # Never D2H-read an execution whose stop was not proved. Host dispatch
-        # traces remain observable even when RTS refuses all device control.
-        wait_until(
-            lambda: re.search(r"GROUP_STOP_(?:SUCCEEDED|FAILED)\b", log.read_text(errors="replace")),
-            RUN_TIMEOUT_S,
-            "AIV trap produced no coordinated STOP result",
-        )
-        stopped = "GROUP_STOP_SUCCEEDED" in log.read_text(errors="replace")
-        if stopped:
-            assert not run.done, "STOP incorrectly terminated the retained graph"
-            assert domain_holder[0] in run._resources.pending_release_domains
-        else:
-            wait_until(lambda: run.done, RUN_TIMEOUT_S, "AIV trap GIVE_UP stranded the run")
-        print(f"[OPRETRY_TEST] AIV_TRAP_OUTCOME={'RETAINED' if stopped else 'GIVE_UP'}", flush=True)
+    if case in ("give-up", "persistent"):
+        with pytest.raises(RuntimeError):
+            run.wait(timeout=RUN_TIMEOUT_S)
+        assert run.done
+        worker._abandon_unsettled_run(run, f"expected opretry give-up: {case}")
+        worker._close_framework()
+        evidence = log.read_text(errors="replace")
+        failed = re.search(r"\[OPRETRY\] FAULT task_slot=(\d+)", evidence)
+        assert failed is not None
+        dispatches = [line for line in evidence.splitlines() if "name=node.dispatch " in line]
+        members = [line for line in dispatches if re.search(rf"\btask_slot={failed.group(1)}\b", line)]
+        assert len(members) == (4 if case == "persistent" else 2)
+        callable_hash = re.search(r"\bhid=(\w+)", members[0]).group(1)
+        chip_dispatches = [line for line in dispatches if re.search(rf"\bhid={callable_hash}\b", line)]
+        assert len(chip_dispatches) == len(members), "B/C dispatched despite failed A"
+        print("[OPRETRY_TEST] BC_NOT_DISPATCHED", flush=True)
     else:
-        wait_until(
-            lambda: "GROUP_STOP_SUCCEEDED" in log.read_text(errors="replace"),
-            RUN_TIMEOUT_S,
-            "group STOP failed or timed out",
-        )
-        assert not run.done, "STOP incorrectly terminated the retained graph"
-        assert domain_holder[0] in run._resources.pending_release_domains, (
-            "retained run lost its communication domain owner"
-        )
-        print("[OPRETRY_TEST] RETAINED_RUN domains=1 submitted=ABC", flush=True)
-
-    def verify_outputs():
+        run.wait(timeout=RUN_TIMEOUT_S)
         for rank in range(2):
             for label in "ABC":
                 for field in ("fetch", "result", "evidence"):
                     target, host = tensors[rank, label, field], hosts[rank, label, field]
-                    # Read-only test observation after full completion or group
-                    # STOP proof. Bypass Python's deliberate active-run refusal;
-                    # this does not reopen admission or supply a stop proof.
-                    worker._worker.copy_from(rank, host.to_descriptor(), target.to_descriptor(), host.nbytes, 0, 0)
+                    worker.copy_from(host, target)
                     values = array.array("I" if field == "evidence" else "f")
                     values.frombytes(bytes(host.shm.buf))
-                    if case.startswith("healthy"):
-                        if field == "fetch":
-                            assert all(v == 101.0 - rank for v in values)
-                        elif field == "result":
-                            assert all(v == 102.0 - rank for v in values)
-                        else:
-                            assert values[0] == 1 and values[3] == 0
-                    elif label != "A":
-                        assert all(v == (0 if field == "evidence" else SENTINEL) for v in values), (rank, label, field)
-                    elif field == "fetch":
-                        assert all(v == 101.0 - rank for v in values), "A did not finish real SDMA before fault"
+                    if field == "fetch":
+                        assert all(value == 101.0 - rank for value in values)
                     elif field == "result":
-                        assert all(v == SENTINEL for v in values), "A consumer ran past the failed protocol gate"
+                        assert all(value == 102.0 - rank for value in values)
                     else:
-                        assert values[0] == 1 and values[3] == 0
-                        if rank == 0:
-                            assert values[2] == CASES[case], "wrong device fault branch executed"
-                        print(f"[OPRETRY_TEST] DEVICE rank={rank} record={list(values)}", flush=True)
-                        if rank == 1:
-                            assert values[1] == 1, "peer never registered its wait"
-                print(f"[OPRETRY_TEST] EVIDENCE rank={rank} task={label} verified=1", flush=True)
-
-    if fault not in ("give-up", "aiv-trap"):
-        verify_outputs()
-    if case == "prepare-aiv-trap" and not stopped:
-        with pytest.raises(RuntimeError, match="opretry preparation requires a confirmed group stop"):
-            worker._prepare_opretry()
-        print("[OPRETRY_TEST] AIV_PREPARE_OUTCOME=STOP_FAILED", flush=True)
-    elif case.startswith("prepare-"):
-        domain = domain_holder[0]
-
-        def domain_bindings():
-            # These are retained host bindings, not a snapshot of HCCL's private resources.
-            return domain.allocation_id, tuple(
-                (
-                    context.device_ctx,
-                    context.local_window_base,
-                    context.actual_window_size,
-                    tuple((name, buffer.base) for name, buffer in context.buffers.items()),
-                )
-                for context in domain.contexts.values()
-            )
-
-        before = domain_bindings()
-        prepared = worker._prepare_opretry()
-        if fault != "aiv-trap":
-            assert prepared, "group SDMA preparation failed"
-        with pytest.raises(RuntimeError, match="opretry preparation requires a confirmed group stop"):
-            worker._prepare_opretry()
-        print("[OPRETRY_TEST] PREPARE_DUPLICATE_REJECTED", flush=True)
-        assert not run.done, "preparation incorrectly terminated the retained graph"
-        assert domain in run._resources.pending_release_domains and not domain.freed
-        assert domain_bindings() == before, "preparation changed retained domain bindings"
-        if fault != "aiv-trap":
-            verify_outputs()
-        if prepared:
-            print(f"[OPRETRY_TEST] PREPARE_RETAINED_PASS case={case} bindings={before}", flush=True)
-        if fault == "aiv-trap":
-            # The strict preparation verdict follows terminal cleanup.
-            print(f"[OPRETRY_TEST] AIV_PREPARE_OUTCOME={'PREPARED' if prepared else 'PREPARE_FAILED'}", flush=True)
-
-    if case.startswith("healthy"):
+                        expected = 2 if label == "A" and not case.startswith("healthy") else 1
+                        assert values[0] == expected and values[3] == 0, (rank, label, list(values))
+                        print(f"[OPRETRY_TEST] DEVICE rank={rank} task={label} attempts={values[0]}", flush=True)
+        if not case.startswith("healthy"):
+            evidence = log.read_text(errors="replace")
+            lines = evidence.splitlines()
+            commit = next(index for index, line in enumerate(lines) if "[OPRETRY] RETRY_COMMIT" in line)
+            first = next(line for line in lines if "[OPRETRY] FAULT" in line)
+            slot = re.search(r"task_slot=(\d+)", first).group(1)
+            dispatches = [(index, line) for index, line in enumerate(lines) if "name=node.dispatch " in line]
+            members = [(index, line) for index, line in dispatches if re.search(rf"\btask_slot={slot}\b", line)]
+            assert len(members) == 4, "expected original and retry group dispatches"
+            callable_hash = re.search(r"\bhid=(\w+)", members[0][1]).group(1)
+            successors = [
+                (index, line)
+                for index, line in dispatches
+                if re.search(rf"\bhid={callable_hash}\b", line) and not re.search(rf"\btask_slot={slot}\b", line)
+            ]
+            assert len(successors) == 4 and all(index > commit for index, _ in successors)
+            print("[OPRETRY_TEST] ORIGINAL_GRAPH_CONTINUED A=2 B=1 C=1", flush=True)
         worker.close()
-    else:
-        # Abandon the retained run through the framework. Its references stay
-        # pinned until whole-tree teardown, without per-run domain RPCs after
-        # the native transports close. Cleanup failures still fail this probe.
-        worker._abandon_unsettled_run(run, f"opretry probe gives up after assertions: {case}")
-        worker._close_framework()
     print("[OPRETRY_TEST] CLEANUP_CONFIRMED", flush=True)
-    if fault == "aiv-trap":
-        # A's slot comes from the actual fault, not an assumed ring index.
-        # Its callable hash distinguishes chip groups from the host build gate.
-        text = log.read_text(errors="replace")
-        failed_slot = re.search(r"\[OPRETRY\] FAULT task_slot=(\d+)", text)
-        assert failed_slot is not None, "AIV exception did not reach Scheduler"
-        slot = failed_slot.group(1)
-        dispatches = [line for line in text.splitlines() if "name=node.dispatch " in line]
-        members = [line for line in dispatches if re.search(rf"\btask_slot={slot}\b", line)]
-        assert len(members) == 2, "missing original group dispatch evidence"
-        assert {re.search(r"\bgroup_index=(\d+)", line).group(1) for line in members} == {"0", "1"}
-        callable_hash = re.search(r"\bhid=(\w+)", members[0]).group(1)
-        chip_dispatches = [line for line in dispatches if re.search(rf"\bhid={callable_hash}\b", line)]
-        assert len(chip_dispatches) == 2, "B/C or an unrequested retry was dispatched"
-        print("[OPRETRY_TEST] BC_NOT_DISPATCHED members=0,1", flush=True)
-    if case == "prepare-aiv-trap":
-        assert stopped, "AIV preparation failed: STOP_FAILED"
-        assert prepared, "AIV preparation failed: PREPARE_FAILED"
+
     print(f"[OPRETRY_TEST] PASS case={case}", flush=True)
 
 

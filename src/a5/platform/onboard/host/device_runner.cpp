@@ -830,6 +830,13 @@ int DeviceRunner::enable_opretry() {
     return 0;
 }
 
+int DeviceRunner::commit_opretry() {
+    if (!opretry_enabled_ || device_unusable_ || !device_health_.settle_opretry_fault())
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    opretry_deferred_error_ = 0;
+    return 0;
+}
+
 void DeviceRunner::end_opretry() {
     opretry_enabled_ = false;
     // A completed observer can already have released its carrier. Preserve
