@@ -298,7 +298,6 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
         with pytest.raises(RuntimeError):
             run.wait(timeout=RUN_TIMEOUT_S)
         assert run.done
-        worker._abandon_unsettled_run(run, f"expected opretry give-up: {case}")
         worker._close_framework()
         evidence = log.read_text(errors="replace")
         failed = re.search(r"\[OPRETRY\] FAULT task_slot=(\d+)", evidence)

@@ -134,6 +134,9 @@ public:
         opretry_retry_count_ = retry_count;
     }
 
+    // GIVE_UP stops the children; run-owned resources then retire with the tree.
+    bool opretry_gave_up() const { return scheduler_.opretry_gave_up(); }
+
     // Shut down the Scheduler thread and release resources.
     void close();
 

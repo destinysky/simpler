@@ -16344,6 +16344,13 @@ class Worker:
                 self._hierarchical_start_cv.notify_all()
             return native_error
 
+        if self._opretry is not None and native_error is not None and self._worker.opretry_gave_up():
+            # GIVE_UP is shutting down the children. Keep run-owned domains/backing
+            # for tree teardown rather than issuing release RPCs to exiting peers.
+            handle._cache_finalization_error(native_error)
+            self._publish_abandoned_run(handle, native_error)
+            return native_error
+
         # Two different failures, deliberately not merged. A task that failed is
         # this run's business and says nothing about the worker; a cleanup that
         # failed leaves collective device state nobody can describe, and poisons

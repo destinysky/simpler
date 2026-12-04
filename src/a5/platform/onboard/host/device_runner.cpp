@@ -941,8 +941,23 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     if (active.prepared == nullptr) return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
     PreparedExecution &prepared = *active.prepared;
     const uint32_t pipeline_slot = prepared.pipeline_slot;
-    if (!prepared.resources_owned && prepared.physical_complete) {
+    auto observe_execution = [&]() {
         const int rc = wait_run_fence(prepared);
+        if (opretry_enabled_ && prepared.physical_complete && rc != 0) {
+            // CPU sync can return before observing the core stream. After physical
+            // completion is proved, consume this attempt's core status before reuse;
+            // the original failure remains authoritative.
+            const int core_rc =
+                aclrtSynchronizeStreamWithTimeout(prepared.streams.aicore, timeout_config_.stream_sync_timeout_ms);
+            LOG_WARN(
+                "[OPRETRY] STOPPED_STREAM_STATUS epoch=%llu first_rc=%d core_rc=%d",
+                static_cast<unsigned long long>(prepared.identity.run_epoch), rc, core_rc
+            );
+        }
+        return rc;
+    };
+    if (!prepared.resources_owned && prepared.physical_complete) {
+        const int rc = observe_execution();
         if (rc != 0) {
             log_run_failure(prepared, rc);
             if (!opretry_enabled_) recover_device_or_mark_unusable(rc);
@@ -961,7 +976,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         cleanup_execution(prepared, /*launched=*/true);
     });
 
-    int rc = wait_run_fence(prepared);
+    int rc = observe_execution();
     if (rc != 0) {
         log_run_failure(prepared, rc);
         // The fence wait surfaces the AICore op-timeout (STARS-reaped op ->

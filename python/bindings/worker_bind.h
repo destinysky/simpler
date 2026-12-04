@@ -706,6 +706,7 @@ inline void bind_worker(nb::module_ &m) {
         )
 
         .def("configure_opretry", &Worker::configure_opretry, nb::arg("timeout_s"), nb::arg("retry_count") = 1)
+        .def("opretry_gave_up", &Worker::opretry_gave_up)
 #ifdef SIMPLER_NATIVE_MPI
         .def(
             "set_mpi_direct_progress",
