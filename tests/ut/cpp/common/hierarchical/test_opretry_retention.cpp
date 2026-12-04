@@ -37,6 +37,10 @@ public:
     const WorkerEndpointCaps &caps() const override { return caps_; }
     void submit_progress(Ring *ring, const WorkerDispatch &dispatch) override {
         if (inspect_submission) inspect_submission();
+        const auto &slot = *ring->slot_state(dispatch.task_slot);
+        EXPECT_EQ(slot.opretry_dispatch_ids.size(), slot.group_size());
+        if (!slot.opretry_dispatch_ids.empty())
+            EXPECT_EQ(slot.opretry_dispatch_ids.at(dispatch.group_index), dispatch.dispatch_id);
         dispatch_ = dispatch;
         run_id_ = ring->slot_state(dispatch.task_slot)->run_id;
         if (first_slot_ == INVALID_SLOT) first_slot_ = dispatch.task_slot;

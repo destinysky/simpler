@@ -4872,11 +4872,11 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     collect_across_runs: bool = False,
     pipeline_depth_request: int = 0,
     automatic_admission: bool = False,
-    opretry_enabled: bool = False,
     fork_inherited: bool = True,
     expected_parent_pid: int | None = None,
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = (),
     global_memory_backing: tuple[int, bool] | None = None,
+    opretry_enabled: bool = False,
 ) -> None:
     """Run in the chip child and load host_runtime.so in its own address space.
 

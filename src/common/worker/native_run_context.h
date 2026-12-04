@@ -96,6 +96,8 @@ struct NativeRunContext {
     int completion_rc{-1};
     bool result_observed{false};
     bool physical_complete{false};
+    // This attempt's STOP proof survives disabling opretry during owner shutdown.
+    bool opretry_stop_confirmed{false};
     bool execution_retired{false};
     bool completion_feedback_attempted{false};
     const int32_t *peer_cancel_request{nullptr};
@@ -128,7 +130,7 @@ struct NativeRunContext {
     }
 
     int await_peer_cancel_progress() {
-        if (peer_cancel_request != nullptr && !physical_complete) {
+        if (peer_cancel_request != nullptr && !opretry_stop_confirmed) {
             const int timeout_ms = runner->peer_cancel_wait_timeout_ms();
             const auto start = std::chrono::steady_clock::now();
             // Keep short completions fast, but let a healthy long-running kernel

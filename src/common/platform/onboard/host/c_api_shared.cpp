@@ -2679,7 +2679,10 @@ int simpler_stop_opretry_run(DeviceContextHandle ctx, RuntimeHandle runtime, int
     try {
         auto *state = native_run_context(ctx, runtime, "simpler_stop_opretry_run");
         if (state == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
-        if (state->launch_not_started_proven || state->physical_complete) return 0;
+        if (state->launch_not_started_proven || state->physical_complete) {
+            state->opretry_stop_confirmed = true;
+            return 0;
+        }
         if (!state->active_execution) return PTO_RUNTIME_ERR_INVALID_STATE;
         int rc = state->runner->enter_run_thread();
         if (rc != 0) return rc;
@@ -2687,6 +2690,7 @@ int simpler_stop_opretry_run(DeviceContextHandle ctx, RuntimeHandle runtime, int
         if (rc == 0) {
             // STOP proves last use, not a successful execution verdict or owner retirement.
             state->physical_complete = true;
+            state->opretry_stop_confirmed = true;
             note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
         }
         return rc;

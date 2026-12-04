@@ -530,7 +530,7 @@ void WorkerThread::start(
     }
 }
 
-uint64_t WorkerThread::dispatch(WorkerDispatch d) {
+void WorkerThread::dispatch(WorkerDispatch d) {
     d.prepare_only = false;
     bool lane_occupied = false;
     {
@@ -544,7 +544,7 @@ uint64_t WorkerThread::dispatch(WorkerDispatch d) {
     }
     if (lane_occupied) {
         complete_unpublished(d, "WorkerThread::dispatch: active lane is occupied");
-        return d.dispatch_id;
+        return;
     }
     SubmitDispatchResult result;
     try {
@@ -552,40 +552,38 @@ uint64_t WorkerThread::dispatch(WorkerDispatch d) {
     } catch (const std::exception &e) {
         release_lane_unconditional(kActiveLane);
         complete_unpublished(d, std::string("WorkerThread::dispatch: submit failed: ") + e.what());
-        return d.dispatch_id;
+        return;
     } catch (...) {
         release_lane_unconditional(kActiveLane);
         complete_unpublished(d, "WorkerThread::dispatch: submit failed");
-        return d.dispatch_id;
+        return;
     }
     // PUBLICATION_REPORTED included: this dispatch's terminal has already been
     // delivered, by the endpoint or by fail_submission, so reporting again here
     // would be a second completion for one task.
-    if (result == SubmitDispatchResult::SUBMITTED || result == SubmitDispatchResult::PUBLICATION_REPORTED)
-        return d.dispatch_id;
+    if (result == SubmitDispatchResult::SUBMITTED || result == SubmitDispatchResult::PUBLICATION_REPORTED) return;
     release_lane_unconditional(kActiveLane);
     if (result == SubmitDispatchResult::STOPPING) {
         complete_unpublished(d, "WorkerThread::dispatch: worker is stopping");
     } else {
         complete_unpublished(d, "WorkerThread::dispatch: endpoint capacity exceeded");
     }
-    return d.dispatch_id;
 }
 
-uint64_t WorkerThread::dispatch_prepared(WorkerDispatch d) {
+void WorkerThread::dispatch_prepared(WorkerDispatch d) {
     d.prepare_only = true;
     if (!caps().supports_frame_staging) {
         complete_unpublished(d, "WorkerThread::dispatch_prepared: endpoint does not support frame staging");
-        return d.dispatch_id;
+        return;
     }
     if (ring_ == nullptr) {
         complete_unpublished(d, "WorkerThread::dispatch_prepared: null ring");
-        return d.dispatch_id;
+        return;
     }
     TaskSlotState *slot = ring_->slot_state(d.task_slot);
     if (slot == nullptr || slot->run_id == INVALID_RUN_ID) {
         complete_unpublished(d, "WorkerThread::dispatch_prepared: dispatch has no run identity");
-        return d.dispatch_id;
+        return;
     }
     size_t staged_index = 0;
     {
@@ -599,7 +597,7 @@ uint64_t WorkerThread::dispatch_prepared(WorkerDispatch d) {
     }
     if (staged_index >= lanes_.size()) {
         complete_unpublished(d, "WorkerThread::dispatch_prepared: worker has no free staged lane");
-        return d.dispatch_id;
+        return;
     }
     SubmitDispatchResult result;
     try {
@@ -607,15 +605,14 @@ uint64_t WorkerThread::dispatch_prepared(WorkerDispatch d) {
     } catch (const std::exception &e) {
         release_lane_unconditional(staged_index);
         complete_unpublished(d, std::string("WorkerThread::dispatch_prepared: submit failed: ") + e.what());
-        return d.dispatch_id;
+        return;
     } catch (...) {
         release_lane_unconditional(staged_index);
         complete_unpublished(d, "WorkerThread::dispatch_prepared: submit failed");
-        return d.dispatch_id;
+        return;
     }
     // See the ordinary lane on PUBLICATION_REPORTED.
-    if (result == SubmitDispatchResult::SUBMITTED || result == SubmitDispatchResult::PUBLICATION_REPORTED)
-        return d.dispatch_id;
+    if (result == SubmitDispatchResult::SUBMITTED || result == SubmitDispatchResult::PUBLICATION_REPORTED) return;
     release_lane_unconditional(staged_index);
     if (result == SubmitDispatchResult::STOPPING) {
         complete_unpublished(d, "WorkerThread::dispatch_prepared: worker is stopping");
@@ -624,11 +621,10 @@ uint64_t WorkerThread::dispatch_prepared(WorkerDispatch d) {
     } else {
         complete_unpublished(d, "WorkerThread::dispatch_prepared: staged lane identity changed before submission");
     }
-    return d.dispatch_id;
 }
 
 WorkerThread::SubmitDispatchResult
-WorkerThread::submit_dispatch(WorkerDispatch &d, size_t lane_index, RunId expected_run_id) {
+WorkerThread::submit_dispatch(WorkerDispatch d, size_t lane_index, RunId expected_run_id) {
 #if SIMPLER_HOST_STRACE
     const bool trace_enabled = simpler::host_trace::enabled();
     const int64_t trace_start_ns = trace_enabled ? simpler::host_trace::now_ns() : 0;
@@ -655,8 +651,11 @@ WorkerThread::submit_dispatch(WorkerDispatch &d, size_t lane_index, RunId expect
     execution_inflight_.fetch_add(1, std::memory_order_release);
     // Capture while this dispatch owns the slot. A later terminal callback may
     // consume it; observation propagation must not look through it afterward.
-    const TaskSlotState *const task = ring_->slot_state(d.task_slot);
+    TaskSlotState *const task = ring_->slot_state(d.task_slot);
     const RunId run_id = task == nullptr ? INVALID_RUN_ID : task->run_id;
+    // Save the identity before publication can synchronously report a fault.
+    if (task != nullptr && !task->opretry_dispatch_ids.empty())
+        task->opretry_dispatch_ids.at(d.group_index) = d.dispatch_id;
 #if SIMPLER_HOST_STRACE
     RunId trace_run = INVALID_RUN_ID;
     uint64_t trace_hash = 0;

@@ -855,12 +855,14 @@ void Scheduler::dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, 
     // Retrying here after that callback starts can duplicate a partially
     // published completion. The callback contract is the same non-throwing
     // contract used by ordinary endpoint completions.
-    dispatch.dispatch_id = prepared ? worker->dispatch_prepared(dispatch) : worker->dispatch(dispatch);
     if (cfg_.opretry_enabled) {
         auto &slot = *cfg_.ring->slot_state(dispatch.task_slot);
         if (slot.opretry_dispatch_ids.empty()) slot.opretry_dispatch_ids.resize(slot.group_size());
-        slot.opretry_dispatch_ids.at(dispatch.group_index) = dispatch.dispatch_id;
+        // A refusal before ID allocation must not leave the preceding attempt's identity.
+        slot.opretry_dispatch_ids.at(dispatch.group_index) = 0;
     }
+    if (prepared) worker->dispatch_prepared(dispatch);
+    else worker->dispatch(dispatch);
 }
 
 void Scheduler::dispatch_preparable_next_level_singles() {
