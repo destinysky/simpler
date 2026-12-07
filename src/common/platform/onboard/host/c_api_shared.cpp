@@ -184,7 +184,7 @@ void runtime_collect_completion_feedback_impl(const Runtime *runtime, const Host
  */
 int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 extern "C" int set_run_ccu_workspace_impl(Runtime *, uint64_t) __attribute__((weak));
-__attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return 0; }
+__attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return PTO_NATIVE_PREPARE_UNAVAILABLE; }
 /**
  * Whether this runtime publishes a device-teardown report.
  *
@@ -422,12 +422,12 @@ static int publish_graph_section(
     }
 }
 
-static void get_graph_definition_staging(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size) {
+static void get_graph_staging(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size) {
     if (addr != nullptr) *addr = nullptr;
     if (size != nullptr) *size = 0;
     if (runner_ctx == nullptr) return;
     try {
-        static_cast<DeviceRunnerBase *>(runner_ctx)->get_graph_definition_staging(pipeline_slot, addr, size);
+        static_cast<DeviceRunnerBase *>(runner_ctx)->get_graph_staging(pipeline_slot, addr, size);
     } catch (...) {}
 }
 
@@ -634,7 +634,8 @@ declare_caller_device_writes(void *runner_ctx, uint64_t run_id, const CallerBuff
             // exactly as wide as what was recorded, so those bytes read as having no declared
             // producer — which is why this is said out loud rather than skipped silently.
             LOG_WARN(
-                "declare_caller_device_writes: %zu of %u produced span(s) name no caller allocation of this "
+                "declare_caller_device_writes: %zu of %u produced span(s) name no caller or native-domain allocation "
+                "of this "
                 "device context; their bytes carry no readable-yet fence for a concurrently preparing run",
                 unresolved, count
             );
@@ -695,7 +696,7 @@ static const HostApiOps g_host_api_ops = {
     .acquire_retained_temp = acquire_retained_temp,
     .acquire_graph_staging = acquire_graph_staging,
     .publish_graph_section = publish_graph_section,
-    .get_graph_definition_staging = get_graph_definition_staging,
+    .get_graph_staging = get_graph_staging,
     .acquire_scheduler_state_storage = acquire_scheduler_state_storage,
     .record_scheduler_runtime_mode = record_scheduler_runtime_mode,
     .acquire_sm_mirror = acquire_sm_mirror,
@@ -824,6 +825,77 @@ int device_borrow_caller_buffers_ctx(
         const bool held =
             static_cast<DeviceRunnerBase *>(ctx)->borrow_caller_buffers(borrow_id, resolved.data(), resolved.size());
         return held ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int device_register_domain_owner_ctx(
+    DeviceContextHandle ctx, uint64_t session, uint64_t allocation, const CallerBufferSpan *spans, uint32_t count
+) {
+    if (ctx == nullptr || spans == nullptr || count == 0) return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        std::vector<CallerDeviceBuffers::Span> views(count);
+        for (uint32_t i = 0; i < count; ++i)
+            views[i] = {spans[i].addr, spans[i].bytes};
+        return static_cast<DeviceRunnerBase *>(ctx)->register_domain_buffer_owner(
+                   session, allocation, views.data(), views.size()
+               ) ?
+                   0 :
+                   PTO_RUNTIME_ERR_INVALID_STATE;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int device_domain_owner_registered_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->has_domain_buffer_owner(session, allocation) ? 1 : 0;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int device_begin_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->begin_domain_session_release(session) ?
+                   0 :
+                   PTO_RUNTIME_ERR_INVALID_STATE;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int confirmed) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->finish_domain_session_release(session, confirmed != 0) ?
+                   0 :
+                   PTO_RUNTIME_ERR_INVALID_STATE;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->begin_domain_buffer_release(session, allocation) ?
+                   0 :
+                   PTO_RUNTIME_ERR_INVALID_STATE;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int confirmed) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->finish_domain_buffer_release(session, allocation, confirmed != 0) ?
+                   0 :
+                   PTO_RUNTIME_ERR_INVALID_STATE;
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1495,7 +1567,7 @@ static void emit_native_run_runner_wall(OnboardNativeRunContext *state) {
 }
 
 int supports_concurrent_native_prepare_ctx(DeviceContextHandle ctx) {
-    return ctx != nullptr && concurrent_native_prepare_supported_impl() != 0 ? 1 : 0;
+    return ctx != nullptr ? concurrent_native_prepare_supported_impl() : PTO_NATIVE_PREPARE_UNAVAILABLE;
 }
 
 /**
@@ -1955,7 +2027,8 @@ static int prepare_native_run(
             static_cast<unsigned long long>(state->descriptor.generation),
             static_cast<unsigned long long>(state->descriptor.run_epoch)
         );
-        const bool allow_prepared_successor = concurrent_native_prepare_supported_impl() != 0;
+        const bool allow_prepared_successor =
+            supports_concurrent_native_prepare_ctx(ctx) > PTO_NATIVE_PREPARE_UNAVAILABLE;
         if (!runner->try_reserve_native_run(
                 state, state->descriptor.pipeline_slot, state->descriptor.arena_bank, allow_prepared_successor,
                 independent_preparation, state->identity()
@@ -1969,7 +2042,11 @@ static int prepare_native_run(
         // A retry owns the same slot but receives a fresh attempt identity.
         // Adopt before attach/reclaim/provision/bind can fail; exact-epoch
         // cleanup then settles the saved plan even if bind is never reached.
-        runner->adopt_run_plan_attempt(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
+        runner->adopt_run_plan_attempt(
+            state->descriptor.pipeline_slot, state->descriptor.run_epoch,
+            !independent_preparation &&
+                supports_concurrent_native_prepare_ctx(ctx) == PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY
+        );
         // Names the run every workspace request inside this prepare belongs to:
         // the arena commits below and the retained-temp grow record their
         // references against this identity.
@@ -2006,7 +2083,9 @@ static int prepare_native_run(
         // fact, and a prepare that returned success would leave the caller
         // with no indication of it at all unless a later growth happened to
         // refuse. The cleanup path releases whatever this prepare had taken.
-        const int reclaim_rc = runner->reclaim_workspace_obsolete();
+        const int reclaim_rc = runner->reclaim_workspace_obsolete(
+            state->descriptor.pipeline_slot, static_cast<const ChipStorageTaskArgs *>(args)
+        );
         if (reclaim_rc != 0) return cleanup_failed_prepare(state, reclaim_rc, thread_attached);
         const int storage_rc = runner->prepare_run_storage(state->descriptor.pipeline_slot);
         if (storage_rc != 0) return cleanup_failed_prepare(state, storage_rc, thread_attached);
@@ -2464,6 +2543,10 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
     LaunchProgress progress = LaunchProgress::NotStarted;
     try {
         rc = state->runner->enter_run_thread();
+        // Independent caller submissions retain their own prepared backing;
+        // their cache entry may already have been replaced by another node.
+        if (rc == 0 && !state->caller_prepared)
+            rc = state->runner->revalidate_reused_arena(state->descriptor.pipeline_slot);
         if (rc == 0) {
             state->launch_not_started_proven = false;
             DeviceRunnerBase::LaunchOutcome launch =
@@ -2551,10 +2634,11 @@ static void collect_completion_feedback(OnboardNativeRunContext *state) {
     runtime_collect_completion_feedback_impl(state->runtime.get(), &state->host_api);
 }
 
-static int retire_completed_native_run(OnboardNativeRunContext *state) {
+static int retire_completed_native_run(OnboardNativeRunContext *state, bool after_blocking_wait = false) {
     if (state->execution_retired) return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
     if (state->active_execution == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-    const int rc = state->runner->retire_completed_execution(*state->active_execution);
+    const int rc = after_blocking_wait ? state->runner->retire_execution_after_wait(*state->active_execution) :
+                                         state->runner->retire_completed_execution(*state->active_execution);
     if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return rc;
     note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
     if (state->completion_rc == 0) collect_completion_feedback(state);
@@ -2742,7 +2826,7 @@ static int advance_native_run_observation(
                           std::optional<int>(state->runner->wait_execution_proofs(*state->active_execution));
         if (!progress) return 0;
         if (*progress != 0) return *progress;
-        const int retire_rc = retire_completed_native_run(state);
+        const int retire_rc = retire_completed_native_run(state, !cooperative);
         // Physical proof is sticky, but stream-pair retirement can still be
         // temporarily unavailable. Keep the carrier live for the next progress
         // call; only the blocking API requires retirement before it returns.

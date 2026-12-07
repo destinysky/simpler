@@ -99,7 +99,7 @@ TEST_F(GraphActivationTest, WakeRoutesConsumerWhenProducerCompletedBeforeRegiste
     EXPECT_EQ(out[0], &tasks[1].slot);
 }
 
-// graph_incremental_publish routes a sub-task whose producers are all COMPLETED at
+// admit_graph_tasks routes a sub-task whose producers are all COMPLETED at
 // publish time, and wake-chains one with a still-pending producer so it
 // routes exactly once that producer completes and drains its wake list.
 TEST_F(GraphActivationTest, IncrementalPublishRoutesCompletedDepsAndWakeChainsPending) {
@@ -118,8 +118,8 @@ TEST_F(GraphActivationTest, IncrementalPublishRoutesCompletedDepsAndWakeChainsPe
     exec.fanin_offsets = fanin_offsets.data();
     exec.fanin_indices = fanin_indices.data();
 
-    sched.graph_incremental_publish(exec, 0, 4, 0);
-    EXPECT_EQ(exec.published_tasks.load(), 4);
+    sched.admit_graph_tasks(exec, 0, 4, 0);
+    EXPECT_EQ(exec.admitted_tasks.load(), 4);
 
     ChipTaskSlotState *out[4];
     ASSERT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, ResourceShape::AIC, out, 4), 1)
@@ -143,10 +143,10 @@ TEST_F(GraphActivationTest, CompleteTaskAcceptsCompletionBeforeMaterialized) {
         task[0].slot.total_required_subtasks = 1;
 
         GraphExecution exec{};
-        // Any nonzero offset stands for "bound to a Definition": this path reads
+        // Any nonzero offset stands for "bound to a Graph": this path reads
         // the value only to separate a localized execution from a zeroed one, and
         // decodes nothing from the section.
-        exec.definition_offset = static_cast<uint32_t>(GRAPH_DEFINITION_OBJECT_ALIGN);
+        exec.graph_image_offset = static_cast<uint32_t>(GRAPH_IMAGE_OBJECT_ALIGN);
         exec.task_storage = task.get();
         exec.task_states = states.get();
         exec.task_count = 1;
@@ -174,7 +174,7 @@ TEST_F(GraphActivationTest, CompleteTaskTakesTheOrdinaryPathForTheOuterGraphTask
     // the body's task-index bound and fail there instead of retiring as a task of
     // the run.
     GraphExecution execution{};
-    execution.definition_offset = static_cast<uint32_t>(GRAPH_DEFINITION_OBJECT_ALIGN);
+    execution.graph_image_offset = static_cast<uint32_t>(GRAPH_IMAGE_OBJECT_ALIGN);
     graph_execution_set_phase(execution, GraphExecutionPhase::MATERIALIZED);
     // A whole storage entry, not a bare slot state: a slot reaches its descriptor by
     // ChipTaskStorage's layout, so one on its own would resolve outside itself.
@@ -234,26 +234,26 @@ protected:
 
 TEST_F(GraphRootRoutingTest, ExternalReadyFirstRoutesEachPublishedSlice) {
     EXPECT_EQ(sched.signal_graph_external_ready(shell, 0), 0);
-    sched.graph_incremental_publish(execution, 0, 2, 0);
+    sched.admit_graph_tasks(execution, 0, 2, 0);
     EXPECT_EQ(graph_execution_phase(execution), GraphExecutionPhase::SUBMITTED);
     EXPECT_EQ(execution.route_cursor.load(), 2);
     expect_routed_range(0, 2);
 
     graph_execution_set_phase(execution, GraphExecutionPhase::MATERIALIZED);
-    sched.graph_incremental_publish(execution, 2, TASK_COUNT, 0);
+    sched.admit_graph_tasks(execution, 2, TASK_COUNT, 0);
     expect_routed_range(2, TASK_COUNT);
     EXPECT_EQ(sched.signal_graph_external_ready(shell, 0), 0);
     expect_routed_range(0, 0);
 }
 
 TEST_F(GraphRootRoutingTest, PublishedRootsReleaseBeforeFullMaterialization) {
-    sched.graph_incremental_publish(execution, 0, 2, 0);
+    sched.admit_graph_tasks(execution, 0, 2, 0);
     expect_routed_range(0, 0);
     EXPECT_EQ(sched.signal_graph_external_ready(shell, 0), 2);
     EXPECT_EQ(graph_execution_phase(execution), GraphExecutionPhase::SUBMITTED);
     expect_routed_range(0, 2);
 
-    sched.graph_incremental_publish(execution, 2, TASK_COUNT, 0);
+    sched.admit_graph_tasks(execution, 2, TASK_COUNT, 0);
     expect_routed_range(2, TASK_COUNT);
 }
 
@@ -261,7 +261,7 @@ TEST_F(GraphRootRoutingTest, FailedRootEnqueueLeavesLaterRootsUnclaimed) {
     auto &queue = sched.ready_queues[static_cast<int>(ResourceShape::AIC)];
     queue.capacity = 2;
     queue.mask = 1;
-    sched.graph_incremental_publish(execution, 0, TASK_COUNT, 1);
+    sched.admit_graph_tasks(execution, 0, TASK_COUNT, 1);
     EXPECT_EQ(sched.signal_graph_external_ready(shell, 1), -SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
     EXPECT_EQ(execution.route_cursor.load(), 3);  // Two enqueued and one failed.
     EXPECT_EQ(sched.sm_header->sched_error_code.load(), SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
@@ -271,7 +271,7 @@ TEST_F(GraphRootRoutingTest, FailedRootEnqueueLeavesLaterRootsUnclaimed) {
 
 TEST_F(GraphRootRoutingTest, MaterializedFirstWaitsForExternalReady) {
     graph_execution_set_phase(execution, GraphExecutionPhase::MATERIALIZED);
-    sched.graph_incremental_publish(execution, 0, TASK_COUNT, 0);
+    sched.admit_graph_tasks(execution, 0, TASK_COUNT, 0);
     EXPECT_EQ(execution.route_cursor.load(), 0);
     expect_routed_range(0, 0);
 

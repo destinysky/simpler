@@ -16,9 +16,11 @@
 #pragma once
 
 #include "aicore/aicore.h"
+#include "aicore/incore_state.h"
 #include "aicore/pmu_collector_aicore.h"
 #include "common/device_phase.h"
 #include "common/platform_config.h"
+#include "host_build_graph/tensor.h"
 #include "async_completion_types.h"
 #include "scheduler/async_completion.h"
 #include "dispatch_payload.h"
@@ -43,8 +45,6 @@ namespace {
 
 typedef void (*PercounterKernelFunc)(__gm__ int64_t *);
 
-/** How often a spinning lane looks at the lifecycle notification and the error word. */
-inline constexpr uint32_t PERCOUNTER_SPIN_CHECK_INTERVAL = 64;
 // The lifecycle word is shared by all lanes, including ones idle for the entire graph.
 inline constexpr uint64_t PERCOUNTER_EXIT_POLL_CYCLES = 16 * (PLATFORM_PROF_SYS_CNT_FREQ / 1000000);  // 16 us
 
@@ -68,7 +68,6 @@ struct LaneConfig {
     mutable const __gm__ CalendarPeerEndpoint *peer_endpoints{nullptr};
     mutable bool peer_dmb_source_in_use{false};
     __gm__ volatile uint32_t *lifecycle_notify;
-    mutable uint64_t last_exit_poll{0};
     __gm__ PercounterControl *control;
     bool args_dump_enabled{false};
     uint64_t pmu_reg_base{0};
@@ -183,19 +182,11 @@ percounter_fail(const LaneConfig &cfg, SchedulerGraphResult result, int64_t task
         percounter_gm_store(cfg.control->lane_error_claim, uint64_t{2});
 }
 
-inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg, uint64_t now) {
-    if (now - cfg.last_exit_poll < PERCOUNTER_EXIT_POLL_CYCLES) return false;
-    cfg.last_exit_poll = now;
+inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg, uint64_t &last_poll) {
+    const uint64_t now = get_sys_cnt_aicore();
+    if (now - last_poll < PERCOUNTER_EXIT_POLL_CYCLES) return false;
+    last_poll = now;
     return (percounter_soc_sram_read(*cfg.lifecycle_notify) & AICORE_LIFECYCLE_EXIT_BIT) != 0;
-}
-
-inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg) {
-    return percounter_exit_signalled(cfg, get_sys_cnt_aicore());
-}
-
-/** True when the lane should stop: EXIT is signalled or some lane has failed. */
-inline __aicore__ bool percounter_should_stop(const LaneConfig &cfg, bool check_exit = true) {
-    return percounter_gm_read(cfg.control->lane_error) != 0 || (check_exit && percounter_exit_signalled(cfg));
 }
 
 inline __aicore__ __gm__ pto2::resident::AsyncGroupData *percounter_init_async_record(
@@ -296,11 +287,20 @@ inline __aicore__ bool percounter_prepare_kernel_call(
         );
         return false;
     }
+#if defined(__CCE_AICORE__)
+    const uint32_t argument_bytes = extra.prefetch.argument_bytes;
+    for (uint32_t offset = 0; offset < argument_bytes; offset += CALENDAR_PREFETCH_LINE_BYTES)
+        dc_preload(payload->args, offset);
+    const uint32_t tensor_bytes = extra.prefetch.tensor_bytes;
+    auto *tensors =
+        reinterpret_cast<__gm__ uint64_t *>(reinterpret_cast<uint64_t>(payload->args) - extra.prefetch.tensor_distance);
+    for (uint32_t offset = 0; offset < tensor_bytes; offset += sizeof(simpler::hbg::Tensor))
+        dc_preload(tensors, offset);
+#endif
     call.kernel = reinterpret_cast<PercounterKernelFunc>(function);
     call.arguments = reinterpret_cast<__gm__ int64_t *>(payload->args);
     if (__builtin_expect(cfg.task_timing_slots != nullptr, false)) {
-        const int32_t timing_slot =
-            static_cast<int32_t>((row_flags >> CALENDAR_TASK_TIMING_SHIFT) & CALENDAR_TASK_TIMING_MASK) - 1;
+        const int32_t timing_slot = extra.timing_slot;
         if (timing_slot >= 0 && timing_slot < NUM_TASK_TIMING_SLOTS)
             call.timing_slot = cfg.task_timing_slots + timing_slot;
     }
@@ -314,13 +314,19 @@ template <typename OnReturn>
 inline __aicore__ bool percounter_run_task(
     const LaneConfig &cfg, const CalendarKernelCall &call, const __gm__ CalendarExecutionExtra *extra, uint64_t entry,
     __gm__ CalendarTiming *calendar_timing, __gm__ CalendarPmuCell *pmu, bool timing_enabled, bool inputs_ordered,
-    OnReturn &&on_return
+    bool observe_cache, OnReturn &&on_return
 ) {
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::Run, entry);
     const uint64_t receive_time = task_profile_compiled || timing_enabled ? get_sys_cnt_aicore() : 0;
-    // The MIX leader already ordered its dependencies before publishing release.
-    // Each other lane orders its own observation here.
-    if (!inputs_ordered) percounter_memory_barrier();
+    // When this task touches reused heap storage, invalidate the core's non-coherent
+    // scalar data cache so scalar GM loads cannot hit stale lines from an earlier task.
+    // Otherwise the MIX leader already ordered its dependencies before publishing release
+    // and each other lane orders its own observation here.
+    if (__builtin_expect(observe_cache, false)) {
+        percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(cfg.control));
+    } else if (!inputs_ordered) {
+        percounter_memory_barrier();
+    }
     __gm__ ChipSwimlaneAicoreTaskRecord *record = nullptr;
     if (cfg.profile != nullptr) {
         record = chip_swimlane_aicore_wait_task_record(cfg.profile_head, cfg.profile);
@@ -340,6 +346,7 @@ inline __aicore__ bool percounter_run_task(
     if constexpr (profile_compiled) {
         if (cfg.scalar != nullptr) ++cfg.scalar->depth;
     }
+    init_incore_state(cfg.cluster_lane != 0);
     call.kernel(call.arguments);
     const uint64_t kernel_end = timing_enabled || slot != nullptr ? get_sys_cnt_aicore() : 0;
     if (pmu != nullptr) pmu_aicore_end();
@@ -394,6 +401,7 @@ inline __aicore__ void percounter_clear_mix_signal() {
 #include "calendar_args_dump.h"
 #include "calendar_loop.h"
 
+template <bool Empty = false>
 inline __aicore__ AicoreWorkWindow run_percounter_lane(
     __gm__ PercounterControl *control, int block_idx, CoreType core_type, __gm__ volatile uint32_t *lifecycle_notify,
     const PercounterLaneBinding &binding
@@ -415,9 +423,10 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
         return {};
     }
 
+    if constexpr (Empty) return {};
+
     LaneConfig cfg{};
     cfg.lifecycle_notify = lifecycle_notify;
-    cfg.last_exit_poll = get_sys_cnt_aicore();
     PercounterScalarTrace scalar{};
     PercounterScalarBinding scalar_binding;
     uint32_t task_count = 0;
@@ -547,8 +556,8 @@ inline __aicore__ PercounterAdmission percounter_wait_for_admission(
     // A worker that first samples the already-published EXIT has no later
     // transition to wait for. The launch-cleared slot disambiguates a retained EXIT.
     if (request != nullptr && percounter_ack_rejected_exit(*request, previous)) return PercounterAdmission::Rejected;
-    uint64_t timeout_cycles = 0;
-    if (control != nullptr) timeout_cycles = percounter_gm_read(control->scheduler_timeout_cycles);
+    // The timeout is bypass-loaded. START acquires the remaining launch image.
+    const uint64_t timeout_cycles = control != nullptr ? percounter_gm_read(control->scheduler_timeout_cycles) : 0;
     const uint64_t ready_wait_start = get_sys_cnt_aicore();
     const uint64_t poll_cycles = 512U + 16U * static_cast<uint32_t>(block_idx);
     bool timed_out = false;
@@ -580,6 +589,7 @@ inline __aicore__ PercounterAdmission percounter_wait_for_admission(
  * The lane samples the lifecycle generation before reporting, waits for START,
  * executes its ranges and acknowledges the AICPU's EXIT.
  */
+template <bool Empty = false>
 inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int block_idx, CoreType core_type) {
     __gm__ Handshake *handshake =
         (__gm__ Handshake *)(&reinterpret_cast<__gm__ RuntimeSharedState *>(runtime->dev.shared_state_addr)
@@ -643,7 +653,7 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     if (admission == PercounterAdmission::Start) {
         percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
         write_reg(RegId::COND, AICORE_IDLE_VALUE);
-        const auto work_window = run_percounter_lane(control, block_idx, core_type, lifecycle, binding);
+        const auto work_window = run_percounter_lane<Empty>(control, block_idx, core_type, lifecycle, binding);
         handshake->work_start_cycle = work_window.start_cycle;
         handshake->work_end_cycle = work_window.end_cycle;
         dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);

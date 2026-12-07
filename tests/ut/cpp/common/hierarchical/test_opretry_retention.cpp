@@ -26,6 +26,7 @@
 
 namespace {
 enum class Fault { TRANSIENT, PERSISTENT, STOP_REJECTED, COMMIT_REJECTED, NO_RETRY_CAPACITY, CLOSE_COMMIT };
+enum class CloseMode { STOPPING, CONTROL_ONLY, CONTROL_ONLY_REJECTED };
 // Only the endpoint is simulated; graph, run accounting and coordination are production code.
 class StopEndpoint final : public WorkerEndpoint {
 public:
@@ -103,6 +104,7 @@ public:
                 while (!release_commit.load())
                     std::this_thread::yield();
             }
+            if (reject_commit) throw std::runtime_error("injected COMMIT rejection during close");
             ++commits;
         } else throw std::runtime_error("unexpected opretry control");
         return {};
@@ -111,6 +113,7 @@ public:
     std::function<void()> inspect_retention, inspect_submission;
     std::atomic<int> submitted{0}, stop_requests{0}, commits{0}, accepts{0};
     std::atomic<bool> commit_entered{false}, release_commit{false}, closing_polled{false};
+    bool reject_commit{false};
 
 private:
     WorkerEndpointCaps caps_;
@@ -123,7 +126,8 @@ private:
     std::atomic<bool> stopped_{false}, prepared_{false}, closing_{false};
 };
 
-void check_retry(Fault fault, bool single = false, bool second_fault = false) {
+void check_retry(Fault fault, bool single = false, bool second_fault = false, CloseMode close = CloseMode::STOPPING) {
+    const bool control_only = close != CloseMode::STOPPING;
     TensorMap tensors;
     Ring ring;
     Scope scope;
@@ -215,21 +219,35 @@ void check_retry(Fault fault, bool single = false, bool second_fault = false) {
         while ((!first_ptr->commit_entered || !peer_ptr->commit_entered) && std::chrono::steady_clock::now() < deadline)
             std::this_thread::yield();
         EXPECT_TRUE(first_ptr->commit_entered && peer_ptr->commit_entered);
-        std::thread closer([&] {
-            scheduler.stop();
-        });
-        while ((!first_ptr->closing_polled || !peer_ptr->closing_polled) && std::chrono::steady_clock::now() < deadline)
-            std::this_thread::yield();
-        {
-            std::lock_guard<std::mutex> lock(scheduler.loop_mutex());
-            EXPECT_EQ(ring.slot_state(a.task_slot)->state.load(), TaskState::RUNNING);
+        if (control_only) {
+            scheduler.stop_dispatch_for_close();
+            EXPECT_TRUE(scheduler.opretry_gave_up());
+            EXPECT_FALSE(first_ptr->closing_polled || peer_ptr->closing_polled);
+            {
+                std::lock_guard<std::mutex> lock(scheduler.loop_mutex());
+                EXPECT_EQ(ring.slot_state(a.task_slot)->state.load(), TaskState::RUNNING);
+            }
+            first_ptr->reject_commit = close == CloseMode::CONTROL_ONLY_REJECTED;
+            first_ptr->release_commit = peer_ptr->release_commit = true;
+        } else {
+            std::thread closer([&] {
+                scheduler.stop();
+            });
+            while ((!first_ptr->closing_polled || !peer_ptr->closing_polled) &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            {
+                std::lock_guard<std::mutex> lock(scheduler.loop_mutex());
+                EXPECT_EQ(ring.slot_state(a.task_slot)->state.load(), TaskState::RUNNING);
+            }
+            first_ptr->release_commit = peer_ptr->release_commit = true;
+            closer.join();
         }
-        first_ptr->release_commit = peer_ptr->release_commit = true;
-        closer.join();
     }
     while (!orch.run_done(run) && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
     EXPECT_TRUE(orch.run_done(run));
+    if (control_only) EXPECT_FALSE(first_ptr->closing_polled || peer_ptr->closing_polled);
     if (orch.run_done(run)) {
         if (fault != Fault::TRANSIENT) {
             EXPECT_TRUE(orch.run_failed(run));
@@ -240,7 +258,7 @@ void check_retry(Fault fault, bool single = false, bool second_fault = false) {
             EXPECT_EQ(
                 peer_ptr->submitted, (fault == Fault::STOP_REJECTED || fault == Fault::NO_RETRY_CAPACITY) ? 1 : 2
             );
-            EXPECT_EQ(first_ptr->commits, fault == Fault::CLOSE_COMMIT ? 1 : 0);
+            EXPECT_EQ(first_ptr->commits, fault == Fault::CLOSE_COMMIT && !first_ptr->reject_commit ? 1 : 0);
         } else {
             EXPECT_FALSE(orch.run_failed(run));
             EXPECT_NO_THROW(orch.wait_run(run));
@@ -270,4 +288,8 @@ TEST(OpRetryRetentionTest, DispatchTimeoutKeepsFailureForGiveUp) { check_retry(F
 TEST(OpRetryRetentionTest, SingleTaskKeepsRunUntilReplayCommit) { check_retry(Fault::TRANSIENT, true); }
 TEST(OpRetryRetentionTest, ConsecutiveTasksCanEachRetry) { check_retry(Fault::TRANSIENT, false, true); }
 
-TEST(OpRetryRetentionTest, CloseDuringCommitKeepsTaskUntilCoordinatorReturns) { check_retry(Fault::CLOSE_COMMIT); }
+TEST(OpRetryRetentionTest, CloseDuringCommitKeepsTaskUntilCoordinatorReturns) {
+    check_retry(Fault::CLOSE_COMMIT);
+    check_retry(Fault::CLOSE_COMMIT, /*single=*/false, /*second_fault=*/false, CloseMode::CONTROL_ONLY);
+    check_retry(Fault::CLOSE_COMMIT, /*single=*/false, /*second_fault=*/false, CloseMode::CONTROL_ONLY_REJECTED);
+}

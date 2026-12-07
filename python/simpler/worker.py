@@ -121,6 +121,8 @@ from _task_interface import (
 
 from . import _log as _simpler_log
 from . import buffer_export as _buffer_export
+from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
+from ._parent_cancel import MailboxCancellation, bind_parent_run
 from ._shared_memory import SharedMemoryAttachment
 from .buffer import (
     OWNER_INSTANCE_ID_BYTES,
@@ -235,12 +237,14 @@ from .comm_region import (
     project_region_allocation_spec,
     validate_single_owner_region_shape,
 )
+from .device_memory import DynamicDeviceMemory, FixedDeviceMemory
 from .global_comm_domain import (
     CTRL_GLOBAL_DOMAIN_COPY_FROM,
     CTRL_GLOBAL_DOMAIN_COPY_TO,
     CTRL_GLOBAL_DOMAIN_IMPORT,
     CTRL_GLOBAL_DOMAIN_PREPARE,
     CTRL_GLOBAL_DOMAIN_RELEASE,
+    CTRL_GLOBAL_DOMAIN_UNMAP,
     GLOBAL_DOMAIN_BUFFER_REF_BYTES,
     GLOBAL_DOMAIN_DESCRIPTOR_BYTES,
     GLOBAL_DOMAIN_MAX_COPY_BYTES,
@@ -340,7 +344,7 @@ from .task_interface import (
     _initialize_chip_runtime,
     _initialize_host_log,
     _materialize_chip_task_args,
-    _RemoteTaskArgsSidecar,
+    _remote_sidecar_for,
     _RemoteTensorDesc,
     _RemoteTensorSidecar,
     _required_remote_access_for_tag,
@@ -815,6 +819,9 @@ def _sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+# Native allocation takes size_t; the L3 mailbox and BufferDescriptor carry uint64.
+_MAX_DEVICE_BYTES = min(ctypes.c_size_t(-1).value, (1 << 64) - 1)
+
 # Bounded re-check interval for a close() joiner waiting on an in-flight
 # _CloseAttempt. A joiner normally wakes immediately on the completing thread's
 # notify_all(); the timeout is a backstop so that if that notify is skipped (an
@@ -835,10 +842,6 @@ _CLOSE_CANCEL_UNWIND_TIMEOUT_S = 60.0
 # terminal state and notifying), a parked waiter re-observes that state within
 # this interval instead of blocking forever.
 _RUN_HANDLE_WAIT_RECHECK_S = 1.0
-# Native cancellation may finish fallible fan-in preparation only on a retry.
-# Never turn that contract into an unbounded Python loop: one retry is enough
-# to either settle the fence or declare the worker unusable.
-_RUN_CANCELLATION_ATTEMPTS = 2
 
 
 def _copy_span_base(base: int, offset: int) -> int:
@@ -2842,7 +2845,10 @@ def _run_mailbox_loop(
             + (entry_index + 1) * MAILBOX_RUN_ENTRY_STRIDE
         ]
         try:
-            code, msg = handle_task(frame_buf, entry_buf)
+            if _mailbox_load_i32(entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED):
+                code, msg = 1, "parent dispatch failed before task entry (peer error 108)"
+            else:
+                code, msg = handle_task(frame_buf, entry_buf)
             # The payload is consumed, so the frame is the parent's again — before this run's own
             # result is published, because the two are independent and because the terminal state
             # is this side's last access to the entry the ACK is written through.
@@ -3234,9 +3240,24 @@ def _validate_local_global_header(
         raise RuntimeError(f"{operation}: domain identity must be positive")
 
 
-def _handle_ctrl_global_domain_prepare(cw: _ChipWorker, buf: memoryview, store: _L2GlobalDomainStore) -> None:
+@contextlib.contextmanager
+def _global_domain_payload(buf, *, direct: bool):
+    if direct:
+        with memoryview(buf) as payload:
+            yield payload, len(payload)
+        return
     staged, payload, payload_size = _open_global_domain_payload(buf)
     try:
+        yield payload, payload_size
+    finally:
+        payload.release()
+        staged.close()
+
+
+def _handle_ctrl_global_domain_prepare(
+    cw: _ChipWorker, buf, store: _L2GlobalDomainStore, *, direct: bool = False
+) -> None:
+    with _global_domain_payload(buf, direct=direct) as (payload, payload_size):
         if payload_size < max(LOCAL_PREPARE_REQUEST.size, LOCAL_PREPARE_REPLY.size + GLOBAL_DOMAIN_DESCRIPTOR_BYTES):
             raise RuntimeError("Global CommDomain prepare payload is too small")
         fields = LOCAL_PREPARE_REQUEST.unpack_from(payload, 0)
@@ -3275,6 +3296,7 @@ def _handle_ctrl_global_domain_prepare(cw: _ChipWorker, buf: memoryview, store: 
                 or descriptor.mapping_size != mapping_size
                 or descriptor.mapping_size < window_size
             ):
+                cw.comm_global_domain_unmap(int(domain_id))
                 cw.comm_global_domain_release(int(domain_id))
                 raise RuntimeError("Global CommDomain backend returned an inconsistent descriptor")
             store.domains[int(domain_id)] = _L2GlobalDomain(
@@ -3299,14 +3321,12 @@ def _handle_ctrl_global_domain_prepare(cw: _ChipWorker, buf: memoryview, store: 
         )
         start = LOCAL_PREPARE_REPLY.size
         payload[start : start + GLOBAL_DOMAIN_DESCRIPTOR_BYTES] = descriptor.encode()
-    finally:
-        payload.release()
-        staged.close()
 
 
-def _handle_ctrl_global_domain_import(cw: _ChipWorker, buf: memoryview, store: _L2GlobalDomainStore) -> None:
-    staged, payload, payload_size = _open_global_domain_payload(buf)
-    try:
+def _handle_ctrl_global_domain_import(
+    cw: _ChipWorker, buf, store: _L2GlobalDomainStore, *, direct: bool = False
+) -> None:
+    with _global_domain_payload(buf, direct=direct) as (payload, payload_size):
         if payload_size < LOCAL_IMPORT_REQUEST.size:
             raise RuntimeError("Global CommDomain import payload is truncated")
         magic, version, domain_id, generation, descriptor_count = LOCAL_IMPORT_REQUEST.unpack_from(payload, 0)
@@ -3348,14 +3368,12 @@ def _handle_ctrl_global_domain_import(cw: _ChipWorker, buf: memoryview, store: _
             entry.local_window_base,
             entry.mapping_size,
         )
-    finally:
-        payload.release()
-        staged.close()
 
 
-def _handle_ctrl_global_domain_release(cw: _ChipWorker, buf: memoryview, store: _L2GlobalDomainStore) -> None:
-    staged, payload, payload_size = _open_global_domain_payload(buf)
-    try:
+def _handle_ctrl_global_domain_release(
+    cw: _ChipWorker, buf, store: _L2GlobalDomainStore, *, unmap_only: bool = False, direct: bool = False
+) -> None:
+    with _global_domain_payload(buf, direct=direct) as (payload, payload_size):
         if payload_size < LOCAL_RELEASE_REQUEST.size:
             raise RuntimeError("Global CommDomain release payload is truncated")
         magic, version, domain_id, generation = LOCAL_RELEASE_REQUEST.unpack_from(payload, 0)
@@ -3363,19 +3381,21 @@ def _handle_ctrl_global_domain_release(cw: _ChipWorker, buf: memoryview, store: 
         entry = store.domains.get(int(domain_id))
         if entry is not None and entry.generation != generation:
             raise RuntimeError("Global CommDomain release generation mismatch")
-        if entry is not None:
+        # Native prepare may retain a partial allocation before returning an
+        # error, in which case the Python store has no completed descriptor.
+        if unmap_only:
+            cw.comm_global_domain_unmap(int(domain_id))
+            if entry is not None:
+                entry.device_ctx = 0
+        else:
             cw.comm_global_domain_release(int(domain_id))
             store.domains.pop(int(domain_id), None)
-    finally:
-        payload.release()
-        staged.close()
 
 
 def _handle_ctrl_global_domain_copy(
-    cw: _ChipWorker, buf: memoryview, store: _L2GlobalDomainStore, *, copy_to_device: bool
+    cw: _ChipWorker, buf, store: _L2GlobalDomainStore, *, copy_to_device: bool, direct: bool = False
 ) -> None:
-    staged, payload, payload_size = _open_global_domain_payload(buf)
-    try:
+    with _global_domain_payload(buf, direct=direct) as (payload, payload_size):
         if payload_size < LOCAL_COPY_REQUEST.size:
             raise RuntimeError("Global CommDomain copy payload is truncated")
         magic, version, domain_id, generation, offset, nbytes = LOCAL_COPY_REQUEST.unpack_from(payload, 0)
@@ -3415,29 +3435,13 @@ def _handle_ctrl_global_domain_copy(
             int(generation),
             int(nbytes),
         )
-    finally:
-        payload.release()
-        staged.close()
 
 
 def _sweep_l2_global_domains(cw: _ChipWorker, store: _L2GlobalDomainStore) -> None:
-    failures: list[tuple[int, BaseException]] = []
-    first: BaseException | None = None
-    for domain_id in sorted(store.domains):
-        store.domains.pop(domain_id, None)
-        try:
-            cw.comm_global_domain_release(int(domain_id))
-        except BaseException as exc:  # noqa: BLE001
-            if first is None:
-                first = exc
-            failures.append((int(domain_id), exc))
-    if not failures:
-        return
-    error = RuntimeError(
-        "domain cleanup failed: " + "; ".join(f"domain {domain_id}: {exc}" for domain_id, exc in failures)
-    )
-    error.__cause__ = first
-    raise error
+    # Only the coordinator knows that every peer has revoked its imports.
+    # A local shutdown must retain both the journal and the owner windows.
+    if store.domains:
+        raise RuntimeError(f"Global CommDomain cleanup requires coordinated unmap/release: {sorted(store.domains)}")
 
 
 def _provider_sweep_debt_errors(results: tuple[ProviderReleaseResult, ...]) -> list[BaseException]:
@@ -3988,6 +3992,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 _handle_ctrl_global_domain_import(cw, buf, global_domain_store)
             elif sub_cmd == CTRL_GLOBAL_DOMAIN_RELEASE:
                 _handle_ctrl_global_domain_release(cw, buf, global_domain_store)
+            elif sub_cmd == CTRL_GLOBAL_DOMAIN_UNMAP:
+                _handle_ctrl_global_domain_release(cw, buf, global_domain_store, unmap_only=True)
             elif sub_cmd == CTRL_GLOBAL_DOMAIN_COPY_TO:
                 _handle_ctrl_global_domain_copy(
                     cw,
@@ -4339,12 +4345,12 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     False,
                     **staged.provenance._asdict(),
                 )
+                staged.pending_args = None  # type: ignore[attr-defined]
+                staged.chip_run.bind_peer_cancel(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
             except RunPreparationRefused:
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
                 raise
-            staged.pending_args = None  # type: ignore[attr-defined]
-            staged.chip_run.bind_peer_cancel(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
             raw_disposition = staged.chip_run.preparation_disposition
             disposition = int(getattr(raw_disposition, "value", raw_disposition))
             if disposition not in (_VALIDATED_ONLY, _NATIVE_PREPARED):
@@ -4527,7 +4533,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
 
         def serve_terminal_host_cleanup():
             mappings = import_registry.host_mappings
-            if not isinstance(mappings, ChildHostMappings) and not ccu_terminal_requested:
+            if (
+                not isinstance(mappings, ChildHostMappings)
+                and not ccu_terminal_requested
+                and not global_domain_store.domains
+            ):
                 return
             # The parent can retain cleanup obligations after NONE/H2D uses
             # retire. Keep the endpoint until the parent completes its protocol
@@ -4541,6 +4551,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 _CTRL_UNREGISTER,
                 _CTRL_RELEASE_DOMAIN,
                 CTRL_GLOBAL_DOMAIN_RELEASE,
+                CTRL_GLOBAL_DOMAIN_UNMAP,
                 _CTRL_DELEGATED_REGION,
             }
             while os.getppid() == parent_pid:
@@ -4875,7 +4886,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     fork_inherited: bool = True,
     expected_parent_pid: int | None = None,
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = (),
-    global_memory_backing: tuple[int, bool] | None = None,
+    device_group: tuple[str, Sequence[int]] | None = None,
     opretry_enabled: bool = False,
 ) -> None:
     """Run in the chip child and load host_runtime.so in its own address space.
@@ -4895,7 +4906,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
 
     reports_admissible_sets = False
     try:
-        cw = _ChipWorker()
+        cw = _ChipWorker() if device_group is None else _ChipWorker._for_device_group(*device_group)
         # Before init: the backend's own capability is only known once init binds the runtime, and
         # `ChipWorker.launch_depth` is where the request and that capability meet.
         if launch_depth > 1:
@@ -4912,7 +4923,6 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             # be decided while nothing has been built against the old one. The parent reads back
             # what was granted after INIT_READY and cannot change it.
             requested_pipeline_depth=pipeline_depth_request,
-            global_memory_backing=global_memory_backing,
             opretry_enabled=opretry_enabled,
         )
         if automatic_admission:
@@ -4932,9 +4942,6 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
         _write_error(buf, 1, _format_exc(f"chip_process dev={device_id} init", e))
         _mailbox_store_i32(_buffer_field_addr(buf, _OFF_STATE), _INIT_FAILED)
         return
-    finally:
-        if global_memory_backing is not None:
-            os.close(global_memory_backing[0])
 
     # Prepare every ChipCallable in the startup snapshot before publishing
     # INIT_READY, so the H2D upload + device-orch load is charged inside the
@@ -5148,13 +5155,16 @@ def _run_local_global_domain_control(  # noqa: PLR0912 -- one ordered dispatcher
         if command.phase is GlobalDomainPhase.ABORT:
             inner_worker._release_global_domain_node(
                 GlobalDomainReleaseCommand(command.domain_id, command.generation),
-                suppress_errors=True,
+                unmap_only=True,
             )
             return b""
         raise ValueError("ALLOC_DOMAIN phase is not supported")
 
     if control is ControlName.RELEASE_DOMAIN:
         inner_worker._release_global_domain_node(decode_release_command(request))
+        return b""
+    if control is ControlName.UNMAP_DOMAIN:
+        inner_worker._release_global_domain_node(decode_release_command(request), unmap_only=True)
         return b""
     if control is ControlName.COPY_TO_DOMAIN:
         inner_worker._copy_global_domain_node(
@@ -5192,6 +5202,8 @@ def _child_worker_loop(
     state_addr = _buffer_field_addr(buf, _OFF_STATE)
     global_comm_inits: dict[str, GlobalCommInitCommand] = {}
 
+    parent_cancel = MailboxCancellation(_mailbox_load_i32)
+
     def handle_task(task_buf, _entry_buf) -> tuple[int, str]:
         digest = _read_task_digest(task_buf)
         cid = identity_table.get(digest)
@@ -5204,7 +5216,9 @@ def _child_worker_loop(
             # pure forwarding to L2 carries no map cost.
             args = _reexport_args_from_mailbox(task_buf, inner_worker)
             cfg = _read_config_from_mailbox(task_buf, level_worker=inner_worker)
-            inner_worker.run(orch_fn, args, cfg)
+            cancel_addr = _buffer_field_addr(_entry_buf, _OFF_ENTRY_PEER_CANCEL_REQUESTED)
+            with parent_cancel.task(cancel_addr, inner_worker):
+                inner_worker.run(orch_fn, args, cfg)
         except Exception as e:  # noqa: BLE001
             return 1, _format_exc(f"child_worker level={inner_worker.level}", e)
         return 0, ""
@@ -5292,13 +5306,16 @@ def _child_worker_loop(
             return 1, _format_exc(f"child_worker level={inner_worker.level} {op}", e)
         return 0, ""
 
-    _run_mailbox_loop(
-        buf,
-        state_addr,
-        handle_task=handle_task,
-        handle_control=handle_control,
-        on_shutdown=inner_worker.close,
-    )
+    try:
+        _run_mailbox_loop(
+            buf,
+            state_addr,
+            handle_task=handle_task,
+            handle_control=handle_control,
+            on_shutdown=inner_worker.close,
+        )
+    finally:
+        parent_cancel.close()
 
 
 def _journal_child_survivors(  # noqa: PLR0913 -- one (shms, pids) pair per child kind, plus the report sink
@@ -5548,6 +5565,10 @@ class _StartupCancelled(BaseException):
     handlers. Root-thread cancellation uses ``InitCancelled`` instead."""
 
 
+class _DomainAdmissionStopped(RuntimeError):
+    """The allocation was refused before any rank received a request."""
+
+
 class InitCancelled(RuntimeError):
     """Raised from ``Worker.init()`` when a concurrent ``close()`` cancelled the
     startup epoch before it committed READY.
@@ -5571,9 +5592,12 @@ class _RunResources:
 
     remote_slot_refs: list[_RemoteSlotRefClaim | RemoteBufferHandle] = field(default_factory=list)
     live_domains: dict[str, CommDomainHandle] = field(default_factory=dict)
+    request_domains: set[CommDomainHandle] = field(default_factory=set)
     ccu_domains: dict[int, CommDomainHandle] = field(default_factory=dict)
     ccu_bindings: dict[tuple[int, bytes], bytes] = field(default_factory=dict)
     pending_release_domains: list[CommDomainHandle] = field(default_factory=list)
+    retained_domain_uses: dict[int, CommDomainHandle] = field(default_factory=dict)
+    domains_fenced: bool = False
     live_global_domains: dict[str, GlobalCommDomainHandle] = field(default_factory=dict)
     pending_release_global_domains: list[GlobalCommDomainHandle] = field(default_factory=list)
     worker_chip_orch_comm_host_buffers: dict[int, int] = field(default_factory=dict)
@@ -5581,6 +5605,7 @@ class _RunResources:
     # arg during this run. release_buffer() checks this set across every not-yet-settled run before
     # releasing, so a Buffer never goes away while a dispatched task still names it.
     touched_identities: set[CanonicalIdentity] = field(default_factory=set)
+    retained_host_run_id: int | None = None
     # True once the owning run's fence has claimed the domains above. A release
     # that arrives after this has no fence left to run behind and frees inline.
     # Read and written only under `domain_lock`.
@@ -5681,6 +5706,11 @@ class _AbandonedRunKeepaliveCursor:
                 if not self._handles:
                     return
                 handle = self._handles[-1]
+                if handle._release_retained_inputs is not None:
+                    error = handle._release_retained_inputs()
+                    handle._release_retained_inputs = None
+                    if self.first_error is None:
+                        self.first_error = error
                 handle._keepalive = None
                 self._handles.pop()
             except BaseException as exc:  # noqa: BLE001
@@ -5701,6 +5731,8 @@ class RunHandle:
     the native completion fence has fired and run-owned resources are cleaned
     up. Waiting is idempotent; every waiter observes the same terminal result.
     """
+
+    _release_retained_inputs: Callable[[], BaseException | None] | None = None
 
     def __init__(
         self,
@@ -6309,24 +6341,6 @@ def _forked_child_main(buf: memoryview, label: str, setup, serve, make_group_lea
         _exit_after_host_log_flush(exit_code)
 
 
-def _wse_global_memory_files(device_ids, files: contextlib.ExitStack) -> dict[int, tuple[int, bool]]:
-    """Create one anonymous backing per group of four physical devices."""
-    domains: dict[int, int] = {}
-    backings = {}
-    for index, device in sorted(enumerate(device_ids), key=operator.itemgetter(1)):
-        domain = device // 4
-        owner = domain not in domains
-        if owner:
-            if hasattr(os, "memfd_create"):
-                fd = os.memfd_create("simpler-global-memory", os.MFD_CLOEXEC)
-                files.callback(os.close, fd)
-            else:
-                fd = files.enter_context(tempfile.TemporaryFile()).fileno()
-            domains[domain] = fd
-        backings[index] = (domains[domain], owner)
-    return backings
-
-
 def _close_fork_child_fds(fds) -> None:
     for raw_fd in fds:
         try:
@@ -6468,6 +6482,7 @@ class Worker:
     ) -> None:
         controller_host = config.pop("controller_host", None)
         remote_devices = config.pop("remote_devices", None)
+        mpi_python_executable = config.pop("mpi_python_executable", None)
         self.level = level
         self._opretry = config.get("opretry")
         if self._opretry is not None and (level != 3 or not isinstance(self._opretry, OpRetryConfig)):
@@ -6707,6 +6722,8 @@ class Worker:
         self._live_domains: dict[str, CommDomainHandle] = {}
         self._live_global_domains: dict[str, GlobalCommDomainHandle] = {}
         self._global_node_domains: dict[int, _GlobalNodeDomainState] = {}
+        self._chip_global_domain_store = _L2GlobalDomainStore()
+        self._local_global_comm_inits: dict[str, GlobalCommInitCommand] = {}
         self._global_cluster_id = uuid.uuid4().hex
         # Monotonic per-Worker counter; mixed into IPC barrier filenames so
         # two concurrent allocations don't share a marker file.  Wraps after
@@ -6725,6 +6742,9 @@ class Worker:
         # before the first one finishes would let close() tear the mailboxes
         # down under an in-flight release.
         self._domain_free_mu = threading.Lock()
+        # One collective control round must finish on every chip before the next.
+        # This gate covers RPC fanout only; retained preparation remains concurrent.
+        self._domain_control_mu = threading.Lock()
         self._domain_free_results: dict[int, BaseException | None] = {}
         self._global_domain_free_mu = threading.Lock()
         self._global_domain_free_results: dict[int, BaseException | None] = {}
@@ -6785,6 +6805,8 @@ class Worker:
         self._host_group_mutex = threading.RLock()
         self._host_group_teardown_thread: int | None = None
         self._owned_mpi_launch: _WorkerMpiLaunch | None = None
+        if mpi_python_executable is not None and controller_host is None:
+            raise ValueError("mpi_python_executable requires a standalone L3 MPI deployment")
         if controller_host is not None or remote_devices is not None:
             if self._opretry is not None:
                 raise ValueError("opretry does not support direct MPI L2 workers")
@@ -6792,7 +6814,10 @@ class Worker:
                 raise ValueError("controller_host and remote_devices require a standalone L3 Worker")
             self._config.setdefault("startup_timeout_s", self._startup_timeout_s)
             launch = _WorkerMpiLaunch(
-                self._config, controller_host, remote_devices if remote_devices is not None else {}
+                self._config,
+                controller_host,
+                remote_devices if remote_devices is not None else {},
+                python_executable=mpi_python_executable,
             )
             self._owned_mpi_launch = launch
             self._global_cluster_id = launch.cluster_id
@@ -7171,8 +7196,29 @@ class Worker:
         _validate_global_comm_capability(label, platform, comm_profile)
         _validate_global_device_ranks(f"{label}.global_device_ranks", global_device_ranks, len(device_ids))
 
+    def _local_domain_node_id(self) -> int:
+        # A routing identity for this L3's local chip group, without another process.
+        return max((len(self._config.get("device_ids", ())) - 1, *self._remote_like_worker_ids()), default=-1) + 1
+
+    def _mixed_domain_members(self, members) -> tuple[tuple[int, int], ...]:
+        local_count = len(self._config.get("device_ids", ()))
+        return tuple(
+            (self._local_domain_node_id(), member) if member < local_count else (member, 0) for member in members
+        )
+
     def _resolved_global_nodes(self) -> dict[int, _GlobalNodeRuntime]:
         configs: list[tuple[int, tuple[int, ...], str, str, tuple[int, ...], bool]] = []
+        if self.level == 3 and self._config.get("device_ids"):
+            configs.append(
+                (
+                    self._local_domain_node_id(),
+                    tuple(self._config["device_ids"]),
+                    str(self._config.get("platform", "")),
+                    str(self._config.get("comm_profile", "sim")),
+                    tuple(self._config.get("global_device_ranks", ())),
+                    False,
+                )
+            )
         for worker_id, spec in zip(self._remote_worker_ids, self._remote_worker_specs):
             configs.append(
                 (
@@ -7503,7 +7549,7 @@ class Worker:
         if group.closing or group.mailbox is None:
             return
         with contextlib.suppress(BaseException):
-            group.mailbox.mark_terminal(f"mpirun exited unexpectedly with status {returncode}")
+            group.mailbox.launcher_exited(returncode)
 
     @staticmethod
     def _mark_mpirun_groups_closing(groups: list[_MpiL3GroupRuntime]) -> None:
@@ -8652,6 +8698,10 @@ class Worker:
             )
             if self._lifecycle is not _Lifecycle.READY and not continued:
                 raise RuntimeError(f"Worker.{api}: requires an initialized (READY) worker") from self._startup_error
+            session = self._mpi_direct_session
+            if session is not None and session.job_failed is not None and session.job_failed():
+                if not (allow_continuation and self._lease_depth.get(tid, 0) > 0):
+                    raise RuntimeError(f"Worker.{api}: direct MPI job is closing after a remote L2 failure")
             if self._ordered_cleanup_error is not None:
                 raise RuntimeError(
                     f"Worker.{api}: a prior run's ordered cleanup failed, so this worker's device state is "
@@ -10066,8 +10116,11 @@ class Worker:
                     return True
                 if any(rank.spec.device_ids for rank in worker._mpi_rank_by_worker_id.values()):
                     return True
-                if any(spec.device_ids for spec in worker._mpi_direct_worker_specs):
-                    return True
+                session = worker._mpi_direct_session
+                if session is not None:
+                    for spec in worker._mpi_direct_worker_specs:
+                        if spec.device_ids or session.topology.children_of(spec.rank):
+                            return True
                 return any(has_chip_target(child) for child in worker._next_level_workers)
 
             return None if has_chip_target(self) else "a chip device (device_ids)"
@@ -10202,16 +10255,24 @@ class Worker:
                 )
             self._hierarchical_start_cv.notify_all()
 
+        group_directory = None
         try:
             if self.level == 2:
                 self._init_level2(**init_options)
             elif self.level >= 3:
                 self._init_hierarchical()
-                if self._config.get("platform") == "wsesim":
-                    with contextlib.ExitStack() as files:
-                        self._start_hierarchical(files)
-                else:
+                if self._config.get("device_ids"):
+                    from simpler_setup.platform_info import DEVICE_GROUP_PLATFORMS  # noqa: PLC0415
+
+                    if self._config["platform"] in DEVICE_GROUP_PLATFORMS:
+                        group_directory = tempfile.TemporaryDirectory(prefix="simpler-device-group-")
+                if group_directory is None:
                     self._start_hierarchical()
+                else:
+                    self._start_hierarchical(group_directory.name)
+                    # All chip children have mapped their group resources by INIT_READY.
+                    group_directory.cleanup()
+                    group_directory = None
             else:
                 raise ValueError(f"Worker: level {self.level} not supported")
             # Atomic READY commit inside the exception boundary: publish the
@@ -10268,6 +10329,10 @@ class Worker:
                         self._lifecycle = _Lifecycle.FAILED
                     self._hierarchical_start_cv.notify_all()
             raise
+        finally:
+            if group_directory is not None:
+                # On partial startup the children are reaped before removing their directory.
+                group_directory.cleanup()
 
     def _validated_workspace_budget(self, platform: str) -> int:
         """Resolve this Worker's workspace budget, or refuse the request.
@@ -10586,7 +10651,7 @@ class Worker:
             )
         return os.fork()
 
-    def _start_hierarchical(self, gm_files: contextlib.ExitStack | None = None) -> None:  # noqa: PLR0912, PLR0915 -- local fork loops and remote activation share one startup deadline
+    def _start_hierarchical(self, group_directory: str | None = None) -> None:  # noqa: PLR0912, PLR0915 -- local fork loops and remote activation share one startup deadline
         """Start every local child, await the subtree, register endpoints, start the scheduler.
 
         Called by init(), which owns the lifecycle state. Repeated calls after
@@ -10604,7 +10669,7 @@ class Worker:
             return
         if self._mpi_direct_session is not None and self.level >= 4:
             self._check_mpi_controller_children()
-        device_ids = self._config.get("device_ids", [])
+        device_ids = tuple(self._config.get("device_ids", ()))
         n_sub = self._config.get("num_sub_workers", 0)
         deadline = self._startup_deadline
         # The default request, not the ceiling: a route with no local chip child never reaches a
@@ -10696,8 +10761,8 @@ class Worker:
         # task-loop variant; the base communicator is established lazily on first
         # ``orch.allocate_domain`` via CTRL_COMM_INIT.
         if device_ids:
-            backings = _wse_global_memory_files(device_ids, gm_files) if gm_files is not None else {}
             self._ensure_local_device_endpoint_identities()
+            device_group = (group_directory, device_ids) if group_directory is not None else None
             for idx, dev_id in enumerate(device_ids):
                 pid = self._launch_chip_process(
                     idx,
@@ -10714,9 +10779,6 @@ class Worker:
                         with contextlib.suppress(OSError):
                             os.setpgid(0, 0)
                     _close_fork_child_fds(self._config.get("fork_child_close_fds", ()))
-                    backing = backings.get(idx)
-                    if backing is not None:
-                        _close_fork_child_fds({fd for fd, _charge in backings.values() if fd != backing[0]})
                     # _chip_process_loop publishes INIT_READY/INIT_FAILED itself
                     # (around cw.init + ChipCallable prepare). This guard only
                     # ensures the child exits rather than unwinding into the
@@ -10742,7 +10804,7 @@ class Worker:
                             runtime=str(self._config["runtime"]),
                             prewarm_config=self._prewarm_config,
                             enable_sdma=bool(self._config.get("enable_sdma", False)),
-                            global_memory_backing=backing,
+                            device_group=device_group,
                             chip_rank=idx,
                             chip_count=len(device_ids),
                             launch_depth=(
@@ -11653,11 +11715,33 @@ class Worker:
         if self.level == 3:
             ids = tuple(self._config.get("device_ids", ()))
             members = tuple(operator.index(member) for member in members)
-            if any(member < 0 or member >= len(ids) for member in members):
+            remote_members = self._remote_like_worker_ids()
+            registered = set(range(len(ids))) | remote_members
+            if any(member not in registered for member in members):
                 raise ValueError("domain members must name registered chip worker ids")
             ranks = tuple(int(rank) for rank in self._config.get("global_device_ranks", ()))
             _validate_global_device_ranks("Worker.global_device_ranks", ranks, len(ids))
             topology = (self._config.get("platform"), ids, ranks or tuple(range(len(ids))))
+            if remote_members.intersection(members):
+                if not retain_after_run:
+                    raise ValueError("mixed remote chip domains require retain_after_run=True and domain.request()")
+                if memory_source != AddressSpace.DEVICE or workspace_engines:
+                    raise ValueError("mixed remote chip domains require Device-source windows without workspaces")
+                nodes = self._resolved_global_nodes()
+                topology = (
+                    self._global_cluster_id,
+                    tuple(
+                        (
+                            node,
+                            chip,
+                            nodes[node].device_ids[chip],
+                            nodes[node].global_device_ranks[chip],
+                            nodes[node].platform,
+                            nodes[node].comm_profile,
+                        )
+                        for node, chip in self._mixed_domain_members(members)
+                    ),
+                )
         elif self.level >= 4:
             members = tuple((operator.index(node), operator.index(chip)) for node, chip in members)
             nodes = self._resolved_global_nodes()
@@ -11779,7 +11863,7 @@ class Worker:
             raise RuntimeError("domain creation and reuse require this Worker's orchestration callback")
         control = (
             self._control_admission("allocate_domain")
-            if self.level == 3 and (not reuse or name not in self._live_domains)
+            if self.level == 3 and (not reuse or name not in self.live_domains)
             else contextlib.nullcontext()
         )
         with control:
@@ -11788,7 +11872,10 @@ class Worker:
             config = self._domain_config(
                 members, window_size, buffers, retain_after_run, workspace_engines, memory_source
             )
-            table = self._live_domains if self.level == 3 else self._live_global_domains
+            mixed = self.level == 3 and any(self._is_remote_chip(member) for member in config.members)
+            table = self._live_domains if self.level == 3 and not mixed else self._live_global_domains
+            if name in (self._live_global_domains if table is self._live_domains else self._live_domains):
+                raise ValueError(f"domain {name!r} already uses another topology")
             handle = table.get(name)
             if handle is not None:
                 if not reuse:
@@ -11801,7 +11888,7 @@ class Worker:
                 self._use_domain(handle)
                 return handle
             try:
-                if self.level == 3:
+                if self.level == 3 and not mixed:
                     handle = self._allocate_domain(
                         name=name,
                         workers=config.members,
@@ -11829,23 +11916,32 @@ class Worker:
                 else:
                     handle = self._allocate_global_domain(
                         name=name,
-                        members=config.members,
+                        members=self._mixed_domain_members(config.members) if mixed else config.members,
                         window_size=config.window_size,
                         buffers=config.specs(),
                         retain_after_run=config.retain_after_run,
                     )
+                    if mixed:
+                        handle.workers = config.members
+                        handle._domain_size = len(config.members)
+                        handle._domain_ranks = {member: rank for rank, member in enumerate(config.members)}
+                        state = self._global_node_domains.get(handle.domain_id)
+                        handle.contexts = dict(state.contexts) if state is not None else {}
                 handle._ccu_register_fn = self._get_or_register_domain_ccu
                 handle._use_fn = self._use_domain
+                handle._request_scope = self._domain_request_scope
                 self._use_domain(handle, config=config)
                 self._initialize_domain(handle, initializer)
                 handle._config = config
+                if mixed:
+                    handle._request_required = True
                 return handle
             except BaseException as creation_error:
                 # The backend live table also owns partially committed allocations. Close the
                 # failed transaction without publishing it, keeping its existing fence debt.
                 failed = table.get(name)
                 if failed is not None:
-                    release = self._release_domain_handle if self.level == 3 else self._release_global_domain_handle
+                    release = self._release_global_domain_handle if failed._global else self._release_domain_handle
                     try:
                         seal_host_mappings(failed._host_mappings)
                         failed._released = True
@@ -11854,18 +11950,97 @@ class Worker:
                         raise creation_error from cleanup_error
                 raise
 
-    def _use_domain(self, handle, *, config=None) -> None:
+    @staticmethod
+    def _check_domain_request(handle: CommDomainHandle, *, allow_idle: bool = False) -> None:
+        with handle._request_lock:
+            if handle._request_error is not None:
+                raise RuntimeError(f"domain {handle.name!r} request cleanup is unconfirmed") from handle._request_error
+            owner = handle._request_owner
+            if owner is not None and owner != threading.get_ident():
+                raise RuntimeError(f"domain {handle.name!r} belongs to another active request")
+            if handle._request_required and owner is None and not allow_idle:
+                raise RuntimeError(f"domain {handle.name!r} data access requires domain.request()")
+
+    def _drain_domain_request_runs(self, domain: CommDomainHandle) -> None:
+        with self._hierarchical_start_cv:
+            handles = tuple(
+                handle
+                for handle in self._accepted_run_handles
+                if domain in handle._resources.request_domains
+                or any(
+                    table.get(domain.name) is domain
+                    for table in (handle._resources.live_domains, handle._resources.live_global_domains)
+                )
+            )
+        first_error = None
+        for handle in handles:
+            while True:
+                try:
+                    handle.wait()
+                    break
+                except BaseException as error:  # noqa: BLE001 -- drain every accepted use before unwinding
+                    if first_error is None:
+                        first_error = error
+                    with self._hierarchical_start_cv:
+                        if isinstance(error, Exception) or handle not in self._accepted_run_handles:
+                            break
+        if first_error is not None:
+            raise first_error
+
+    @contextlib.contextmanager
+    def _domain_request_scope(self, handle: CommDomainHandle):
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError("domain.request() must surround Runs, outside their orchestration callback")
+        with self._operation_lease("domain.request"):
+            with self._domain_serialization(), handle._request_lock:
+                handle._require_ready()
+                self._require_no_ordered_cleanup_failure("domain.request")
+                if self.live_domains.get(handle.name) is not handle:
+                    raise ValueError("domain.request() requires this Worker's live owned domain")
+                self._check_domain_request(handle, allow_idle=True)
+                if handle._request_owner is not None:
+                    raise RuntimeError("nested domain requests are not supported")
+                handle._request_required = True
+                handle._request_owner = threading.get_ident()
+            try:
+                self._drain_domain_request_runs(handle)
+                handle._require_ready()
+                yield handle
+            finally:
+                try:
+                    self._drain_domain_request_runs(handle)
+                except BaseException as error:
+                    with handle._request_lock:
+                        handle._request_error = error
+                    raise
+                finally:
+                    with handle._request_lock:
+                        handle._request_owner = None
+
+    def _use_domain(self, handle, *, config=None, _allow_idle_request=False) -> None:
         handle._require_ready()
+        self._check_domain_request(handle, allow_idle=_allow_idle_request)
         resources = self._building_run_resources if _callback_frame_for(self) is not None else None
         if resources is None:
             return
         if handle.released:
             raise RuntimeError(f"domain {handle.name!r} is already released")
-        local = self.level == 3
+        local = not handle._global
+        if local and handle.retain_after_run:
+            with handle._run_use_lock:
+                if handle.released:
+                    raise RuntimeError(f"domain {handle.name!r} is already released")
+                # The run owns the retirement path before the domain publishes
+                # its use; interruption cannot strand a domain-only reference.
+                resources.retained_domain_uses[handle.allocation_id] = handle
+                handle._run_uses[id(resources)] = resources
         with resources.domain_lock:
             table = resources.live_domains if local else resources.live_global_domains
             table[handle.name] = handle
-            resources.requires_ordered_cleanup = True
+            if handle._request_owner is not None:
+                resources.request_domains.add(handle)
+            if not (local and handle.retain_after_run):
+                resources.requires_ordered_cleanup = True
         release = self._release_domain_handle if local else self._release_global_domain_handle
         handle._release_fn = lambda released, owner=resources: release(released, owner)
 
@@ -11914,14 +12089,15 @@ class Worker:
             if state.eligible_worker_ids and worker not in state.eligible_worker_ids:
                 raise ValueError("CCU callable must be available on the target worker")
             key = (worker, callable_handle.digest, ccu_id)
-            with domain._ccu_registration_lock:
+            with domain._request_lock, domain._ccu_registration_lock:
                 if key in domain._ccu_registrations:
                     binding = domain._ccu_registrations[key]
                     binding.require_live(self)
                     self._use_domain(domain)
                     return binding
-            with self._control_admission("get_or_register_ccu"), domain._ccu_registration_lock:
+            with self._control_admission("get_or_register_ccu"), domain._request_lock, domain._ccu_registration_lock:
                 domain._require_ready()
+                self._check_domain_request(domain)
                 if domain._ccu_registration_failed:
                     raise RuntimeError("CCU registration cleanup is unconfirmed; domain cannot be reused")
                 if key not in domain._ccu_registrations:
@@ -12119,7 +12295,7 @@ class Worker:
             }
         for handle in (*self._live_domains.values(), *self._live_global_domains.values()):
             allocation_id = (
-                handle.allocation_id if self.level == 3 else self._global_domain_provenance_id(handle.domain_id)
+                self._global_domain_provenance_id(handle.domain_id) if handle._global else handle.allocation_id
             )
             if allocation_id in used:
                 self._use_domain(handle)
@@ -12127,8 +12303,9 @@ class Worker:
     @contextlib.contextmanager
     def _domain_release_scope(self, handle: CommDomainHandle):
         with self._operation_lease("release_domain", allow_continuation=True), self._domain_serialization():
+            self._check_domain_request(handle, allow_idle=True)
             if not handle.released and not handle._initialization_failed:
-                self._use_domain(handle)
+                self._use_domain(handle, _allow_idle_request=True)
             yield
 
     def _get_domain(self, name: str | CommDomainRef) -> CommDomainHandle:
@@ -12170,8 +12347,14 @@ class Worker:
                             _release_fn=None,
                         )
                     return state.borrowed_handle
-            self._use_domain(handle)
+            self._use_domain(handle, _allow_idle_request=_callback_frame_for(self) is None)
             return handle
+
+    def _check_domain_allocation_admission(self) -> None:
+        with self._alloc_id_lock:
+            error = self._comm_domain_error or next(iter(self._comm_domain_alloc_errors.values()), None)
+            if error is not None:
+                raise _DomainAdmissionStopped("communication domain admission stopped after backend failure") from error
 
     def _allocate_domain(  # noqa: PLR0912, PLR0915 -- input validation, admission and publication share one ordered transaction
         self,
@@ -12197,10 +12380,7 @@ class Worker:
         # triggers HCCL RootInfo handshake + EnablePeerAccess on every chip.
         # Cheap enough to do once per Worker; defers cost from init() (which
         # used to pre-bootstrap) to the first DAG that actually needs comm.
-        with self._alloc_id_lock:
-            error = self._comm_domain_error or next(iter(self._comm_domain_alloc_errors.values()), None)
-            if error is not None:
-                raise RuntimeError("communication domain admission stopped after backend failure") from error
+        self._check_domain_allocation_admission()
         self._ensure_comm_base()
 
         with self._alloc_id_lock:
@@ -12359,22 +12539,26 @@ class Worker:
                             buffers=named_buffers,
                         )
                     handle.contexts = contexts
+                except _DomainAdmissionStopped:
+                    dispatch_started = False
+                    raise
                 finally:
-                    if any(_domain_reply_ownership(reply_shms[w]) == 0 for w in workers):
-                        with self._alloc_id_lock:
-                            if self._comm_domain_error is None:
-                                self._comm_domain_error = RuntimeError("allocation ownership reply is unconfirmed")
-                    committed = tuple(w for w in workers if _domain_reply_committed(reply_shms.get(w)))
-                    handle.workers = committed
-                    if not committed:
-                        if all(_domain_reply_ownership(reply_shms[w]) == _DOMAIN_REPLY_REJECTED for w in workers):
+                    if dispatch_started:
+                        if any(_domain_reply_ownership(reply_shms[w]) == 0 for w in workers):
                             with self._alloc_id_lock:
-                                self._comm_domain_alloc_errors.pop(allocation_id, None)
-                        if self._live_domains.get(name) is handle:
-                            self._live_domains.pop(name)
-                        if resources.live_domains.get(name) is handle:
-                            resources.live_domains.pop(name)
-                        resources.requires_ordered_cleanup = previous_ordered_cleanup
+                                if self._comm_domain_error is None:
+                                    self._comm_domain_error = RuntimeError("allocation ownership reply is unconfirmed")
+                        committed = tuple(w for w in workers if _domain_reply_committed(reply_shms.get(w)))
+                        handle.workers = committed
+                        if not committed:
+                            if all(_domain_reply_ownership(reply_shms[w]) == _DOMAIN_REPLY_REJECTED for w in workers):
+                                with self._alloc_id_lock:
+                                    self._comm_domain_alloc_errors.pop(allocation_id, None)
+                            if self._live_domains.get(name) is handle:
+                                self._live_domains.pop(name)
+                            if resources.live_domains.get(name) is handle:
+                                resources.live_domains.pop(name)
+                            resources.requires_ordered_cleanup = previous_ordered_cleanup
             except BaseException:  # noqa: BLE001
                 if handle is not None and not dispatch_started:
                     if self._live_domains.get(name) is handle:
@@ -12419,8 +12603,8 @@ class Worker:
         memory through execution; the queue is drained by
         ``_execute_pending_domain_releases`` once the owning run's fence fires.
 
-        ``resources`` belongs to the latest accepted use. A retired run has
-        no remaining device use, so its release executes synchronously.
+        ``resources`` belongs to the latest accepted use. After it retires,
+        reclamation still waits for any earlier consumer with an outstanding fence.
         """
         if self._worker is None:
             return
@@ -12441,11 +12625,8 @@ class Worker:
                 if self._live_domains.get(handle.name) is handle:
                     self._live_domains.pop(handle.name)
                 return
-        # Deferral exists so tasks that captured this domain still see live
-        # memory; the owning run's fence has passed, so there is nothing left
-        # to defer behind. Keep both live registries as the durable owner while
-        # the backend call runs; exact-once free removes the global entry only
-        # after it commits, and the run entry is retired below.
+        # An earlier consumer can still own the storage after this run retires.
+        # Its retained-use record keeps the handle reachable after name removal.
         try:
             self._free_domain_after_fence(handle)
         except BaseException:
@@ -12465,20 +12646,41 @@ class Worker:
         retirement and frees itself.
         """
         with resources.domain_lock:
+            resources.domains_fenced = True
             resources.retired = True
             stragglers = list(resources.pending_release_domains)
             global_stragglers = list(resources.pending_release_global_domains)
             resources.live_global_domains.clear()
             resources.live_domains.clear()
-        self._drain_pending_domain_snapshot(resources, stragglers)
-        self._drain_pending_global_domain_snapshot(resources, global_stragglers)
+
+        def retire_use(handle: CommDomainHandle) -> None:
+            try:
+                if handle.released:
+                    self._free_domain_after_fence(handle)
+            except BaseException:
+                self._defer_domain_retirement(handle)
+                raise
+            finally:
+                with handle._run_use_lock:
+                    handle._run_uses.pop(id(resources), None)
+                resources.retained_domain_uses.pop(handle.allocation_id, None)
+
+        _raise_first(
+            lambda drain: drain(),
+            (
+                lambda: self._drain_pending_domain_snapshot(resources, stragglers),
+                lambda: self._drain_pending_global_domain_snapshot(resources, global_stragglers),
+                lambda: _raise_first(retire_use, list(resources.retained_domain_uses.values())),
+            ),
+        )
 
     def _drain_pending_domain_snapshot(self, resources: _RunResources, pending: list[CommDomainHandle]) -> None:
         """Free a snapshot while each source-queue claim stays durable."""
 
         def _release(handle: CommDomainHandle) -> None:
             try:
-                self._free_domain_after_fence(handle)
+                if self._free_domain_after_fence(handle) is False:
+                    return
             except BaseException:
                 self._defer_domain_retirement(handle)
                 raise
@@ -12515,7 +12717,7 @@ class Worker:
         _raise_first(_release, pending)
 
     def _defer_domain_retirement(self, handle: CommDomainHandle) -> None:
-        local = self.level == 3
+        local = not handle._global
         allocation_id = handle.allocation_id if local else handle.domain_id
         results = self._domain_free_results if local else self._global_domain_free_results
 
@@ -12537,7 +12739,7 @@ class Worker:
             if table.get(handle.name) is handle:
                 table.pop(handle.name)
 
-    def _free_domain_after_fence(self, handle: CommDomainHandle) -> None:
+    def _free_domain_after_fence(self, handle: CommDomainHandle) -> bool:
         """Back-end free for a handle whose owning run has retired.
 
         Tolerates a handle the end-of-run sweep already freed: the sweep works
@@ -12550,23 +12752,39 @@ class Worker:
         state nobody can describe.
         """
         if handle.freed:
-            return
+            return True
         seal_host_mappings(handle._host_mappings)
         try:
-            results = self._domain_free_results if self.level == 3 else self._global_domain_free_results
-            key = handle.allocation_id if self.level == 3 else handle.domain_id
-            if self._worker is None and results.get(key, False) is not None:
-                raise RuntimeError(f"domain {handle.name!r}: window reclamation is unconfirmed")
             allocation_id = (
-                handle.allocation_id if self.level == 3 else self._global_domain_provenance_id(handle.domain_id)
+                self._global_domain_provenance_id(handle.domain_id) if handle._global else handle.allocation_id
             )
             self._drop_domain_allocs(allocation_id)
-            release = self._release_domain_now if self.level == 3 else self._release_global_domain_now
+        except BaseException:
+            self._defer_domain_retirement(handle)
+            raise
+        with handle._run_use_lock:
+            if any(not use.domains_fenced for use in handle._run_uses.values()):
+                return False
+        # Release has revoked new use. Backend reclamation takes provenance
+        # locks, so it cannot run while holding the per-domain use lock.
+        return self._free_domain_without_active_uses(handle)
+
+    def _free_domain_without_active_uses(self, handle: CommDomainHandle) -> bool:
+        if handle.freed:
+            return True
+        try:
+            local = not handle._global
+            results = self._domain_free_results if local else self._global_domain_free_results
+            key = handle.allocation_id if local else handle.domain_id
+            if self._worker is None and results.get(key, False) is not None:
+                raise RuntimeError(f"domain {handle.name!r}: window reclamation is unconfirmed")
+            release = self._release_domain_now if local else self._release_global_domain_now
             release(handle)
         except BaseException:
             self._defer_domain_retirement(handle)
             raise
         handle._freed = True  # noqa: SLF001 -- runtime owns this transition
+        return True
 
     def _execute_pending_domain_releases(self, resources: _RunResources) -> None:
         """Drive CTRL_RELEASE_DOMAIN for every queued handle.  Must run
@@ -12729,20 +12947,25 @@ class Worker:
             except BaseException as e:  # noqa: BLE001
                 errors[chip_idx] = e
 
-        _start_and_join_threads(workers, dispatch, name_prefix=f"{op}_domain_chip_")
-
-        if errors:
-            first = next(iter(errors.items()))
-            error = RuntimeError(
-                f"{op}_domain(allocation_id={allocation_id}) failed on "
-                f"{len(errors)}/{len(workers)} chips; first error chip={first[0]}: {first[1]}"
-            )
-            with self._alloc_id_lock:
-                if op == "alloc":
-                    self._comm_domain_alloc_errors[allocation_id] = error
-                elif self._comm_domain_error is None:
-                    self._comm_domain_error = error
-            raise error
+        with self._domain_control_mu:
+            if op == "alloc":
+                self._check_domain_allocation_admission()
+            try:
+                _start_and_join_threads(workers, dispatch, name_prefix=f"{op}_domain_chip_")
+                if errors:
+                    first = next(iter(errors.items()))
+                    raise RuntimeError(
+                        f"{op}_domain(allocation_id={allocation_id}) failed on "
+                        f"{len(errors)}/{len(workers)} chips; first error chip={first[0]}: {first[1]}"
+                    )
+            except BaseException as error:
+                # Publish the result before the next collective can pass admission.
+                with self._alloc_id_lock:
+                    if op == "alloc":
+                        self._comm_domain_alloc_errors[allocation_id] = error
+                    elif self._comm_domain_error is None:
+                        self._comm_domain_error = error
+                raise
 
     @staticmethod
     def _global_domain_command_identity(command: GlobalDomainCommand) -> tuple[Any, ...]:
@@ -12765,7 +12988,9 @@ class Worker:
         receiver_nodes: tuple[int, ...],
         window_size: int,
     ) -> tuple[GlobalDomainAttachment, ...]:
-        """Resolve one host-consumer row for every receiving L3 node.
+        """Resolve Host attachment rows for L4+ coordination.
+
+        A standalone L3 uses the device descriptor table and returns no Host rows.
 
         The endpoint planner remains the authority for adapter selection.  A
         relation that the current planner cannot serve is retained as a
@@ -12775,6 +13000,10 @@ class Worker:
         changing rank membership or row cardinality.
         """
 
+        if self.level == 3:
+            # Device peer imports come from the descriptor table. This path
+            # grants no additional Host consumer mapping or copy adapter.
+            return ()
         registry = self._get_endpoint_registry()
         resolver = BackendResolver(registry, self._get_region_access_service())
         root_path = _format_worker_path(int(self.level))
@@ -12830,7 +13059,7 @@ class Worker:
 
     @staticmethod
     def _global_domain_provenance_id(domain_id: int) -> int:
-        # Local CommDomain allocation ids are positive. Keep remote Global
+        # Local CommDomain allocation ids are nonnegative. Keep remote Global
         # CommDomains in a disjoint namespace while reusing the same exact-pointer
         # provenance table that protects child-memory task submissions.
         return -int(domain_id)
@@ -12841,7 +13070,7 @@ class Worker:
         members = tuple(member for member in command.members if member.node_worker_id == node_worker_id)
         if not members:
             raise ValueError(f"Global CommDomain has no members on node worker {node_worker_id}")
-        local_count = len(self._config.get("device_ids", []))
+        local_count = 1 if self.level == 2 else len(self._config.get("device_ids", []))
         for member in members:
             if member.local_worker_id < 0 or member.local_worker_id >= local_count:
                 raise ValueError(
@@ -12849,11 +13078,39 @@ class Worker:
                 )
         return members
 
+    def _global_chip_control(self, worker_id: int, control: int, payload: bytearray) -> bytes:
+        if self.level != 2:
+            if self._worker is None:
+                raise RuntimeError("Global CommDomain requires a ready chip control tree")
+            return bytes(
+                self._worker.control_payload(
+                    WorkerType.NEXT_LEVEL, worker_id, control, payload, self._py_control_timeout_s
+                )
+            )
+        if worker_id != 0 or self._chip_worker is None:
+            raise RuntimeError("Global CommDomain L2 control requires its single local chip")
+        cw, store = self._chip_worker, self._chip_global_domain_store
+        if control == CTRL_GLOBAL_DOMAIN_PREPARE:
+            _handle_ctrl_global_domain_prepare(cw, payload, store, direct=True)
+        elif control == CTRL_GLOBAL_DOMAIN_IMPORT:
+            _handle_ctrl_global_domain_import(cw, payload, store, direct=True)
+        elif control in (CTRL_GLOBAL_DOMAIN_UNMAP, CTRL_GLOBAL_DOMAIN_RELEASE):
+            _handle_ctrl_global_domain_release(
+                cw, payload, store, direct=True, unmap_only=control == CTRL_GLOBAL_DOMAIN_UNMAP
+            )
+        elif control in (CTRL_GLOBAL_DOMAIN_COPY_TO, CTRL_GLOBAL_DOMAIN_COPY_FROM):
+            _handle_ctrl_global_domain_copy(
+                cw, payload, store, direct=True, copy_to_device=control == CTRL_GLOBAL_DOMAIN_COPY_TO
+            )
+        else:
+            raise ValueError("unknown Global CommDomain chip control")
+        return bytes(payload)
+
     def _prepare_global_domain_node(
         self, command: GlobalDomainCommand, node_worker_id: int
     ) -> tuple[GlobalDomainDescriptor, ...]:
-        if self.level != 3 or self._worker is None:
-            raise RuntimeError("Global CommDomain node prepare requires a ready L3 Worker")
+        if self.level not in (2, 3) or (self._worker is None and self._chip_worker is None):
+            raise RuntimeError("Global CommDomain node prepare requires a ready L2 or L3 Worker")
         # PREPARE_EXPORT is where the row is stored for IMPORT and COMMIT to reuse, so a table this
         # node has no row in is rejected here rather than at the first phase that reads one.
         _ = command.attachments_for_node(node_worker_id)
@@ -12861,6 +13118,8 @@ class Worker:
         if prior is not None:
             if self._global_domain_command_identity(prior.command) != self._global_domain_command_identity(command):
                 raise RuntimeError("Global CommDomain prepare conflicts with a live domain")
+            if prior.phase is GlobalDomainPhase.ABORT:
+                raise RuntimeError("Global CommDomain prepare cannot revive an aborted transaction")
             return tuple(prior.descriptors[rank] for rank in sorted(prior.descriptors))
 
         state = _GlobalNodeDomainState(command=command)
@@ -12884,12 +13143,10 @@ class Worker:
                 )
                 state.prepared_domain_ranks.add(member.domain_rank)
                 reply = bytes(
-                    self._worker.control_payload(
-                        WorkerType.NEXT_LEVEL,
+                    self._global_chip_control(
                         member.local_worker_id,
                         CTRL_GLOBAL_DOMAIN_PREPARE,
                         payload,
-                        self._py_control_timeout_s,
                     )
                 )
                 fields = LOCAL_PREPARE_REPLY.unpack_from(reply, 0)
@@ -12906,15 +13163,13 @@ class Worker:
                 state.mapping_sizes[member.local_worker_id] = int(mapping_size)
             return tuple(state.descriptors[rank] for rank in sorted(state.descriptors))
         except BaseException:
-            self._release_global_domain_node(
-                GlobalDomainReleaseCommand(command.domain_id, command.generation),
-                suppress_errors=True,
-            )
+            # Keep the partial transaction for the coordinator's rollback.
+            state.phase = GlobalDomainPhase.ABORT
             raise
 
     def _import_global_domain_node(self, command: GlobalDomainCommand, node_worker_id: int) -> None:
-        if self.level != 3 or self._worker is None:
-            raise RuntimeError("Global CommDomain node import requires a ready L3 Worker")
+        if self.level not in (2, 3) or (self._worker is None and self._chip_worker is None):
+            raise RuntimeError("Global CommDomain node import requires a ready L2 or L3 Worker")
         state = self._global_node_domains.get(command.domain_id)
         if state is None or state.command.generation != command.generation:
             raise RuntimeError("Global CommDomain import requires a matching prepared domain")
@@ -12956,12 +13211,10 @@ class Worker:
                 )
                 payload[LOCAL_IMPORT_REQUEST.size : request_size] = descriptor_bytes
                 reply = bytes(
-                    self._worker.control_payload(
-                        WorkerType.NEXT_LEVEL,
+                    self._global_chip_control(
                         member.local_worker_id,
                         CTRL_GLOBAL_DOMAIN_IMPORT,
                         payload,
-                        self._py_control_timeout_s,
                     )
                 )
                 fields = LOCAL_IMPORT_REPLY.unpack_from(reply, 0)
@@ -13013,13 +13266,9 @@ class Worker:
                 attachments=node_attachments,
             )
         except BaseException:
-            # A node may have imported one local rank before a later local rank
-            # fails. Roll that partial node back here; the L4 ABORT fanout is an
-            # idempotent second safety net, not the only cleanup owner.
-            self._release_global_domain_node(
-                GlobalDomainReleaseCommand(command.domain_id, command.generation),
-                suppress_errors=True,
-            )
+            # Other nodes may already read this node's exported owner window.
+            # Retain it until the coordinator confirms every importer unmapped.
+            state.phase = GlobalDomainPhase.ABORT
             raise
 
     def _commit_global_domain_node(self, command: GlobalDomainCommand) -> tuple[Buffer, ...]:
@@ -13059,13 +13308,19 @@ class Worker:
         return tuple(backings)
 
     def _release_global_domain_node(
-        self, command: GlobalDomainReleaseCommand, *, suppress_errors: bool = False
+        self, command: GlobalDomainReleaseCommand, *, suppress_errors: bool = False, unmap_only: bool = False
     ) -> None:
         state = self._global_node_domains.get(command.domain_id)
         if state is None:
             return
         if state.command.generation != command.generation:
             raise RuntimeError("Global CommDomain release generation mismatch")
+        if self.level == 2:
+            with self._hierarchical_start_cv:
+                if self._accepted_run_handles or self._abandoned_run_handles:
+                    if not suppress_errors:
+                        raise RuntimeError("Global CommDomain tasks have not confirmed quiescence")
+                    return
         # Invalidate the public view before the first destructive child call.
         # If fanout later fails, callers can no longer retrieve or use pointers
         # into windows that may already have been released on some local ranks.
@@ -13075,7 +13330,7 @@ class Worker:
         if state.view is not None:
             state.view._committed = False  # noqa: SLF001 -- node session owns the transaction
         self._drop_domain_allocs(self._global_domain_provenance_id(command.domain_id))
-        if self._worker is None:
+        if self._worker is None and self._chip_worker is None:
             return
         errors: list[BaseException] = []
         local_members = tuple(
@@ -13092,16 +13347,14 @@ class Worker:
                 command.generation,
             )
             try:
-                self._worker.control_payload(
-                    WorkerType.NEXT_LEVEL,
+                self._global_chip_control(
                     member.local_worker_id,
-                    CTRL_GLOBAL_DOMAIN_RELEASE,
+                    CTRL_GLOBAL_DOMAIN_UNMAP if unmap_only else CTRL_GLOBAL_DOMAIN_RELEASE,
                     payload,
-                    self._py_control_timeout_s,
                 )
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
-        if not errors:
+        if not errors and not unmap_only:
             if state.borrowed_handle is not None:
                 state.borrowed_handle._freed = True
             self._global_node_domains.pop(command.domain_id, None)
@@ -13109,20 +13362,16 @@ class Worker:
             raise RuntimeError(f"Global CommDomain node release failed: {errors[0]}") from errors[0]
 
     def _release_all_global_domain_nodes(self) -> None:
-        for state in list(self._global_node_domains.values())[::-1]:
-            try:
-                self._release_global_domain_node(
-                    GlobalDomainReleaseCommand(state.command.domain_id, state.command.generation)
-                )
-            except Exception as exc:  # noqa: BLE001
-                # A node release that fails during teardown leaves device state
-                # nothing else tracks; the same boundary as the ABORT fan-out
-                # applies.
-                self._record_unreclaimable(
-                    f"Global CommDomain node release failed for domain_id={state.command.domain_id}; "
-                    "backend windows may remain mapped",
-                    exc,
-                )
+        first_error = None
+        for domain_id in tuple(self._global_node_domains):
+            error = self._record_unreclaimable(
+                f"Global CommDomain {domain_id} still requires coordinated unmap/release",
+                RuntimeError("peer unmap acknowledgements are unavailable during local teardown"),
+            )
+            if first_error is None:
+                first_error = error
+        if first_error is not None:
+            raise first_error
 
     def _get_global_domain(self, domain_id: int) -> GlobalCommDomainView:
         state = self._global_node_domains.get(int(domain_id))
@@ -13159,14 +13408,11 @@ class Worker:
         )
         if copy_to_device:
             payload[LOCAL_COPY_REQUEST.size : request_size] = command.data
-        assert self._worker is not None
         reply = bytes(
-            self._worker.control_payload(
-                WorkerType.NEXT_LEVEL,
+            self._global_chip_control(
                 member.local_worker_id,
                 CTRL_GLOBAL_DOMAIN_COPY_TO if copy_to_device else CTRL_GLOBAL_DOMAIN_COPY_FROM,
                 payload,
-                self._py_control_timeout_s,
             )
         )
         magic, version, domain_id, generation, nbytes = LOCAL_COPY_REPLY.unpack_from(reply, 0)
@@ -13232,6 +13478,14 @@ class Worker:
                     int(worker_id), int(control_name), bytes(payload), group_target=bool(group)
                 )
             )
+        if self.level == 3 and worker_id == self._local_domain_node_id():
+            return _run_local_global_domain_control(
+                self,
+                self._resolved_global_nodes()[worker_id],
+                self._local_global_comm_inits,
+                control_name,
+                payload,
+            )
         if worker_id in self._next_level_worker_ids:
             return self._local_global_domain_control(worker_id, control_name, payload)
         raise ValueError(f"Global CommDomain worker {worker_id} is not a registered L3 worker")
@@ -13292,9 +13546,15 @@ class Worker:
                     raise RuntimeError("Global CommDomain commit returned conflicting Buffer references")
                 identities.add(descriptor.identity)
                 locators.add((reference_id, generation))
-                result[member.domain_rank][spec.name] = buffer_reference(
-                    descriptor, owner_worker_id=node, remote_ref=(reference_id, generation) if remote else None
-                )
+                if self.level == 3 and not remote:
+                    backing = self._child_alloc.get(descriptor.identity)
+                    if backing is None or buffer_reference(backing).to_descriptor() != descriptor:
+                        raise RuntimeError("local Global CommDomain commit lost its registered backing")
+                    result[member.domain_rank][spec.name] = replace(backing)
+                else:
+                    result[member.domain_rank][spec.name] = buffer_reference(
+                        descriptor, owner_worker_id=node, remote_ref=(reference_id, generation) if remote else None
+                    )
         return result
 
     def _allocate_global_domain(  # noqa: PLR0912 -- transaction validation and prepare/import/commit rollback stay ordered
@@ -13308,8 +13568,8 @@ class Worker:
     ) -> GlobalCommDomainHandle:
         from .remote_l3_protocol import ControlName  # noqa: PLC0415
 
-        if self.level < 4 or self._worker is None:
-            raise RuntimeError("allocate_global_domain requires a ready L4+ Worker")
+        if self.level < 3 or self._worker is None:
+            raise RuntimeError("allocate_global_domain requires a ready L3+ Worker")
         resources = self._building_run_resources
         if resources is None:
             raise RuntimeError("allocate_global_domain is only valid while a run's graph is being built")
@@ -13530,55 +13790,15 @@ class Worker:
             if handle is not None and self._live_global_domains.get(name) is handle:
                 raise  # The published owner is reclaimed by _comm_domain.
             self._drop_domain_allocs(self._global_domain_provenance_id(domain_id))
-            abort_command = GlobalDomainCommand(
-                phase=GlobalDomainPhase.ABORT,
-                domain_id=domain_id,
-                generation=generation,
-                name=name,
-                profile=profile,
-                window_size=int(window_size),
-                members=domain_members_tuple,
-                buffers=global_buffers,
-                owner_instance_id=base_command.owner_instance_id,
-                retain_after_run=base_command.retain_after_run,
-            )
-            if mpi_group is not None and prepared_nodes:
-                try:
-                    self._mpi_group_control(
-                        mpi_group,
-                        ControlName.ALLOC_DOMAIN,
-                        encode_domain_command(abort_command),
-                    )
-                except BaseException as abort_error:  # noqa: BLE001
-                    # The domain is not registered on this path, so no run fence
-                    # and no close() sweep can reach whatever the failed ABORT
-                    # leaves mapped. Refusing further work is the only boundary
-                    # that keeps a later run from being admitted as if the
-                    # teardown had succeeded.
-                    self._record_unreclaimable(
-                        f"Global CommDomain {name!r} ABORT cleanup failed for MPI group "
-                        f"{mpi_group.group_id!r}; backend windows may remain mapped",
-                        abort_error,
-                    )
-            else:
-                for node_worker_id in prepared_nodes:
-                    try:
-                        self._global_domain_control(
-                            node_worker_id,
-                            ControlName.ALLOC_DOMAIN,
-                            encode_domain_command(abort_command),
-                        )
-                    except BaseException as abort_error:  # noqa: BLE001
-                        # The domain is not registered on this path, so no run fence
-                        # and no close() sweep can reach whatever the failed ABORT
-                        # leaves mapped. Refusing further work is the only boundary
-                        # that keeps a later run from being admitted as if the
-                        # teardown had succeeded.
-                        self._record_unreclaimable(
-                            f"Global CommDomain {name!r} ABORT cleanup failed for node worker "
-                            f"{node_worker_id}; backend windows may remain mapped",
-                            abort_error,
-                        )
+            try:
+                self._reclaim_global_domain_nodes(
+                    GlobalDomainReleaseCommand(domain_id, generation), tuple(prepared_nodes), mpi_group
+                )
+            except BaseException as abort_error:  # noqa: BLE001
+                self._record_unreclaimable(
+                    f"Global CommDomain {name!r} rollback failed; owner windows must remain reserved",
+                    abort_error,
+                )
             raise
 
         resources.live_global_domains[name] = handle
@@ -13641,27 +13861,36 @@ class Worker:
                 raise RuntimeError("Global CommDomain release did not publish an outcome")
 
     def _release_global_domain_claimed(self, handle: GlobalCommDomainHandle) -> None:
-        from .remote_l3_protocol import ControlName  # noqa: PLC0415
-
-        command = encode_release_command(GlobalDomainReleaseCommand(handle.domain_id, handle.generation))
-        errors: list[BaseException] = []
         involved_nodes = tuple(dict.fromkeys(member.node_worker_id for member in handle.members))
-        mpi_group = self._mpi_group_for_involved_nodes(involved_nodes)
-        if mpi_group is not None:
-            try:
-                self._mpi_group_control(mpi_group, ControlName.RELEASE_DOMAIN, command)
-            except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
-        else:
-            for node_worker_id in involved_nodes:
-                try:
-                    self._global_domain_control(node_worker_id, ControlName.RELEASE_DOMAIN, command)
-                except BaseException as exc:  # noqa: BLE001
-                    errors.append(exc)
-        if errors:
-            raise RuntimeError(f"Global CommDomain release failed: {errors[0]}") from errors[0]
+        self._reclaim_global_domain_nodes(
+            GlobalDomainReleaseCommand(handle.domain_id, handle.generation),
+            involved_nodes,
+            self._mpi_group_for_involved_nodes(involved_nodes),
+        )
         if self._live_global_domains.get(handle.name) is handle:
             self._live_global_domains.pop(handle.name)
+
+    def _reclaim_global_domain_nodes(self, release_command, involved_nodes, mpi_group) -> None:
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        if not involved_nodes:
+            return
+        command = encode_release_command(release_command)
+        for control_name in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN):
+            errors: list[BaseException] = []
+            if mpi_group is not None:
+                try:
+                    self._mpi_group_control(mpi_group, control_name, command)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+            else:
+                for node_worker_id in involved_nodes:
+                    try:
+                        self._global_domain_control(node_worker_id, control_name, command)
+                    except BaseException as exc:  # noqa: BLE001
+                        errors.append(exc)
+            if errors:
+                raise RuntimeError(f"Global CommDomain {control_name.name} failed: {errors[0]}") from errors[0]
 
     def _execute_pending_global_domain_releases(self, resources: _RunResources) -> None:
         with resources.domain_lock:
@@ -13767,6 +13996,8 @@ class Worker:
                 self._defer_domain_retirement(handle)
                 if resources is not None:
                     raise
+            if self._live_domains.get(handle.name) is handle:
+                self._live_domains.pop(handle.name)
             if live_domains.get(handle.name) is handle:
                 live_domains.pop(handle.name)
 
@@ -14064,6 +14295,7 @@ class Worker:
                 f"Worker.{api}: {identity} is not a live device allocation on this worker "
                 f"(never allocated here, already freed, or its domain was released)"
             )
+        self._use_domains_for_identities({identity}, provenance_locked=True)
         if isinstance(handle.shm, HostBufferMapping) and capability in (
             BufferCapability.COPY_TO,
             BufferCapability.COPY_FROM,
@@ -14122,6 +14354,56 @@ class Worker:
             for index in range(args.tensor_count())
         )
 
+    def _resolve_domain_context_scalar(self, binding, node_worker_id: int) -> int:
+        state = self._global_node_domains.get(binding.domain_id)
+        if (
+            self.level != 2
+            or state is None
+            or state.phase is not GlobalDomainPhase.COMMIT
+            or state.command.generation != binding.generation
+            or state.command.owner_instance_id != binding.owner_instance_id
+            or not 0 <= binding.domain_rank < len(state.command.members)
+        ):
+            raise ValueError("domain context has no committed grant on this L2 session")
+        member = state.command.members[binding.domain_rank]
+        context = state.contexts.get(0)
+        if (
+            member.node_worker_id != node_worker_id
+            or member.local_worker_id != 0
+            or context is None
+            or context.domain_rank != binding.domain_rank
+            or not context.device_ctx
+        ):
+            raise ValueError("domain context rank does not belong to this L2 session")
+        return context.device_ctx
+
+    def _bind_domain_contexts(self, args, sidecar, target_worker_id: int):
+        if sidecar is None or not sidecar.domain_contexts:
+            return args, sidecar
+        if self.level != 3 or target_worker_id < 0:
+            raise ValueError("domain context arguments require an explicit L3-to-L2 target")
+        scalars = [args.scalar(index) for index in range(args.scalar_count())]
+        remote = self._is_remote_chip(target_worker_id)
+        indices = set()
+        for binding in sidecar.domain_contexts:
+            domain = binding.domain
+            if self.live_domains.get(domain.name) is not domain or domain.ref != CommDomainRef(
+                binding.owner_instance_id, binding.domain_id, binding.generation
+            ):
+                raise ValueError("domain context refers to a stale or foreign domain")
+            if binding.scalar_index in indices or not 0 <= binding.scalar_index < len(scalars):
+                raise ValueError("domain context scalar index is invalid")
+            if domain.workers[binding.domain_rank] != target_worker_id:
+                raise ValueError("domain context rank does not match the task's target chip")
+            indices.add(binding.scalar_index)
+            self._use_domain(domain)
+            scalars[binding.scalar_index] = 0 if remote else domain.local_context(binding.domain_rank).device_ctx
+        bound_args = args._with_scalar_values(scalars)
+        bound_sidecar = replace(sidecar, domain_contexts=sidecar.domain_contexts if remote else ())
+        if not remote and not bound_sidecar.inline_payload and not any(bound_sidecar.tensors):
+            bound_sidecar = None
+        return bound_args, bound_sidecar
+
     def _prepare_buffer_references(self, args, sidecar, target_worker_id: int):
         """Authorize registered address-free references under the provenance lock."""
         refs = list(sidecar.tensors) if sidecar is not None else [None] * args.tensor_count()
@@ -14164,14 +14446,14 @@ class Worker:
                     nbytes=bound.nbytes - tensor.byte_offset,
                 ),
             )
-        return _RemoteTaskArgsSidecar(tuple(refs), sidecar.inline_payload) if sidecar is not None else None
+        return replace(sidecar, tensors=tuple(refs)) if sidecar is not None else None
 
     @staticmethod
     def _identities_in_args(args: Any) -> set[CanonicalIdentity]:
         """Every tensor arg's identity in ``args``."""
         return set(args.identities())
 
-    def _record_touched_identities(self, args: Any) -> None:
+    def _record_touched_identities(self, args: Any, *, provenance_locked: bool = False) -> None:
         """Add every tensor arg's identity in ``args`` to the current run's touched set.
 
         A no-op when no run is being built (``_building_run_resources is None``) — tracking is
@@ -14192,7 +14474,26 @@ class Worker:
         resources = self._building_run_resources
         if resources is None:
             return
-        resources.touched_identities.update(self._identities_in_args(args))
+        identities = self._identities_in_args(args)
+        self._use_domains_for_identities(identities, provenance_locked=provenance_locked)
+        resources.touched_identities.update(identities)
+
+    def _use_domains_for_identities(
+        self, identities: set[CanonicalIdentity], *, provenance_locked: bool = False
+    ) -> None:
+        # Dispatch and copy authorization already hold the non-reentrant provenance lock.
+        with contextlib.nullcontext() if provenance_locked else self._child_prov_lock:
+            used = {
+                allocation_id
+                for allocation_id, members in self._domain_members.items()
+                if not members.isdisjoint(identities)
+            }
+        for handle in (*self._live_domains.values(), *self._live_global_domains.values()):
+            allocation_id = (
+                self._global_domain_provenance_id(handle.domain_id) if handle._global else handle.allocation_id
+            )
+            if allocation_id in used:
+                self._use_domain(handle)
 
     def _child_prov_check_dispatch_locked(self, args: Any, target_worker_id: int, *, api: str) -> None:
         """Validate device args against the worker they are dispatched to.
@@ -14266,6 +14567,34 @@ class Worker:
         if worker_id < 0 or worker_id >= len(self._chip_shms):
             raise IndexError(f"worker_id {worker_id} out of range (have {len(self._chip_shms)} chips)")
 
+    def device_memory(self, *, worker_id: int | None = None) -> DynamicDeviceMemory | FixedDeviceMemory:
+        """Select the memory operations supported by an initialized chip.
+
+        An L2 Worker owns chip 0. An L3 Worker requires the logical child rank
+        in its device list, independently of the child's physical device ID.
+        """
+        with self._operation_lease("device_memory"):
+            if self.level not in (2, 3):
+                raise NotImplementedError("device_memory requires an L2 or L3 chip owner")
+            if worker_id is None:
+                if self.level == 3:
+                    raise TypeError("L3 device_memory requires an explicit worker_id")
+                worker_id = 0
+            if isinstance(worker_id, bool):
+                raise TypeError("worker_id must be an integer chip rank")
+            rank = operator.index(worker_id)
+            self._check_device_memory_rank(rank)
+            if self._has_fixed_memory_windows(rank):
+                return FixedDeviceMemory(self, rank)
+            return DynamicDeviceMemory(self, rank)
+
+    def _check_device_memory_rank(self, worker_id: int) -> None:
+        if self.level == 2:
+            if worker_id != 0:
+                raise IndexError("L2 has only chip worker 0")
+        else:
+            self._check_chip_worker_id(worker_id)
+
     def _has_fixed_memory_windows(self, worker_id: int) -> bool:
         if self.level == 2:
             return getattr(self._chip_worker, "has_fixed_memory_windows", False) is True
@@ -14292,15 +14621,7 @@ class Worker:
             raise RuntimeError(f"unknown fixed memory window query status {status}")
         return base, nbytes
 
-    def get_base_addr(
-        self, memory: str | None = None, *, coreid: int | None = None, worker_id: int = 0
-    ) -> FixedMemoryAddress:
-        """Return the start of an initialized WSE memory window.
-
-        Specify a Core ID for local application SRAM or `memory="global"` for
-        configured global memory. At L3, `worker_id` selects the chip. Adding
-        a byte offset produces an address usable with copy_to, copy_from and tensor().
-        """
+    def _get_fixed_memory_address(self, worker_id: int, memory: str | None, coreid: int | None) -> FixedMemoryAddress:
         if memory is None:
             memory = "local" if coreid is not None else "global"
         if memory == "local" and coreid is not None:
@@ -14312,14 +14633,11 @@ class Worker:
         else:
             raise ValueError('specify memory="local" with coreid, or memory="global" without coreid')
         worker_id = operator.index(worker_id)
-        with self._operation_lease("get_base_addr"), self._device_control_admission("get_base_addr"):
-            if self.level == 2:
-                if worker_id != 0:
-                    raise IndexError("L2 has only chip worker 0")
-            elif self.level == 3:
-                self._check_chip_worker_id(worker_id)
-            else:
+        api = "device_memory().get_base_addr"
+        with self._operation_lease(api), self._device_control_admission(api):
+            if self.level not in (2, 3):
                 raise NotImplementedError("get_base_addr requires an L2 or L3 chip owner")
+            self._check_device_memory_rank(worker_id)
             if not self._has_fixed_memory_windows(worker_id):
                 raise NotImplementedError("chip runtime does not expose fixed memory windows")
             with self._child_prov_worker_lock(worker_id):
@@ -14329,7 +14647,7 @@ class Worker:
                 if window is None:
                     base, nbytes = self._query_fixed_memory_window(worker_id, core)
                     if not base or not nbytes:
-                        raise ValueError(f"WSE {memory} memory window is unavailable")
+                        raise ValueError(f"{memory} memory window is unavailable")
                     identity = self._burn_buffer_identity()
                     window = wrap_vmm_window(
                         base,
@@ -14345,86 +14663,37 @@ class Worker:
                         self._fixed_windows[key] = window
         return FixedMemoryAddress(window)
 
-    def malloc(self, size: int, *, exportable: bool = False) -> Buffer:
-        """Allocate device memory on this L2 worker's own chip; returns a DEVICE_MALLOC ``Buffer``.
-
-        Name a task arg with ``handle.tensor(shapes, dtype)`` and release with ``worker.free(handle)``. L3+
-        allocates child device memory with ``alloc_child_tensor(worker_id, ...)`` instead — a Worker is
-        the only allocator, the Orchestrator never allocates.
-
-        exportable=True opts into onboard VMM storage. Its source allocation remains owned here;
-        every external consumer lease must retire before free() or close().
-        """
-        if self.level != 2:
-            raise TypeError("worker.malloc is L2-only; at L3+ use worker.alloc_child_tensor(worker_id, ...)")
-        with self._operation_lease("malloc"):
-            if self._has_fixed_memory_windows(0):
-                raise NotImplementedError("WSE uses fixed memory windows; use get_base_addr instead of malloc")
-            assert self._chip_worker is not None
-            # Burned before native malloc. A failed malloc leaves that id unused.
+    def _malloc_device_buffer(self, worker_id: int, nbytes: int, *, exportable: bool) -> Buffer:
+        if isinstance(nbytes, bool):
+            raise TypeError("nbytes must be an integer byte count")
+        nbytes = operator.index(nbytes)
+        if nbytes < 0:
+            raise ValueError("nbytes must be nonnegative")
+        if nbytes > _MAX_DEVICE_BYTES:
+            raise OverflowError("nbytes exceeds the device allocation byte-count range")
+        api = "device_memory().malloc"
+        with self._operation_lease(api), self._device_control_admission(api):
+            self._check_device_memory_rank(worker_id)
+            if self._has_fixed_memory_windows(worker_id):
+                raise NotImplementedError("chip uses fixed memory windows; use the selected memory's get_base_addr()")
             identity = self._burn_buffer_identity()
-            # L2 is a single chip; worker_id is meaningless there, so the provenance is keyed
-            # on the canonical worker 0.
-            with self._child_prov_lock:
-                ptr = (
-                    self._allocate_exportable(identity, int(size), 0)
-                    if exportable
-                    else int(self._chip_worker.malloc(int(size)))
-                )
+            with self._child_prov_worker_lock(worker_id):
+                if exportable:
+                    ptr = self._allocate_exportable(identity, nbytes, worker_id)
+                elif self.level == 2:
+                    assert self._chip_worker is not None
+                    ptr = int(self._chip_worker.malloc(nbytes))
+                else:
+                    assert self._worker is not None
+                    ptr = int(self._worker.malloc(worker_id, nbytes))
                 handle = wrap_device_malloc(
                     ptr,
-                    int(size),
+                    nbytes,
                     bytes(identity.owner_instance_id),
                     int(identity.buffer_id),
                     f"L{self.level}",
                     generation=int(identity.generation),
-                    owner_worker_id=0,
-                )
-                self._record_device_alloc(handle)
-        return handle
-
-    def alloc_child_tensor(self, worker_id: int, shapes: tuple[int, ...], dtype, *, exportable: bool = False) -> Buffer:
-        """Allocate device memory on next-level ``worker_id`` sized for ``shapes`` × ``dtype``; returns a
-        DEVICE_MALLOC ``Buffer`` (successor of ``orch.malloc`` + ``child_memory``).
-
-        Called from within an orchestration fn (capture the Worker in the closure). The pointer is
-        private to ``worker_id``; name the arg with ``handle.tensor(shapes, dtype)``, dispatch it only to
-        that worker, and load host data with ``copy_to``. Not auto-freed at end-of-task.
-
-        exportable=True opts into onboard VMM storage for a same-host external consumer. The
-        controller retains this Worker until all consumer mappings and export leases retire.
-        """
-        nbytes = get_element_size(dtype)
-        for s in shapes:
-            nbytes *= int(s)
-        self._check_chip_worker_id(int(worker_id))
-        assert self._worker is not None
-        # The lease is re-entrant, so calling this inside the orch fn (the run already holds it) nests
-        # safely, and calling it outside a run acquires it fresh. Identity is burned before the
-        # device-operation lock and native malloc, so exhaustion allocates nothing.
-        with (
-            self._operation_lease("alloc_child_tensor"),
-            self._device_control_admission("alloc_child_tensor"),
-        ):
-            if self._has_fixed_memory_windows(int(worker_id)):
-                raise NotImplementedError(
-                    "chip uses fixed memory windows; use get_base_addr instead of alloc_child_tensor"
-                )
-            identity = self._burn_buffer_identity()
-            with self._child_prov_worker_lock(int(worker_id)):
-                ptr = (
-                    self._allocate_exportable(identity, int(nbytes), int(worker_id))
-                    if exportable
-                    else int(self._worker.malloc(int(worker_id), int(nbytes)))
-                )
-                handle = wrap_device_malloc(
-                    ptr,
-                    int(nbytes),
-                    bytes(identity.owner_instance_id),
-                    int(identity.buffer_id),
-                    f"L{self.level}",
-                    generation=int(identity.generation),
-                    owner_worker_id=int(worker_id),
+                    owner_worker_id=worker_id,
                 )
                 with self._child_prov_lock:
                     self._record_device_alloc(handle)
@@ -14592,11 +14861,11 @@ class Worker:
             with self._hierarchical_start_cv:
                 for run_handle in self._accepted_run_handles:
                     if not run_handle._cleanup_published and identity in run_handle._resources.touched_identities:
-                        raise RuntimeError(f"Worker.free: {identity} is still referenced by an in-flight run")
+                        raise RuntimeError(f"free: {identity} is still referenced by an in-flight run")
                 for run_handle in self._abandoned_run_handles:
                     if identity in run_handle._resources.touched_identities:
                         raise RuntimeError(
-                            f"Worker.free: {identity} is still referenced by an abandoned run whose native "
+                            f"free: {identity} is still referenced by an abandoned run whose native "
                             f"teardown has not completed"
                         )
 
@@ -14611,38 +14880,29 @@ class Worker:
         with self._registry_lock:
             for touched in self._chip_run_touched_identities.values():
                 if identity in touched:
-                    raise RuntimeError(f"Worker.free: {identity} is still referenced by an in-flight L2 run")
+                    raise RuntimeError(f"free: {identity} is still referenced by an in-flight L2 run")
 
-    def free(self, handle: Buffer | FixedMemoryAddress) -> None:
-        """Free a device ``Buffer`` allocated by ``malloc`` / ``alloc_child_tensor``.
-
-        Refuses while any in-flight run still names this allocation, on the same terms as
-        :meth:`release_buffer` and for the same reason: a dispatched task may still read or write
-        those bytes, and with a successor's work enqueued early a predecessor's completion no
-        longer bounds how long that stays true. The chip child refuses independently — it owns the
-        address space and knows when the last consumer finished — so this is the early, cheap half
-        of one rule, not the whole of it.
-
-        The operation lease is re-entrant, so an in-run ``orch.free`` that delegates here nests safely.
-        Failed VMM cleanup revokes use but retains a private cleanup target. Retry free with
-        the same Buffer identity, or close the Worker; do not submit/copy/export it again.
-        """
+    def _free_device_buffer(self, handle: Buffer | FixedMemoryAddress, worker_id: int | None = None) -> None:
+        """Release through the registered owner. VMM cleanup failures can retry with the same handle."""
         if isinstance(handle, FixedMemoryAddress):
             raise NotImplementedError("fixed memory windows belong to the Worker and cannot be freed")
         if handle._source_registration is not None:
-            raise ValueError("Worker.free: borrowed storage is released by its allocator, never Worker.free")
+            raise ValueError("free: borrowed storage is released by its allocator")
         self._refuse_free_while_in_flight(handle)
-        if self.level != 2 and not self._chip_shms:
+        if worker_id is None and self.level != 2 and not self._chip_shms:
             self._check_chip_worker_id(0)
-        # Lock selection comes from the private registration snapshot. A caller may mutate the
-        # public handle, but cannot redirect a free to another chip.
-        allocation = self._vmm_buffers.get(handle.identity)
-        cleanup = allocation.cleanup if allocation is not None else None
-        wid = cleanup.owner_worker_id if cleanup is not None else self._device_worker_for(handle.identity, api="free")
-        if self.level != 2:
-            self._check_chip_worker_id(wid)
-        with self._operation_lease("free"), self._device_control_admission("free"):
-            with self._child_prov_worker_lock(wid):
+        api = "device_memory().free"
+        with self._operation_lease(api):
+            # Lock selection comes from the private registration snapshot. A caller may mutate the
+            # public handle, but cannot redirect a free to another chip.
+            allocation = self._vmm_buffers.get(handle.identity)
+            cleanup = allocation.cleanup if allocation is not None else None
+            wid = cleanup.owner_worker_id if cleanup is not None else self._device_worker_for(handle.identity, api=api)
+            if worker_id is not None and wid != worker_id:
+                raise ValueError(f"free: buffer belongs to worker_id {wid}, selected worker_id {worker_id}")
+            if self.level != 2:
+                self._check_chip_worker_id(wid)
+            with self._device_control_admission(api), self._child_prov_worker_lock(wid):
                 # L2 submission publishes its accepted identities under this same chip lock.
                 # The earlier fast refusal may precede that publication.
                 if self.level == 2:
@@ -14659,7 +14919,7 @@ class Worker:
                             raise ValueError("free: descriptor differs from retired allocation")
                         registered = cleanup
                     else:
-                        registered = self._require_freeable(handle, api="free")
+                        registered = self._require_freeable(handle, api=api)
                         self.check_exports_retired(registered)
                         if allocation is not None:
                             self._vmm_buffers[handle.identity] = replace(allocation, cleanup=registered)
@@ -15113,14 +15373,23 @@ class Worker:
             return
         mappings = self._l3_host_mappings() if has_map else self._host_group_mappings
         if mappings is not None:
+            if self._building_run_resources is not None:
+                self._building_run_resources.retained_host_run_id = frame.run_id
             mappings.acquire(frame.run_id, args, worker_id)
 
-    def _close_host_group_mappings(self):
+    def _close_host_group_mappings(self, retained_runs=()):
         if self._host_group_mappings is None:
             return
         self._host_group_teardown_thread = threading.get_ident()
         try:
-            self._host_group_mappings.close_all(terminal=True)
+            if retained_runs:
+                if self._worker is not None:
+                    self._worker.stop_dispatch_for_close()
+                # Each child must still prove last use before unregistering. The
+                # parent keeps the abandoned runs' backing until the tree exits.
+                self._host_group_mappings.close_all(terminal=True, retained_runs=retained_runs)
+            else:
+                self._host_group_mappings.close_all(terminal=True)
             self._host_group_mappings.require_closed()
         finally:
             self._host_group_teardown_thread = None
@@ -15137,8 +15406,12 @@ class Worker:
         """
         _check_domain_initializer_context(self, "Worker.alloc_shared_tensor")
         assert self._orch is not None, "alloc_shared_tensor requires an L3+ orchestration context"
+        return self._alloc_heap_tensor(self._orch, shapes, dtype)
+
+    def _alloc_heap_tensor(self, orch: Orchestrator, shapes: Sequence[int], dtype) -> Buffer:
+        dimensions = [int(s) for s in shapes]
         identity = self._burn_buffer_identity()
-        va, descriptor = self._orch._o._alloc_shared_buffer(list(int(s) for s in shapes), dtype, identity)
+        va, descriptor = orch._o._alloc_shared_buffer(dimensions, dtype, identity)
         return _wrap_heap_allocation(int(va), descriptor, identity, f"L{self.level}")
 
     def make_tensor_arg(self, tensor, shapes: tuple[int, ...], dtype: int, *, strides: tuple[int, ...] | None = None):
@@ -15486,7 +15759,24 @@ class Worker:
         submit_options = {} if caller_stream is None else {"caller_stream": caller_stream}
         self.submit(callable, args=args, config=config, **submit_options).wait()
 
-    def _submit_locked(self, callable, args, config, *, caller_stream: int | None = None) -> RunHandle:
+    def _submit_cancellable_l2(
+        self, callable, args, config, *, cancel_requested: bool
+    ) -> tuple[RunHandle, Callable[[], None]]:
+        """Attach the cancellation flag before direct L2 submission can launch."""
+        from _task_interface import _ChipRunCancelFlag  # noqa: PLC0415
+
+        if self.level != 2:
+            raise ValueError("cancellable submission requires a direct L2 Worker")
+        cancel = _ChipRunCancelFlag()
+        if cancel_requested:
+            cancel.request()
+        with self._operation_lease("submit"):
+            run = self._submit_locked(callable, args, config, peer_cancel=cancel)
+        return run, cancel.request
+
+    def _submit_locked(
+        self, callable, args, config, *, caller_stream: int | None = None, peer_cancel=None
+    ) -> RunHandle:
         cfg = config if config is not None else CallConfig()
 
         if self.level == 2:
@@ -15495,7 +15785,7 @@ class Worker:
             if getattr(cfg, "output_prefix", ""):
                 _bind_host_log_session_directory()
             return self._submit_l2_locked(
-                state.slot_id, args, cfg, caller_stream=caller_stream, original_handle=callable
+                state.slot_id, args, cfg, caller_stream=caller_stream, original_handle=callable, peer_cancel=peer_cancel
             )
 
         while True:
@@ -15554,6 +15844,15 @@ class Worker:
                     pass
         except BaseException:  # noqa: BLE001
             self._publish_abandoned_run(handle, poison)
+
+    def _defer_abandoned_input_release(self, args, release: Callable[[], BaseException | None]) -> bool:
+        """Keep a remote command's inputs until its abandoned run's tree is stopped."""
+        with self._hierarchical_start_cv:
+            for handle in self._abandoned_run_handles:
+                if handle._keepalive is not None and handle._keepalive[1] is args:
+                    handle._release_retained_inputs = release
+                    return True
+        return False
 
     def _drain_abandoned_run_keepalives(self) -> BaseException | None:
         """Drop retained run references after native teardown has succeeded."""
@@ -15647,7 +15946,7 @@ class Worker:
     def _control_reservation(self, api: str):
         """Reserve this worker for one command that belongs to no run.
 
-        A public `Worker.malloc/free/copy_*/remote_*` outside a graph callback
+        A device memory, copy, or remote control operation outside a graph callback
         never becomes a task, so the whole-run FIFO cannot order it against one:
         against a live run it can copy into a buffer that run is reading, or
         free one it still holds. It is ordered only by being alone.
@@ -15895,6 +16194,9 @@ class Worker:
         snapshot_only: bool = False,
     ):
         """Snapshot and reserve call values before native execution or queue handoff."""
+        sidecar = _remote_sidecar_for(args) if isinstance(args, TaskArgs) else None
+        if sidecar is not None and sidecar.domain_contexts:
+            raise ValueError("domain context arguments must be bound by the submitting L3")
         assert self._chip_worker is not None
         if self._device_buffer_source is not None:
             self._device_buffer_source._check_context()
@@ -16134,6 +16436,7 @@ class Worker:
         *,
         caller_stream: int | None = None,
         original_handle: CallableHandle | None = None,
+        peer_cancel=None,
     ) -> RunHandle:
         """Submit through the existing lane admission and completion authority."""
         run_id, args, chip_args, values = self._prepare_l2_args(
@@ -16141,6 +16444,8 @@ class Worker:
         )
         assert self._chip_worker is not None
         submit_options = {} if caller_stream is None else {"caller_stream": caller_stream}
+        if peer_cancel is not None:
+            submit_options["peer_cancel"] = peer_cancel
         try:
             native = self._chip_worker._submit_chip_run_direct(callable_id, chip_args, cfg, **submit_options)
         except BaseException as error:
@@ -16183,6 +16488,7 @@ class Worker:
         self._building_run_resources = resources
         try:
             if mappings is not None:
+                resources.retained_host_run_id = run_id
                 mappings.acquire(run_id, host_args)
                 resources.touched_identities.update(
                     host_args.tensor(i).buffer.identity for i in range(host_args.tensor_count())
@@ -16191,6 +16497,7 @@ class Worker:
             scope_open = True
             with _callback_run(run_id, self), contextlib.ExitStack() as domain_uses:
                 domain_uses.callback(self._enroll_domain_uses, resources)
+                bind_parent_run(self, self._orch, run_id)
                 if _host_spans_active():
                     graph_start_ns = time.monotonic_ns()
                     try:
@@ -16361,6 +16668,12 @@ class Worker:
         try:
             resources = handle._resources
             orch = self._orch
+            # Constructing the native diagnostic can itself fail. Its type cannot
+            # establish that this run has retired or that its mappings can be freed.
+            if native_error is not None and orch is not None and orch._run_cancel_cleanup_failed(run_id):
+                handle._cache_finalization_error(native_error)
+                self._publish_abandoned_run(handle, native_error)
+                return native_error
             try:
                 self._stop_run_ccu_domains(resources, native_error)
             except BaseException:
@@ -16370,6 +16683,9 @@ class Worker:
                 handle._cache_finalization_error(native_error)
                 self._publish_abandoned_run(handle, native_error)
                 return native_error
+
+            # Another run may reclaim a shared window as soon as this flag is visible.
+            resources.domains_fenced = True
 
             def _poison_endpoint() -> None:
                 if native_error is not None:
@@ -16381,6 +16697,11 @@ class Worker:
                 if orch is None:
                     raise RuntimeError("RunHandle cleanup lost its native Orchestrator")
                 orch._release_run(run_id)
+
+            def _release_host_mapping_uses() -> None:
+                if self._host_group_mappings is not None:
+                    self._host_group_mappings.release(run_id)
+                resources.retained_host_run_id = None
 
             cursor = _RunFinalizationCursor(
                 steps=(
@@ -16407,12 +16728,7 @@ class Worker:
                     ),
                     ("retire_domains", lambda: self._retire_run_domains(resources)),
                     ("native_run", _release_native_run),
-                    (
-                        "host_mapping_uses",
-                        lambda: self._host_group_mappings.release(run_id)
-                        if self._host_group_mappings is not None
-                        else None,
-                    ),
+                    ("host_mapping_uses", _release_host_mapping_uses),
                 )
             )
             cursor.drain(_after_step)
@@ -17451,7 +17767,22 @@ class Worker:
 
         # Failed distributed deregistration must retain both the parent backing and
         # its child transports; the following journal attempts independent entries.
-        self._cleanup_journal.add_once("native", "Host DDR mappings", self._close_host_group_mappings)
+        retained_host_runs = (
+            {
+                h._resources.retained_host_run_id
+                for h in self._abandoned_run_handles
+                if h._resources.retained_host_run_id is not None
+            }
+            if self.level == 3 and self._host_group_mappings is not None
+            else set()
+        )
+        self._cleanup_journal.add_once(
+            "native",
+            "Host DDR mappings",
+            (lambda: self._close_host_group_mappings(retained_host_runs))
+            if retained_host_runs
+            else self._close_host_group_mappings,
+        )
         host_gate_error = self._cleanup_journal.drive({("native", "Host DDR mappings")})
         if host_gate_error is not None:
             raise host_gate_error
@@ -17474,7 +17805,8 @@ class Worker:
             ("buffer", "chip import registry", self._close_chip_import_registry),
         ):
             self._cleanup_journal.add_once(kind, identity, cleanup)
-            pre_transport_keys.add((kind, identity))
+            if not retained_host_runs or (kind, identity) != ("buffer", "all owner Buffers"):
+                pre_transport_keys.add((kind, identity))
         journal_err = self._cleanup_journal.drive(pre_transport_keys)
         if journal_err is not None:
             errors.append(journal_err)
@@ -17567,8 +17899,19 @@ class Worker:
                 self._next_level_workers.clear()
                 self._next_level_worker_ids.clear()
 
-        if errors and self._has_native_tree():
+        if errors and (self._has_native_tree() or retained_host_runs):
             raise errors[0]
+
+        if retained_host_runs:
+            assert self._host_group_mappings is not None
+            for run_id in retained_host_runs:
+                self._host_group_mappings.release(run_id)
+            for handle in self._abandoned_run_handles:
+                if handle._resources.retained_host_run_id in retained_host_runs:
+                    handle._resources.retained_host_run_id = None
+            buffer_error = self._cleanup_journal.drive({("buffer", "all owner Buffers")})
+            if buffer_error is not None:
+                raise buffer_error
 
         if self._comm_generation is not None:
             generation_key = ("comm-generation", "local handshake generation")
@@ -17589,8 +17932,37 @@ class Worker:
 
         self._vmm_buffers.clear()
 
+    def _retire_abandoned_domain_uses(self) -> None:
+        """Settle retained domains whose native tree has been torn down."""
+
+        def retire_run(run: RunHandle) -> None:
+            resources = run._resources
+
+            def retire_domain(handle: CommDomainHandle) -> None:
+                # A revoked name may have made this domain unreachable to the
+                # pre-teardown sweep. The native tree owned the device windows.
+                # The parent still owns its mappings and the two use records.
+                _raise_first(lambda mapping: mapping.close(), handle._host_mappings)
+                handle._host_mappings.clear()
+                with handle._run_use_lock:
+                    handle._released = True
+                    handle._freed = True
+                    handle._release_fn = None
+                    handle._run_uses.pop(id(resources), None)
+                    resources.retained_domain_uses.pop(handle.allocation_id, None)
+
+            _raise_first(retire_domain, list(resources.retained_domain_uses.values()))
+
+        _raise_first(retire_run, self._abandoned_run_handles)
+
     def _teardown_ready_tree(self) -> None:
         self._teardown_worker_tree(startup_abort=False)
+        if self._abandoned_run_handles:
+            key = ("domain-keepalive", "abandoned run domains")
+            self._cleanup_journal.add_once(*key, self._retire_abandoned_domain_uses)
+            error = self._cleanup_journal.drive({key})
+            if error is not None:
+                raise error
 
     def __enter__(self) -> Worker:
         return self

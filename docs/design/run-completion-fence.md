@@ -498,6 +498,11 @@ propagation on hardware.
 Physical retirement is separate: poll queries own completion and actual wait
 consumption, and the internal `simpler_wait_run_completion` blocks on those
 same events under the existing timeout when admission needs physical capacity.
+On A2/A3 the blocking observer then waits up to the configured stream timeout
+to retire the named stream-pair owner. A lock timeout retains the execution for
+a later attempt. Its stream lease and slot remain held through diagnostics.
+The active execution retains its own proof of stream-owner retirement so a
+later poll can resume cleanup even after a joined run retires on the pair.
 Neither operation synchronizes the whole streams or consumes a semantic result.
 An event/observer error without independent stop proof retains unknown debt.
 
@@ -634,57 +639,29 @@ later stream faults, and capture/replay lifetime ownership remain separate work.
 cache semantic success from event or nonblocking-query success. Explicit
 wait/result can therefore surface an error even after a completed poll.
 
-### Measured: the verdict read does wait, and the record read does not
+### Reading a completed run while its successor executes
 
-The earlier record-authority implementation measured that a stream verdict
-read can wait for a successor. Those retained measurements are on a2a3, both runtimes — by `tests/st/run_retention`, which reaches a
-controlled state (a predecessor complete and read but not finalized, while
-its successor executes on the same streams) on the shared, non-joinable path
-through the fixture
-in `src/common/platform/onboard/host/run_retention_probe.h`.
+The `tests/st/run_retention` fixture keeps a completed predecessor's result
+available while its successor runs on the same AICPU and AICore streams.
+A single AIV task signals that the successor has started and waits for the
+Host to release it. The probe checks that the successor's fence is Pending.
+In the direct-read case it reads the predecessor's record, checks Pending
+again, then releases the successor. In the control it releases the successor,
+synchronizes both streams and checks for Complete. Both cases also verify
+that the predecessor's record yields a successful outcome. A device-side
+timeout fails the test if the Host cannot release the task.
 
-Two arms over one sequence, differing only in whether `sync_stream_pair` runs
-before the predecessor's result is read:
+The earlier workload-based fixture produced these measurements on A2/A3:
 
 | Arm | Successor's boundary, before → after the read | Successor's drain afterwards |
 | --- | --------------------------------------------- | ---------------------------- |
 | read the published record directly | Pending → **Pending** | 476 µs |
 | `sync_stream_pair` first (the fallback shapes' path) | Pending → **Complete** | 17 µs |
 
-**The Pending reading is the whole proof, and it is one-sided.** A read that
-waited for the successor could not have produced it, so an observed Pending
-settles the question. `Complete` does not settle the converse — the successor may
-simply have finished on its own — and the drain does not separate those two
-causes: a drain costs time on an already-finished run too, which is exactly what
-the control arm's 17 µs measures. The drain column is a cross-arm comparison, not
-a per-sample discriminator.
-
-What does separate them is the read's own cost, measured twice on the same box.
-A read that waits for the successor absorbs that successor's remaining device
-work, so it cannot come out near the same read with nothing in flight — and the
-successor's residency is the arm's to set, since the workload is a task count
-passed as an argument rather than a constant compiled into the orchestration.
-`tests/st/run_retention` therefore treats a `Complete` attempt as inconclusive,
-escalates the successor's task count so the next attempt has more window, and
-reports a `Complete` reached by a read that cost several times the unblocked
-baseline as the read-ordering regression it is. It fails as "never observed"
-only when the escalation is exhausted with every read at its ordinary cost.
-
-The escalation's ceiling is half the default 16384-slot ring task window. A
-single scope cannot fill that window — fanout references are released only at
-scope_end, so a scope reaching the cap reports `SCOPE_DEADLOCK` instead of
-running; measured on `tensormap_and_ringbuffer`, which admits 12288 tasks in one
-scope and refuses 16384.
-
-So:
-
-- **the record read is successor-independent** — 11–13 µs, flat across runtimes
-  and across successor size, and it yields a decided verdict rather than merely
-  returning early;
-- **the retained synchronize costs 283–429 µs with a successor in flight**, which
-  on `host_build_graph` is 3.6× the entire candidate drain (≈77 µs). It scales
-  with the successor's work where the candidate drain does not, which is the
-  argument in one line.
+The record read took 11–13 µs across both runtimes and the successor sizes
+tested. Synchronizing with a successor in flight took 283–429 µs. On
+`host_build_graph` it took 3.6× as long as the entire direct-read drain
+(about 77 µs).
 
 The rule combining the two channels into one outcome is
 `decide_run_execution` (`host/run_outcome_decision.h`), which is pure and covered
@@ -705,7 +682,7 @@ The events are runner-owned per pipeline slot rather than created per run.
 `aclrtResetEvent`, so one pair can serve every run a slot hosts; creating and
 destroying a pair per run would add four device calls to every dispatch and buy
 nothing. This is the same arrangement as the slot's `SlotPersistentArgs` device
-blocks and its retained graph-definition block.
+blocks and its retained Graph image block.
 
 What keeps that safe is that the *facts* are not slot-scoped. Every read and
 mutation on the fence carries the run's `NativeRunIdentity`, so a poller holding

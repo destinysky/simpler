@@ -279,6 +279,25 @@ def test_duplicate_release_is_idempotent_and_retired_backing_refuses_tasks(group
         group.children[0].acquire(2, args)
 
 
+def test_quarantined_run_keeps_host_backing_until_children_retire(group):
+    args = args_for(group.native)
+    accept(group, args, run_id=7)
+    group.state.fail_reply.add((_Action.RECOVER, 1))
+    with pytest.raises(RuntimeError, match="RECOVER failed"):
+        group.parent.close_all(terminal=True, retained_runs={7})
+    assert group.parent.holds_resources
+    with pytest.raises(RuntimeError, match="in-flight"):
+        group.table.close()
+    group.state.fail_reply.clear()
+    group.parent.close_all(terminal=True, retained_runs={7})
+    group.parent.require_closed()
+    with pytest.raises(RuntimeError, match="in-flight"):
+        group.table.close()
+    group.parent.release(7)
+    group.table.close()
+    assert group.table.closed
+
+
 def test_terminal_recovery_reply_loss_retries_without_repeating_native_drain(group):
     args = args_for(group.native)
     accept(group, args, ranks=(0,))
@@ -463,6 +482,8 @@ def test_failed_import_retains_cleanup_record_without_native_unmap(group, monkey
     [
         ("accepted", None),
         ("refused", None),
+        ("bind-refused", None),
+        ("bind-unknown", None),
         ("unknown", None),
         ("materialization-failed", None),
         ("activation-safe", "immediate"),
@@ -507,6 +528,9 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
             raise worker_module.RunPreparationRefused("refused safely")
         if outcome == "unknown":
             raise RuntimeError("native admission unknown")
+        if outcome in ("bind-refused", "bind-unknown"):
+            error = worker_module.RunPreparationRefused if outcome == "bind-refused" else RuntimeError
+            return SimpleNamespace(bind_peer_cancel=Mock(side_effect=error("early preparation failed")))
         if activation is not None:
             return SimpleNamespace(
                 preparation_disposition=worker_module._VALIDATED_ONLY,
@@ -530,7 +554,18 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
     )
     if outcome == "materialization-failed":
         namespace["_materialize_chip_task_args"] = Mock(side_effect=ValueError("materialization failed"))
-    exec(compile(ast.Module(body=[helper, activate], type_ignores=[]), "<actual-child-submit>", "exec"), namespace)
+    # Preserve the helpers' child-loop closure; these cases exercise admission without opretry.
+    factory = ast.parse(
+        "def load_helpers():\n    opretry_stopping = False\n    opretry_prepared = None\n    opretry_attempt = None\n"
+    ).body[0]
+    factory.body.extend([helper, activate, ast.parse("return submit_run, activate_run").body[0]])
+    exec(
+        compile(
+            ast.fix_missing_locations(ast.Module(body=[factory], type_ignores=[])), "<actual-child-submit>", "exec"
+        ),
+        namespace,
+    )
+    namespace["submit_run"], namespace["activate_run"] = namespace["load_helpers"]()
     if outcome == "accepted":
         namespace["submit_run"](staged)
     else:
@@ -538,7 +573,7 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
             namespace["submit_run"](staged)
             if activation == "delayed":
                 namespace["activate_run"](staged)
-    assert (key in child._uses) == (outcome in ("accepted", "unknown", "activation-unproven"))
+    assert (key in child._uses) == (outcome in ("accepted", "unknown", "bind-unknown", "activation-unproven"))
     assert child.holds_resources
     if outcome == "materialization-failed":
         native.assert_not_called()

@@ -47,23 +47,22 @@ def test_standard_worker_fixed_sram_and_empty_run(st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()
     try:
-        with pytest.raises(NotImplementedError):
-            worker.malloc(128)
-        with pytest.raises(NotImplementedError):
-            worker.malloc(sum(sizes))
+        memory = worker.device_memory()
+        assert not hasattr(memory, "malloc")
+        assert not hasattr(memory, "free")
         for core, size in enumerate(sizes):
-            local = worker.get_base_addr(coreid=core)
+            local = memory.get_base_addr(coreid=core)
             assert local.nbytes == size
             worker.copy_to(local, torch.tensor([core, core + 1], dtype=torch.int32))
         for core in range(len(sizes)):
-            local = worker.get_base_addr(memory="local", coreid=core)
+            local = memory.get_base_addr(memory="local", coreid=core)
             out = torch.empty(2, dtype=torch.int32)
             worker.copy_from(out, local)
             assert out.tolist() == [core, core + 1]
         spec = json.loads((PROJECT_ROOT / "src/wse/platform/config/default_simulation.json").read_text())
         sync_total = spec["hardware"]["kernel_sync_sram_bytes"] + spec["hardware"]["calendar_sync_sram_bytes"]
         with pytest.raises(ValueError):
-            worker.get_base_addr(memory="sync")
+            memory.get_base_addr(memory="sync")
         assert worker._chip_worker.committed_device_memory == sum(capacities) + global_bytes + sync_total
         compiler = KernelCompiler(st_platform)
         source = Path(__file__).parent / "direct_launch/kernels/empty_orch.cpp"
@@ -77,6 +76,8 @@ def test_standard_worker_fixed_sram_and_empty_run(st_platform):
         worker.submit(handle, TaskArgs()).wait()
     finally:
         worker.close()
+    with pytest.raises(RuntimeError, match="READY"):
+        memory.get_base_addr(memory="global")
 
 
 def test_l3_child_fixed_memory_windows(st_platform, st_device_ids):
@@ -85,11 +86,16 @@ def test_l3_child_fixed_memory_windows(st_platform, st_device_ids):
     )
     try:
         worker.init()
-        with pytest.raises(NotImplementedError):
-            worker.alloc_child_tensor(0, (1,), DataType.FLOAT32)
         host = worker.create_buffer(4)
-        local = worker.get_base_addr(coreid=0, worker_id=0)
-        global_mem = worker.get_base_addr(memory="global", worker_id=0)
+        with pytest.raises(TypeError, match="worker_id"):
+            worker.device_memory()
+        memory = worker.device_memory(worker_id=0)
+        assert not hasattr(memory, "malloc")
+        assert not hasattr(memory, "free")
+        local = memory.get_base_addr(coreid=0)
+        global_mem = memory.get_base_addr(memory="global")
+        with pytest.raises(ValueError):
+            worker.copy_to(local + (local.nbytes - 1), host)
         data = ((b"abcd", local), (b"wxyz", global_mem))
         for value, target in data:
             host.shm.buf[:4] = value
@@ -126,8 +132,9 @@ def test_standard_submission_uses_all_cores(tmp_path, st_platform, blocks):
         b = torch.eye(32, dtype=torch.float32) * 2
         values = [a, b, torch.full((blocks, 32, 32), -1.0), torch.full((blocks, 2), -1.0)]
         args = TaskArgs()
+        memory = worker.device_memory()
         for index, value in enumerate(values):
-            buffer = worker.get_base_addr(coreid=index)
+            buffer = memory.get_base_addr(coreid=index)
             worker.copy_to(buffer, value)
             args.add_tensor(
                 buffer.tensor(shapes=tuple(value.shape), dtype=DataType.FLOAT32),
@@ -138,11 +145,11 @@ def test_standard_submission_uses_all_cores(tmp_path, st_platform, blocks):
         config.output_prefix = str(tmp_path)
         worker.submit(handle, args, config).wait()
         for index in (2, 3):
-            worker.copy_from(values[index], worker.get_base_addr(coreid=index))
+            worker.copy_from(values[index], memory.get_base_addr(coreid=index))
         expected = torch.stack([a @ b + float(block + 1) for block in range(blocks)])
         torch.testing.assert_close(values[2], expected, rtol=0, atol=0)
         assert values[3].to(torch.int64).tolist() == [[block % len(sizes), 0] for block in range(blocks)]
-        global_window = worker.get_base_addr(memory="global")
+        global_window = memory.get_base_addr(memory="global")
         global_record = json.loads((tmp_path / "wse_sram.json").read_text())["global_memory"]
         assert global_record["base"] == global_window.base
         assert global_record["bytes"] == global_window.nbytes

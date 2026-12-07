@@ -365,7 +365,7 @@ retry policy; invalid requests, bookkeeping failures and a degraded ledger fail
 without waiting for a consumer.
 
 For host-built graphs, the slot owns the completed host plan while parked:
-its task-image sources, Definition publication, tensor leases and captured
+its task-image sources, Graph image publication, tensor leases and captured
 dependency graph survive destruction of each preparation attempt. Full-arena
 runtimes also retain their host arena; A5 HBG retains the compact task image
 and resident scheduler plan without a common arena header. A retry references the
@@ -641,7 +641,7 @@ retained temporary buffer owned per pipeline slot, instead of a per-run `device_
 `device_free()` pair. This is always on — an internal allocation
 optimization with no user-facing switch. It is not serialized in task mailboxes
 and does not change `TaskArgs`, `CallConfig`, child-memory tensors, or public
-`Worker.malloc()` / `Worker.free()` semantics.
+device memory allocation and release semantics.
 
 On each bind the host runtime sizes the retained buffer from the run's
 non-child tensors, growing it (free old + malloc new) only when a run needs

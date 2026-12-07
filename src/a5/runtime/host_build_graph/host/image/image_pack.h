@@ -119,6 +119,9 @@ inline uint64_t pack(
         storage[i].task.packed_buffer_end = reinterpret_cast<void *>(
             sm_layout::rebased_heap_addr(reinterpret_cast<uint64_t>(storage[i].task.packed_buffer_end), heap)
         );
+        storage[i].task.graph_execution_address =
+            graph ? sm_layout::rebased_heap_addr(storage[i].task.graph_execution_address, heap) : 0;
+        if (!graph) storage[i].task.graph_execution_bytes = 0;
         dst.predicate.addr = sm_layout::rebased_heap_addr(dst.predicate.addr, heap);
     }
     for (uint64_t i = 0; i < used.tensor_elems; ++i) {
@@ -134,11 +137,11 @@ inline const ChipTaskStorage &task_at(const void *image, const sm_layout::Segmen
 inline const TaskPayload &payload(const void *image, const sm_layout::SegmentOffsets &layout, uint64_t task) {
     return task_at(image, layout, task).payload;
 }
-inline bool graph_storage_bytes(const Graph &definition, uint64_t *bytes) {
+inline bool graph_storage_bytes(const Graph &recorded_graph, uint64_t *bytes) {
     GraphExecutionStorageLayout layout{};
     if (!graph_execution_storage_layout(
-            definition.task_count, definition.tensor_arg_count, definition.scalar_arg_count, definition.edge_count,
-            &layout, GraphArgumentStorage::KERNEL_ARGUMENTS
+            recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
+            recorded_graph.edge_count, &layout, GraphArgumentStorage::KERNEL_ARGUMENTS
         ) ||
         layout.total_bytes > static_cast<size_t>(INT32_MAX))
         return false;

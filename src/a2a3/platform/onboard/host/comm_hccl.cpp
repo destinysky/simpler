@@ -21,6 +21,7 @@
  */
 
 #include "platform_comm/comm.h"
+#include "platform_comm/domain_allocation_views.h"
 #include "platform_comm/comm_context.h"
 #include "platform_comm/comm_domain_onboard.h"
 #include "runtime_c_api.h"
@@ -1892,6 +1893,37 @@ extern "C" int comm_alloc_domain_windows(
     return -1;
 }
 
+extern "C" int comm_query_domain_allocation(
+    CommHandle h, uint64_t allocation_id, CommAllocationSpan *spans, size_t capacity, size_t *count_out
+) try {
+    if (count_out == nullptr) return -1;
+    *count_out = 0;
+    if (h == nullptr || host_cleanup_failed(h)) return -1;
+    const auto found = h->domain_allocations.find(allocation_id);
+    if (found == h->domain_allocations.end() || !found->second) return -1;
+    const auto &owner = *found->second;
+    if (owner.device_ctx == nullptr || !owner.initialized || owner.release_failed) return -1;
+    std::vector<CommAllocationSpan> views;
+    views.reserve(owner.peer_windows.size() + owner.host_windows.size() + 2);
+    views.push_back({reinterpret_cast<uint64_t>(owner.device_ctx), sizeof(CommContext)});
+    if (owner.host_window_size != 0) {
+        if (!owner.host_windows.at(owner.rank).registered) return -1;
+        for (const auto &window : owner.host_windows) {
+            // MTE maps only the local window; SDMA also registers each peer.
+            if (window.registered) views.push_back({window.device_base, owner.host_window_size});
+        }
+    } else {
+        views.push_back({reinterpret_cast<uint64_t>(owner.local_window.base), owner.local_window.size});
+        for (const auto &peer : owner.peer_windows) {
+            views.push_back({reinterpret_cast<uint64_t>(peer.base), peer.size});
+        }
+    }
+    return simpler::comm::publish_domain_allocation_views(views, spans, capacity, count_out);
+} catch (...) {
+    if (count_out != nullptr) *count_out = 0;
+    return -1;
+}
+
 static bool map_host_domain_window(DomainAllocation &owner, uint32_t rank, const char *name, bool create) {
     const std::string path = std::string("/") + name;
     if (create) owner.host_shm_name = path;
@@ -2273,8 +2305,11 @@ extern "C" int comm_global_domain_prepare(
     if (aclrtGetDevice(&device_id) != ACL_SUCCESS) {
         return -1;
     }
-    auto allocation = std::make_unique<DomainAllocation>();
-    aclError status = create_local_fabric_window(device_id, window_size, &allocation->local_window);
+    auto owner = std::make_unique<DomainAllocation>();
+    owner->rank = static_cast<int>(domain_rank);
+    owner->nranks = static_cast<int>(rank_count);
+    auto &allocation = global_domain_allocations.emplace(domain_id, std::move(owner)).first->second;
+    aclError status = create_local_fabric_window(device_id, window_size, &allocation->local_window, true);
     if (status != ACL_SUCCESS) {
         LOG_ERROR("[global domain rank %u] create local Fabric window -> %d", domain_rank, static_cast<int>(status));
         return -1;
@@ -2284,19 +2319,15 @@ extern "C" int comm_global_domain_prepare(
     status = export_fabric_window(allocation->local_window, &fabric_handle);
     if (status != ACL_SUCCESS) {
         LOG_ERROR("[global domain rank %u] export Fabric handle -> %d", domain_rank, static_cast<int>(status));
-        release_domain_windows(allocation.get());
         return -1;
     }
     status =
         aclrtMemset(allocation->local_window.base, allocation->local_window.size, 0, allocation->local_window.size);
     if (status != ACL_SUCCESS) {
         LOG_ERROR("[global domain rank %u] zero local Fabric window -> %d", domain_rank, static_cast<int>(status));
-        release_domain_windows(allocation.get());
         return -1;
     }
 
-    allocation->rank = static_cast<int>(domain_rank);
-    allocation->nranks = static_cast<int>(rank_count);
     CommGlobalDomainDescriptor descriptor{};
     descriptor.version = COMM_GLOBAL_DOMAIN_VERSION;
     descriptor.profile = COMM_GLOBAL_DOMAIN_PROFILE_A3_FABRIC;
@@ -2308,7 +2339,6 @@ extern "C" int comm_global_domain_prepare(
 
     *descriptor_out = descriptor;
     *local_window_base_out = reinterpret_cast<uint64_t>(allocation->local_window.base);
-    global_domain_allocations.emplace(domain_id, std::move(allocation));
     return 0;
 } catch (const std::exception &e) {
     LOG_ERROR("[global domain] prepare exception: %s", e.what());
@@ -2327,7 +2357,8 @@ extern "C" int comm_global_domain_import(
         return -1;
     }
     auto &allocation = it->second;
-    if (descriptor_count != static_cast<size_t>(allocation->nranks) || allocation->device_ctx != nullptr) {
+    if (descriptor_count != static_cast<size_t>(allocation->nranks) || allocation->device_ctx != nullptr ||
+        !allocation->peer_windows.empty() || allocation->release_failed) {
         return -1;
     }
 
@@ -2349,7 +2380,7 @@ extern "C" int comm_global_domain_import(
     ctx.rankId = static_cast<uint32_t>(allocation->rank);
     ctx.rankNum = static_cast<uint32_t>(allocation->nranks);
     ctx.winSize = allocation->local_window.size;
-    std::vector<VmmWindow> peer_windows;
+    auto &peer_windows = allocation->peer_windows;
     peer_windows.reserve(descriptor_count - 1);
     for (uint32_t rank = 0; rank < static_cast<uint32_t>(allocation->nranks); ++rank) {
         const auto *descriptor = rank_order[rank];
@@ -2360,8 +2391,9 @@ extern "C" int comm_global_domain_import(
         if (rank != static_cast<uint32_t>(allocation->rank)) {
             aclrtMemFabricHandle fabric_handle{};
             std::memcpy(&fabric_handle, descriptor->handle, sizeof(fabric_handle));
-            VmmWindow peer_window;
-            aclError status = import_fabric_window(fabric_handle, descriptor->mapping_size, &peer_window);
+            peer_windows.emplace_back();
+            auto &peer_window = peer_windows.back();
+            aclError status = import_fabric_window(fabric_handle, descriptor->mapping_size, &peer_window, true);
             if (status != ACL_SUCCESS) {
                 LOG_ERROR(
                     "[global domain rank %d] import peer rank %u -> %d", allocation->rank, rank,
@@ -2370,7 +2402,6 @@ extern "C" int comm_global_domain_import(
                 return -1;
             }
             window_addr = reinterpret_cast<uint64_t>(peer_window.base);
-            peer_windows.push_back(std::move(peer_window));
         }
         ctx.windowsIn[rank] = window_addr;
         ctx.windowsOut[rank] = window_addr;
@@ -2381,13 +2412,11 @@ extern "C" int comm_global_domain_import(
     if (status != ACL_SUCCESS) {
         return -1;
     }
+    allocation->device_ctx = static_cast<CommContext *>(device_ctx);
     status = aclrtMemcpy(device_ctx, sizeof(CommContext), &ctx, sizeof(CommContext), ACL_MEMCPY_HOST_TO_DEVICE);
     if (status != ACL_SUCCESS) {
-        aclrtFree(device_ctx);
         return -1;
     }
-    allocation->peer_windows = std::move(peer_windows);
-    allocation->device_ctx = static_cast<CommContext *>(device_ctx);
     *device_ctx_out = reinterpret_cast<uint64_t>(device_ctx);
     return 0;
 } catch (const std::exception &e) {
@@ -2398,6 +2427,25 @@ extern "C" int comm_global_domain_import(
     return -1;
 }
 
+extern "C" int comm_global_domain_unmap(uint64_t domain_id) try {
+    std::lock_guard<std::mutex> lock(global_domain_allocations_mutex);
+    const auto found = global_domain_allocations.find(domain_id);
+    if (found == global_domain_allocations.end()) return 0;
+    auto &allocation = found->second;
+    if (allocation->release_failed) return -1;
+    int rc = 0;
+    if (allocation->device_ctx != nullptr) {
+        if (aclrtFree(allocation->device_ctx) != ACL_SUCCESS) rc = -1;
+        else allocation->device_ctx = nullptr;
+    }
+    if (release_vmm_windows(&allocation->peer_windows) != ACL_SUCCESS) rc = -1;
+    if (rc != 0) allocation->release_failed = true;
+    return rc;
+} catch (...) {
+    LOG_ERROR("[global domain] peer unmap failed");
+    return -1;
+}
+
 extern "C" int comm_global_domain_release(uint64_t domain_id) try {
     std::lock_guard<std::mutex> lock(global_domain_allocations_mutex);
     auto it = global_domain_allocations.find(domain_id);
@@ -2405,6 +2453,10 @@ extern "C" int comm_global_domain_release(uint64_t domain_id) try {
         return 0;
     }
     auto &allocation = it->second;
+    if (allocation->device_ctx != nullptr || !allocation->peer_windows.empty()) {
+        LOG_ERROR("[global domain] all peer imports must be unmapped before owner release");
+        return -1;
+    }
     if (allocation->release_failed) {
         LOG_ERROR(
             "[global domain] domain %llu previously failed a partial release",
@@ -2413,12 +2465,6 @@ extern "C" int comm_global_domain_release(uint64_t domain_id) try {
         return -1;
     }
     int rc = 0;
-    if (allocation->device_ctx != nullptr) {
-        if (aclrtFree(allocation->device_ctx) != ACL_SUCCESS) {
-            rc = -1;
-        }
-        allocation->device_ctx = nullptr;
-    }
     if (release_domain_windows(allocation.get()) != ACL_SUCCESS) {
         rc = -1;
     }

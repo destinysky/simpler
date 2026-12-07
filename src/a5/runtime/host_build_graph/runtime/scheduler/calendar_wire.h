@@ -27,6 +27,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "common/device_phase.h"
 #include "common/platform_config.h"
@@ -36,22 +37,6 @@ namespace simpler::percounter {
 inline constexpr uint32_t CALENDAR_NO_JOIN = UINT32_MAX;
 inline constexpr uint32_t CALENDAR_NO_INPUT_OWNER = UINT32_MAX;
 inline constexpr uint32_t CALENDAR_COUNT_MASK = 0x00ff'ffff;
-
-// Offsets are relative to the start of this immutable image in GM.
-struct CalendarHeader {
-    uint32_t worker_count;
-    uint32_t row_count;
-    uint32_t join_count;
-    uint32_t index_offset;
-    uint32_t row_offset;
-    uint32_t join_offset;
-};
-
-struct CalendarRow {
-    uint64_t entry;
-    uint32_t local_join;
-    uint32_t reserved;
-};
 
 struct CalendarLocalJoin {
     uint32_t arrive[3];  // One-based ordinal on the corresponding cluster lane, zero if absent.
@@ -66,8 +51,6 @@ struct alignas(64) CalendarTiming {
     alignas(64) uint64_t defer_completion;
 };
 
-static_assert(sizeof(CalendarHeader) == 24);
-static_assert(sizeof(CalendarRow) == 16);
 static_assert(sizeof(CalendarLocalJoin) == 16);
 static_assert(sizeof(CalendarTiming) == 128);
 
@@ -125,15 +108,8 @@ enum : uint16_t {
     CALENDAR_EXEC_SPMD_WAIT = 1 << 11,
     CALENDAR_EXEC_SPMD_SEND = 1 << 12,
     CALENDAR_EXEC_PACED_WAIT = 1 << 13,
+    CALENDAR_EXEC_OBSERVE_CACHE = 1 << 15,
 };
-
-inline constexpr uint32_t CALENDAR_TASK_TIMING_SHIFT = 10;
-inline constexpr uint16_t CALENDAR_TASK_TIMING_MASK = 0x1f;
-static_assert(NUM_TASK_TIMING_SLOTS <= CALENDAR_TASK_TIMING_MASK);
-
-inline constexpr uint16_t calendar_task_timing_flag(int32_t slot) {
-    return static_cast<uint16_t>((slot + 1) << CALENDAR_TASK_TIMING_SHIFT);
-}
 
 struct alignas(16) CalendarExecutionRow {
     uint32_t dispatch_offset;
@@ -152,12 +128,22 @@ struct alignas(32) CalendarDispatch {
     uint32_t extra_offset;
 };
 
+inline constexpr uint32_t CALENDAR_PREFETCH_LINE_BYTES = 64;
+
+struct CalendarArgumentPrefetch {
+    uint32_t tensor_distance;  // Backward byte offset from the argument vector to the first descriptor.
+    uint16_t argument_bytes;
+    uint16_t tensor_bytes;
+};
+
 struct CalendarExecutionExtra {
     uint32_t task_id;
     uint32_t local_task_id;
     int32_t shell_task_id;
+    int32_t timing_slot{TASK_TIMING_SLOT_NONE};
     uint64_t shell_add_cmd;
     uint64_t predicate_address;
+    CalendarArgumentPrefetch prefetch;
 };
 
 // Only a selected dispatch has this larger extra. Worker numbers and ordinals
@@ -238,10 +224,16 @@ static_assert(sizeof(CalendarRangeHeader) == 40 && sizeof(CalendarPeerFanout) ==
 static_assert(sizeof(CalendarRange) == 64);
 static_assert(sizeof(CalendarExecutionRow) == 16);
 static_assert(sizeof(CalendarDispatch) == 32);
-static_assert(sizeof(CalendarExecutionExtra) == 32);
-static_assert(sizeof(CalendarPeerExtra) == 40 && offsetof(CalendarPeerExtra, execution) == 0);
+static_assert(sizeof(CalendarArgumentPrefetch) == 8);
+static_assert(sizeof(CalendarExecutionExtra) == 40);
+static_assert(
+    std::is_trivially_copyable_v<CalendarExecutionExtra> && std::is_standard_layout_v<CalendarExecutionExtra>
+);
+static_assert(sizeof(CalendarPeerExtra) == 48 && offsetof(CalendarPeerExtra, execution) == 0);
+static_assert(std::is_trivially_copyable_v<CalendarPeerExtra> && std::is_standard_layout_v<CalendarPeerExtra>);
 static_assert(sizeof(CalendarPeerEndpoint) == 16 && sizeof(CalendarPeerSend) == 8);
 static_assert(sizeof(CalendarWait) == 16);
-static_assert(sizeof(CalendarSpmdPeerExtra) == 64 && offsetof(CalendarSpmdPeerExtra, execution) == 0);
+static_assert(sizeof(CalendarSpmdPeerExtra) == 80 && offsetof(CalendarSpmdPeerExtra, execution) == 0);
+static_assert(std::is_trivially_copyable_v<CalendarSpmdPeerExtra> && std::is_standard_layout_v<CalendarSpmdPeerExtra>);
 
 }  // namespace simpler::percounter

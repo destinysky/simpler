@@ -125,17 +125,28 @@ void Scheduler::start(const Config &cfg) {
     }
     dispatch_round_count_.store(0, std::memory_order_relaxed);
     reservation_stall_episode_.reset();
-    stop_requested_.store(false, std::memory_order_relaxed);
+    dispatch_mode_.store(DispatchMode::RUNNING, std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
     sched_thread_ = std::thread(&Scheduler::run, this);
 }
 
+void Scheduler::stop_dispatch_for_close() {
+    // Finish any queue-to-endpoint handoff. Keep progressing existing work
+    // and control replies until the owner has recovered child Host mappings.
+    std::lock_guard<std::mutex> lk(loop_mu_);
+    auto expected = DispatchMode::RUNNING;
+    if (dispatch_mode_.compare_exchange_strong(expected, DispatchMode::CONTROL_ONLY, std::memory_order_release) &&
+        cfg_.opretry_enabled && opretry_frozen())
+        give_up_opretry();
+}
+
 void Scheduler::request_stop() {
-    stop_requested_.store(true, std::memory_order_release);
     if (cfg_.opretry_enabled) {
+        // Serialize closing with the final retry settlement.
         std::lock_guard<std::mutex> lock(loop_mu_);
+        dispatch_mode_.store(DispatchMode::STOPPING, std::memory_order_release);
         if (opretry_frozen()) give_up_opretry();
-    }
+    } else dispatch_mode_.store(DispatchMode::STOPPING, std::memory_order_release);
     if (running_.load(std::memory_order_acquire)) cfg_.manager->stop_workers();
     {
         std::lock_guard<std::mutex> lk(completion_mu_);
@@ -174,7 +185,7 @@ std::chrono::steady_clock::time_point Scheduler::opretry_deadline() const {
 }
 
 void Scheduler::worker_fault(const WorkerCompletion &completion) {
-    if (stop_requested_.load() || !cfg_.opretry_enabled) return;
+    if (!cfg_.opretry_enabled || dispatch_mode_.load() != DispatchMode::RUNNING) return;
     if (opretry_frozen()) {
         if (opretry_holds(completion.task_slot) && opretry_phase_ == OpRetryPhase::AttemptActive && !opretry_faulted_) {
             opretry_faulted_ = true;
@@ -206,6 +217,8 @@ void Scheduler::control_opretry_group(
     uint64_t run_id;
     {
         std::lock_guard<std::mutex> lock(loop_mu_);
+        if (dispatch_mode_.load() != DispatchMode::RUNNING || opretry_give_up_.load())
+            throw std::runtime_error("opretry interrupted by worker closing");
         const auto &slot = *cfg_.ring->slot_state(opretry_task_);
         workers = slot.target_worker_ids;
         dispatches = slot.opretry_dispatch_ids;
@@ -276,7 +289,7 @@ void Scheduler::coordinate_opretry() {
     try {
         std::unique_lock<std::mutex> lock(loop_mu_);
         const auto interrupted = [&] {
-            return stop_requested_.load() || opretry_give_up_.load();
+            return dispatch_mode_.load() != DispatchMode::RUNNING || opretry_give_up_.load();
         };
         const auto wait = [&](auto ready, std::chrono::steady_clock::time_point deadline) {
             const auto done = [&] {
@@ -340,8 +353,9 @@ void Scheduler::coordinate_opretry() {
         {
             std::lock_guard<std::mutex> lock(loop_mu_);
             give_up_opretry();
+            // CONTROL_ONLY retains the child endpoints for terminal resource recovery.
+            if (dispatch_mode_.load() != DispatchMode::CONTROL_ONLY) cfg_.manager->stop_workers();
         }
-        cfg_.manager->stop_workers();
     }
     {
         std::lock_guard<std::mutex> lock(loop_mu_);
@@ -354,6 +368,7 @@ void Scheduler::advance_opretry() {
     if (opretry_phase_ == OpRetryPhase::Finished) {
         opretry_thread_.join();
         opretry_phase_ = OpRetryPhase::Idle;
+        if (dispatch_mode_.load() != DispatchMode::RUNNING) give_up_opretry();
         if (!opretry_give_up_.load()) {
             if (cfg_.on_opretry_committed_cb) cfg_.on_opretry_committed_cb(opretry_task_);
             HostLogger::get_instance().log(
@@ -368,7 +383,8 @@ void Scheduler::advance_opretry() {
             on_task_complete(completion);
         }
     }
-    if (opretry_phase_ == OpRetryPhase::DispatchPending && !stop_requested_.load() && !opretry_give_up_.load())
+    if (opretry_phase_ == OpRetryPhase::DispatchPending && dispatch_mode_.load() == DispatchMode::RUNNING &&
+        !opretry_give_up_.load())
         dispatch_opretry();
     if (opretry_give_up_.load()) fail_ready_tasks_on_opretry_give_up();
 }
@@ -606,7 +622,9 @@ void Scheduler::run() {
 
         // Phase 2: dispatch ready tasks. Once teardown publishes stop, the
         // existing endpoint-owned work drains but no new slot enters a worker.
-        if (!stop_requested_.load(std::memory_order_acquire)) dispatch_ready(wake_advanced || drained != 0);
+        if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::RUNNING) {
+            dispatch_ready(wake_advanced || drained != 0);
+        }
 
 #if SIMPLER_HOST_STRACE
         const uint64_t dispatched = dispatched_total_.load(std::memory_order_relaxed) - dispatched_before;
@@ -628,7 +646,7 @@ void Scheduler::run() {
 #endif
 
         // Exit after endpoint ownership and the coordinator have both returned.
-        if (stop_requested_.load(std::memory_order_acquire)) {
+        if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::STOPPING) {
             if (!cfg_.manager->any_busy() && !opretry_thread_.joinable()) {
                 // Final drain
                 while (true) {
@@ -890,6 +908,9 @@ void Scheduler::stage_preparable_run(RunId run_id) {
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
         if (worker == nullptr || !worker->can_stage()) continue;
         if (cfg_.ready_next_level_queues->single_empty(worker_id, run_id)) continue;
+        // Tasks on this worker share their parent run's pipeline lease.
+        // Leave its next task ready until the staged dispatch gives back the slot.
+        if (worker->has_staged_run(run_id)) continue;
         if (cfg_.can_stage_run_on_worker_cb && !cfg_.can_stage_run_on_worker_cb(run_id, worker_id)) continue;
         TaskSlot slot;
         if (!cfg_.ready_next_level_queues->try_pop_single(worker_id, run_id, slot)) continue;

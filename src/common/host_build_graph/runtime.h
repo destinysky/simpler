@@ -225,7 +225,7 @@ inline __aicore__ void aicore_stage_native_report(
  */
 struct alignas(64) SchedulerBootstrapInputs {
     volatile uint32_t runtime_mode;         // SCHEDULER_RUNTIME_MODE_*; 0 before publication
-    volatile uint32_t reserved_;            // keeps worker_context_base 8-byte aligned
+    uint32_t calendar_worker_limits;        // Exclusive A5 worker bounds: low 16 bits AIC, high 16 bits AIV.
     volatile uint64_t worker_context_base;  // A5 calendar control or WSE worker contexts
     uint64_t lifecycle_notify_address;      // A5 calendar SoC SRAM START/EXIT broadcast
     uint64_t rejected_exit_address;         // Launch-cleared per-worker slots for rejected discovery
@@ -299,7 +299,7 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
     // memory header holds no task counter for the boot thread to read.
     int32_t host_total_tasks;
 
-    // Where this run's Graph Definition section is, and which kind of carrier
+    // Where this run's recorded Graph section is, and which kind of carrier
     // delivered it. The bytes themselves never travel here: on device they are
     // the tail of each AICPU thread's own launch argument package, which RTS
     // copies, and in simulation they are the run-owned host snapshot the runner
@@ -321,9 +321,11 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
     uint32_t graph_section_source;
     // Per-invocation granularity travels in every descriptor publication.
     uint32_t chip_swimlane_level;
-    uint32_t pmu_event_type;   // PmuEventType; zero while PMU is disabled.
-    uint32_t dump_args_level;  // DumpArgsLevel; zero while argument dumping is disabled.
-    uint32_t graph_section_reserved[9];
+    uint32_t pmu_event_type;        // PmuEventType; zero while PMU is disabled.
+    uint32_t dump_args_level;       // DumpArgsLevel; zero while argument dumping is disabled.
+    uint32_t graph_section_offset;  // Packet-relative; zero for the simulated carrier.
+    LaunchImageSection image_section;
+    uint32_t graph_section_reserved[6];
 
     // Size of the shipped shared-memory image, argument pools included. Set by the
     // host before the image is copied; the AICPU cannot recompute it because the pool
@@ -418,7 +420,7 @@ private:
         // each core's own report.
         std::vector<CoreType> core_type_rule_;
 
-        // Sources for one synchronous publication. Definition and execution-image
+        // Sources for one synchronous publication. Graph and execution-image
         // staging belong to the exclusive slot; scheduler staging is owned here.
         // Destinations remain owned by their existing slot/bank or scheduler owner.
         struct MetadataRegion {
@@ -534,7 +536,7 @@ public:
 
     int get_worker_count() const { return dev.worker_count; }
     void set_worker_count(int n) { dev.worker_count = n; }
-    bool has_graph_definitions() const { return dev.graph_section_bytes != 0; }
+    bool has_recorded_graphs() const { return dev.graph_section_bytes != 0; }
     int get_aicpu_thread_num() const { return dev.aicpu_thread_num; }
     void set_aicpu_thread_num(int n) { dev.aicpu_thread_num = n; }
     Handshake *get_workers() { return reinterpret_cast<RuntimeSharedState *>(dev.shared_state_addr)->workers; }
@@ -548,6 +550,7 @@ public:
         uint64_t rejected_exit_address = 0
     ) {
         dev.scheduler_bootstrap.runtime_mode = mode;
+        dev.scheduler_bootstrap.calendar_worker_limits = 0;
         dev.scheduler_bootstrap.worker_context_base = worker_context_base;
         dev.scheduler_bootstrap.lifecycle_notify_address = lifecycle_notify_address;
         dev.scheduler_bootstrap.rejected_exit_address = rejected_exit_address;
@@ -565,7 +568,7 @@ public:
     }
 
     /**
-     * Name this run's Graph Definition section.
+     * Name this run's recorded Graph section.
      *
      * Called once per bind, before publication, and with `base` zero for the
      * launch carrier: that section's address is each reading thread's own and is
@@ -722,11 +725,11 @@ size_t runtime_device_extent_size(const Runtime &rt);
 // Bytes carried in a Kernel invocation launch package.
 size_t runtime_device_launch_size(const Runtime &rt);
 
-// HBG keeps orchestration arguments on the host and carries Graph Definitions
+// HBG keeps orchestration arguments on the host and carries recorded Graphs
 // in their own launch section; it has no TMR entry-argument route.
 LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &rt);
 
-// How many bytes of Graph Definition section this run's descriptor names, or 0
+// How many bytes of recorded Graph section this run's descriptor names, or 0
 // when it names none. Read by the shared host launch path to check the length a
 // bind staged against the one the run publishes, so the two cannot disagree; a
 // runtime with no Graph concept answers 0.

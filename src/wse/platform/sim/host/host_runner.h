@@ -42,6 +42,7 @@
 #include "prepare_callable_common.h"
 #include "utils/device_arena.h"
 #include "utils/retained_scheduler_storage.h"
+#include "common/hardware_spec.h"
 #include "common/kernel_args.h"
 #include "common/device_phase.h"
 #include "common/device_run_result.h"
@@ -252,7 +253,9 @@ public:
     int attach_current_thread(int device_id);
 
     virtual void *allocate_tensor(size_t bytes);
+    virtual void bind_group_memory(int32_t device_id) = 0;
     virtual void initialize_fixed_memory() = 0;
+    virtual std::vector<wse::GlobalMemoryWindow> global_memory_windows() const = 0;
     virtual void *allocate_graph_storage(size_t bytes) { return allocate_tensor(bytes); }
     virtual void free_graph_storage(void *ptr) { free_tensor(ptr); }
     /** Total physical device backing committed by this runner. */
@@ -296,12 +299,12 @@ public:
     void get_retained_temp_buffer(uint32_t pipeline_slot, void **addr, size_t *size);
     void set_retained_temp_buffer(uint32_t pipeline_slot, void *addr, size_t size);
     int acquire_graph_staging(uint32_t pipeline_slot, size_t bytes, size_t alignment, void **staging_out);
-    // Retain a packed Definition section for this slot. Source storage may be reused
+    // Retain a packed Graph section for this slot. Source storage may be reused
     // after return; release occurs with the slot's graph staging, not the prepare stack.
     int publish_graph_section(
         uint32_t pipeline_slot, const void *bytes, size_t length, uint32_t *source_out, uint64_t *base_out
     );
-    void get_graph_definition_staging(uint32_t pipeline_slot, void **addr, size_t *size);
+    void get_graph_staging(uint32_t pipeline_slot, void **addr, size_t *size);
     // Grow-only per-slot scheduler storage; the Host allocation is aligned and retained.
     // Reuse never initializes bytes: the runtime owns initialization and publication.
     int acquire_scheduler_state_storage(
@@ -382,6 +385,10 @@ public:
      */
     ExecutionModeLatch &execution_mode_latch() { return execution_mode_latch_; }
 
+    const char *initialization_error() const {
+        return initialization_error_.empty() ? nullptr : initialization_error_.c_str();
+    }
+    void set_initialization_error(const char *detail) { initialization_error_ = detail; }
     /** True only after simpler_init succeeds and before teardown begins. */
     bool program_initialized() const { return program_initialized_; }
     void set_program_initialized(bool initialized) { program_initialized_ = initialized; }
@@ -623,7 +630,7 @@ protected:
     // Bulk-free the shared callable / chip-callable / orch-SO state. Subclass
     // finalize() calls this before mem_alloc_.finalize(). Idempotent.
     void release_callable_state();
-    void release_graph_definition_staging();
+    void release_graph_staging();
 
     /**
      * Release every slot's retained scheduler-state storage.
@@ -653,6 +660,7 @@ protected:
     // run latches it, and it never changes afterwards.
     ExecutionModeLatch execution_mode_latch_;
     bool program_initialized_{false};
+    std::string initialization_error_;
 
     // Executor binaries — populated once via set_executors() during simpler_init,
     // owned for the rest of the runner's lifetime.
@@ -669,13 +677,13 @@ protected:
     CallerDeviceBuffers caller_device_buffers_;
     RunResourceSlots<void *> retained_temp_addrs_;
     RunResourceSlots<size_t> retained_temp_sizes_;
-    // Per-slot Definition staging is grow-only; the separate snapshot remains stable
+    // Per-slot Graph staging is grow-only; the separate snapshot remains stable
     // while a later bind grows staging and a previous run still reads the snapshot.
     struct RetainedGraphStaging {
         std::vector<std::byte> bytes;
         std::vector<std::byte> snapshot;
     };
-    RunResourceSlots<RetainedGraphStaging> graph_definition_staging_;
+    RunResourceSlots<RetainedGraphStaging> graph_staging_;
     // Scheduler-state storage, one retained pair per pipeline slot — see
     // HostApi acquire_scheduler_state_storage and
     // utils/retained_scheduler_storage.h, which holds the grow, alignment and
@@ -732,7 +740,7 @@ protected:
     struct RunResourceStaging {
         RunResourceSlots<void *>::Storage retained_temp_addrs;
         RunResourceSlots<size_t>::Storage retained_temp_sizes;
-        RunResourceSlots<RetainedGraphStaging>::Storage graph_definition_staging;
+        RunResourceSlots<RetainedGraphStaging>::Storage graph_staging;
         RunResourceSlots<RetainedSchedulerStorage>::Storage scheduler_state_storage;
         RunResourceSlots<std::shared_ptr<void>>::Storage orchestration_scratch;
         RunResourceSlots<RetainedSmMirror>::Storage sm_mirrors;

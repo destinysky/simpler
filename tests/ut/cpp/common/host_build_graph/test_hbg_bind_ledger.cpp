@@ -228,6 +228,7 @@ void access_entry(const ChipTaskArgs &args) {
 struct FakeHostApi {
     int staging_status{0};
     int arena_status{0};
+    int calendar_counter_status{0};
     bool retain_plan{false};
     std::shared_ptr<void> prepare_plan;
 
@@ -239,13 +240,13 @@ struct FakeHostApi {
     size_t requested_arena_bytes{0};
     size_t requested_heap_bytes{0};
     std::vector<uint8_t> sm_mirror;
-    std::vector<uint8_t> definition_staging;
+    std::vector<uint8_t> graph_staging;
     // The section the bind handed to the carrier, and how many times it did.
     std::vector<uint8_t> published_section;
     size_t section_publications{0};
     // Stands in for a carrier that cannot take this length.
     bool refuse_section{false};
-    size_t definition_bytes{0};
+    size_t graph_image_bytes{0};
     // One pipeline slot's retained scheduler-state pair, as the runner holds
     // it: grow-only, so a bind that fits the retained capacity gets the same
     // two addresses back and allocates nothing. `grows` counts replacements,
@@ -265,7 +266,7 @@ struct FakeHostApi {
     // to the grant and this is only the stand-in it writes through.
     std::array<SchedulerStateSlot, 4> scheduler_slots{};
     int scheduler_acquires{0};
-    size_t definition_offset{0};
+    size_t graph_image_offset{0};
     int device_malloc_count{0};
     int copy_count{0};
     int fail_copy_on{0};
@@ -626,19 +627,17 @@ int fake_acquire_graph_staging(void *, uint32_t, size_t bytes, size_t alignment,
     };
     // Grow-only and content-preserving, as the platform's staging is: the
     // recorders' objects are already in this block's prefix.
-    if (bytes > g_fake->definition_bytes) {
+    if (bytes > g_fake->graph_image_bytes) {
         std::vector<uint8_t> staging(bytes + alignment, 0);
         void *new_base = align(staging);
-        if (g_fake->definition_bytes != 0) {
-            std::memcpy(
-                new_base, g_fake->definition_staging.data() + g_fake->definition_offset, g_fake->definition_bytes
-            );
+        if (g_fake->graph_image_bytes != 0) {
+            std::memcpy(new_base, g_fake->graph_staging.data() + g_fake->graph_image_offset, g_fake->graph_image_bytes);
         }
-        g_fake->definition_offset = static_cast<uint8_t *>(new_base) - staging.data();
-        g_fake->definition_staging = std::move(staging);
-        g_fake->definition_bytes = bytes;
+        g_fake->graph_image_offset = static_cast<uint8_t *>(new_base) - staging.data();
+        g_fake->graph_staging = std::move(staging);
+        g_fake->graph_image_bytes = bytes;
     }
-    *stage = g_fake->definition_staging.data() + g_fake->definition_offset;
+    *stage = g_fake->graph_staging.data() + g_fake->graph_image_offset;
     return 0;
 }
 // The carrier stands in for the launch package: the section is copied into
@@ -682,11 +681,11 @@ int fake_acquire_scheduler_state_storage(
     return 0;
 }
 
-void fake_get_graph_definition_staging(void *, uint32_t, void **addr, size_t *size) {
+void fake_get_graph_staging(void *, uint32_t, void **addr, size_t *size) {
     if (addr != nullptr) {
-        *addr = g_fake->definition_bytes == 0 ? nullptr : g_fake->definition_staging.data() + g_fake->definition_offset;
+        *addr = g_fake->graph_image_bytes == 0 ? nullptr : g_fake->graph_staging.data() + g_fake->graph_image_offset;
     }
-    if (size != nullptr) *size = g_fake->definition_bytes;
+    if (size != nullptr) *size = g_fake->graph_image_bytes;
 }
 
 // The grow the platform now owns, as the sequence the bump used to run itself.
@@ -765,6 +764,8 @@ const HostApiOps &fake_ops() {
         r.acquire_run_image_staging = fake_acquire_run_image_staging;
         r.acquire_scheduler_notifications = [](void *, uint32_t, SchedulerNotificationPurpose purpose, size_t count,
                                                SchedulerDoneNotifications *out) {
+            if (purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && g_fake->calendar_counter_status != 0)
+                return g_fake->calendar_counter_status;
             return scheduler_test::acquire_notifications(purpose, count, out);
         };
         r.host_phase_pool_arm = [](void *, uint32_t, int) -> void * {
@@ -776,7 +777,7 @@ const HostApiOps &fake_ops() {
         };
         r.acquire_graph_staging = fake_acquire_graph_staging;
         r.publish_graph_section = fake_publish_graph_section;
-        r.get_graph_definition_staging = fake_get_graph_definition_staging;
+        r.get_graph_staging = fake_get_graph_staging;
         r.acquire_scheduler_state_storage = fake_acquire_scheduler_state_storage;
         r.declare_caller_device_writes = fake_declare_caller_device_writes;
         r.caller_device_span_written_by_other_run = fake_caller_device_span_written_by_other_run;
@@ -1334,11 +1335,11 @@ TEST_F(HbgBindLedgerTest, AllMetadataSourcesSurviveBindAndPublishInOrder) {
     uint64_t packed_bytes = 0;
     EXPECT_EQ(fake_.phase_records_of(HostPhaseKind::BindGraphPack, &packed_bytes), 1u);
     EXPECT_GT(packed_bytes, 0u);
-    // A5 records the aligned pack allocation and publishes through the last framed Definition.
+    // A5 records the aligned pack allocation and publishes through the last framed Graph.
     EXPECT_EQ(
-        packed_bytes, native ? (fake_.published_section.size() + GRAPH_DEFINITION_OBJECT_ALIGN - 1) &
-                                   ~(GRAPH_DEFINITION_OBJECT_ALIGN - 1) :
-                               fake_.published_section.size()
+        packed_bytes,
+        native ? (fake_.published_section.size() + GRAPH_IMAGE_OBJECT_ALIGN - 1) & ~(GRAPH_IMAGE_OBJECT_ALIGN - 1) :
+                 fake_.published_section.size()
     );
     auto *image_target = pending.device_target;
     const auto image_bytes = pending.bytes;
@@ -1381,14 +1382,14 @@ TEST_F(HbgBindLedgerTest, DelayedGraphRecordingKeepsItsOwningSubmitIndex) {
     const auto graph_submit = find_phase(HostPhaseKind::OrchGraphSubmit);
     const auto ordinary_submit = find_phase(HostPhaseKind::OrchSubmitTask);
     const auto sub_task = find_phase(HostPhaseKind::OrchRecordSubTask);
-    const auto definition = find_phase(HostPhaseKind::OrchBuildDefinition);
+    const auto recorded_graph = find_phase(HostPhaseKind::OrchBuildGraphImage);
     ASSERT_NE(graph_submit, records.end());
     ASSERT_NE(ordinary_submit, records.end());
     ASSERT_NE(sub_task, records.end());
-    ASSERT_NE(definition, records.end());
+    ASSERT_NE(recorded_graph, records.end());
     EXPECT_EQ(ordinary_submit->index, graph_submit->index + 1);
     EXPECT_EQ(sub_task->index, graph_submit->index);
-    EXPECT_EQ(definition->index, graph_submit->index);
+    EXPECT_EQ(recorded_graph->index, graph_submit->index);
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }
 
@@ -1418,26 +1419,26 @@ TEST_F(HbgBindLedgerTest, ConcurrentGraphRecordingsKeepTheirOwnSubmitIndices) {
     const auto shells = phases(HostPhaseKind::OrchGraphSubmit);
     const auto ordinary = phases(HostPhaseKind::OrchSubmitTask);
     const auto subtasks = phases(HostPhaseKind::OrchRecordSubTask);
-    const auto definitions = phases(HostPhaseKind::OrchBuildDefinition);
+    const auto graphs = phases(HostPhaseKind::OrchBuildGraphImage);
     ASSERT_EQ(shells.size(), 2u);
     ASSERT_EQ(ordinary.size(), 17u);
     ASSERT_EQ(subtasks.size(), 5u);
-    ASSERT_EQ(definitions.size(), 2u);
+    ASSERT_EQ(graphs.size(), 2u);
     EXPECT_EQ(fake_.phase_records.dropped_records(), 0u);
     EXPECT_EQ(shells[1].index, shells[0].index + 1);
     EXPECT_EQ(ordinary[0].index, shells[1].index + 1);
-    EXPECT_NE(definitions[0].thread_id, definitions[1].thread_id);
-    for (const HostPhaseRecord &definition : definitions) {
-        ASSERT_TRUE(definition.payload == 2 || definition.payload == 3);
-        const uint32_t owning_index = shells[definition.payload - 2].index;
-        EXPECT_EQ(definition.index, owning_index);
+    EXPECT_NE(graphs[0].thread_id, graphs[1].thread_id);
+    for (const HostPhaseRecord &recorded_graph : graphs) {
+        ASSERT_TRUE(recorded_graph.payload == 2 || recorded_graph.payload == 3);
+        const uint32_t owning_index = shells[recorded_graph.payload - 2].index;
+        EXPECT_EQ(recorded_graph.index, owning_index);
         size_t own_subtasks = 0;
         for (const HostPhaseRecord &subtask : subtasks) {
-            if (subtask.thread_id != definition.thread_id) continue;
+            if (subtask.thread_id != recorded_graph.thread_id) continue;
             ++own_subtasks;
             EXPECT_EQ(subtask.index, owning_index);
         }
-        EXPECT_EQ(own_subtasks, definition.payload);
+        EXPECT_EQ(own_subtasks, recorded_graph.payload);
     }
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }
@@ -1459,11 +1460,11 @@ TEST_F(HbgBindLedgerTest, SchedulerModeChangesPublishOnlyThisRunsSources) {
     const bool a5 = std::strcmp(get_platform(), "a5sim") == 0;
     uint32_t resident_mode = 0;
     // A5 publishes a calendar control for ordinary, MIX and Graph tasks.
-    // Both architectures carry Definitions through the launch package.
+    // Both architectures carry Graphs through the launch package.
     for (TestOrchEntryFunc entry : {ordinary_orch_entry, recording_orch_entry, mixed_orch_entry, ordinary_orch_entry}) {
         SCOPED_TRACE(entry == recording_orch_entry ? "graph" : entry == mixed_orch_entry ? "mixed" : "ordinary");
         const bool resident = a5;
-        const bool definitions = entry == recording_orch_entry;
+        const bool graphs = entry == recording_orch_entry;
         fake_.copy_count = 0;
         fake_.copies.clear();
         fake_.section_publications = 0;
@@ -1474,7 +1475,7 @@ TEST_F(HbgBindLedgerTest, SchedulerModeChangesPublishOnlyThisRunsSources) {
         const auto &pending = runtime.pending_publication();
         // A5 publishes the calendar rows and the control as separate regions.
         ASSERT_EQ(pending.prerequisites.size(), resident ? 2u : 0u);
-        EXPECT_EQ(fake_.section_publications, definitions ? 1u : 0u);
+        EXPECT_EQ(fake_.section_publications, graphs ? 1u : 0u);
         std::vector<void *> destinations;
         std::vector<std::vector<uint8_t>> snapshots;
         for (const auto &region : pending.prerequisites) {
@@ -1564,9 +1565,9 @@ TEST_F(HbgBindLedgerTest, SchedulerPublicationFailureAllowsFreshModeSelection) {
                 EXPECT_EQ(runtime.dev.scheduler_bootstrap.worker_context_base, 0u);
             }
             fake_.fail_copy_on = 0;
-            const bool definitions = entry != recording_orch_entry;
+            const bool graphs = entry != recording_orch_entry;
             const bool resident = a5;
-            eps_ = {definitions ? recording_orch_entry : ordinary_orch_entry, capture_orch_bind};
+            eps_ = {graphs ? recording_orch_entry : ordinary_orch_entry, capture_orch_bind};
             ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
             const auto &replacement = runtime.pending_publication();
             ASSERT_EQ(replacement.prerequisites.size(), resident ? 2u : 0u);
@@ -2724,6 +2725,27 @@ TEST_F(HbgBindLedgerTest, ManagedStagingStatusReachesThePrepareCallerUnchanged) 
         EXPECT_EQ(fake_.orchestration_count, 0u);
         EXPECT_EQ(fake_.copy_count, 0);
     }
+}
+
+TEST_F(HbgBindLedgerTest, CalendarCounterWaitResumesBuiltPlanAndPublishesOnce) {
+    if (std::strcmp(get_platform(), "a5sim") != 0) GTEST_SKIP() << "A5 calendar";
+    fake_.retain_plan = true;
+    fake_.calendar_counter_status = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+    eps_ = {recording_orch_entry, capture_orch_bind};
+    ChipStorageTaskArgs args;
+    {
+        Runtime attempt;
+        init_runtime(attempt);
+        ASSERT_EQ(bind(attempt, args, nullptr, 0), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+    }
+    ASSERT_NE(fake_.prepare_plan, nullptr);
+    fake_.calendar_counter_status = 0;
+    Runtime resumed;
+    init_runtime(resumed);
+    auto cleanup = cleanup_runtime(resumed);
+    ASSERT_EQ(bind(resumed, args, nullptr, 0), 0);
+    EXPECT_EQ(fake_.orchestration_count, 1u);
+    EXPECT_EQ(publish_run_image_impl(&resumed, &api_), 0);
 }
 
 TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAndPublishesOnce) {

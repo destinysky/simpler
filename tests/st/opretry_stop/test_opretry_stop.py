@@ -213,7 +213,7 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
     keepalive, tensors, hosts = [], {}, {}
 
     def allocate(rank, count, dtype, initial):
-        target = worker.alloc_child_tensor(rank, (count,), dtype)
+        target = worker.device_memory(worker_id=rank).malloc(count * 4)
         staging = worker.create_buffer(count * 4)
         staging.shm.buf[:] = array.array("f" if dtype == DataType.FLOAT32 else "I", [initial] * count).tobytes()
         worker.copy_to(target, staging)

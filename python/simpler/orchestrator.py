@@ -38,11 +38,12 @@ import contextlib
 import operator
 import threading
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from typing import Any, cast
 
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
-from .buffer import AddressSpace, Buffer, _wrap_heap_allocation
+from .buffer import AddressSpace, Buffer
 from .callable_identity import CallableHandle
 from .task_interface import (
     ArgDirection,
@@ -63,6 +64,7 @@ from .task_interface import (
     _remote_sidecar_for,
     _RemoteTaskArgsSidecar,
     _validate_remote_sidecar_access,
+    get_element_size,
 )
 from .workspace_config import WorkspaceEngines
 
@@ -124,7 +126,7 @@ def _with_mpi_host_directions(
 ) -> _RemoteTaskArgsSidecar:
     sig_count = chip.sig_count
     directions = tuple(chip.sig(i) if i < sig_count else ArgDirection.SCALAR for i in range(args.tensor_count()))
-    return _RemoteTaskArgsSidecar(sidecar.tensors, sidecar.inline_payload, directions)
+    return replace(sidecar, host_directions=directions)
 
 
 def _reject_remote_sidecar_args(args: object, *, kind: str) -> None:
@@ -368,6 +370,10 @@ class Orchestrator:
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             self._worker._require_local_next_level_target(cpp_worker_id, api="submit_next_level")
         c_args, explicit_remote_sidecar = _split_next_level_args(args)
+        if self._worker is not None:
+            c_args, explicit_remote_sidecar = self._worker._bind_domain_contexts(
+                c_args, explicit_remote_sidecar, cpp_worker_id
+            )
         if target_namespace == "REMOTE_TASK_DISPATCHER" or remote_chip:
             if remote_chip:
                 eligible_worker_ids = (cpp_worker_id,)
@@ -406,7 +412,7 @@ class Orchestrator:
             final_worker_ids = _remote_data_eligible_worker_ids(remote_sidecar, eligible_worker_ids)
             if worker is not None:
                 worker._adopt_remote_sidecar_refs((remote_sidecar,))
-                worker._record_touched_identities(c_args)
+                worker._record_touched_identities(c_args, provenance_locked=needs_prov)
             _admit_task_submission(self._worker)
             return self._o.submit_next_level(
                 digest, kind, target_namespace, c_args, cfg, cpp_worker_id, final_worker_ids, remote_sidecar
@@ -433,6 +439,12 @@ class Orchestrator:
         a mapping from every submitted worker id to its own sequence (possibly empty).
         Only listed missions launch; algorithm participation is the caller's responsibility.
         Returns one opaque ``TaskHandle`` for the group DAG node.
+
+        Device-side push/notify peers belong in the same Run and should be
+        submitted as one group with disjoint member buffers. Per-card blocking
+        Runs can strand a waiter before its producer is admitted. Peer writes
+        are not inferred from local tensor tags; device signals and completion
+        tokens establish the cross-card payload dependencies.
         """
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_next_level_group")
         cfg = config if config is not None else CallConfig()
@@ -479,8 +491,10 @@ class Orchestrator:
         c_args_list = []
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False
-        for args in args_list:
+        for args, target_id in zip(args_list, worker_ids):
             c_args, sidecar = _split_next_level_args(args)
+            if self._worker is not None:
+                c_args, sidecar = self._worker._bind_domain_contexts(c_args, sidecar, target_id)
             c_args_list.append(c_args)
             explicit_remote_sidecars.append(sidecar)
             has_explicit_remote_sidecar = has_explicit_remote_sidecar or sidecar is not None
@@ -558,7 +572,7 @@ class Orchestrator:
                 worker._adopt_remote_sidecar_refs(remote_sidecars)
             if worker is not None:
                 for c_args in c_args_list:
-                    worker._record_touched_identities(c_args)
+                    worker._record_touched_identities(c_args, provenance_locked=bool(member_checks))
             _admit_task_submission(self._worker)
             return self._o.submit_next_level_group(
                 digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
@@ -832,7 +846,7 @@ class Orchestrator:
         handle._require_live()
         absolute = self._global_copy_range(handle, buffer=buffer, offset=offset, nbytes=size)
         handle.member(rank)
-        if not handle.workers and not handle.borrowed:
+        if handle._global and not handle.borrowed:
             if writing:
                 self._worker._copy_to_global_domain(handle, rank, data, absolute)
                 return None
@@ -981,22 +995,25 @@ class Orchestrator:
         with self._control_admission("device_memory_info"):
             return self._o.device_memory_info(int(worker_id))
 
-    # A Worker is the only allocator. The Orchestrator exposes thin wrappers that delegate to the
-    # bound Worker's implementation so an orchestration fn can allocate / copy / free without reaching
-    # for the Worker — each forwards to the Worker's no-lease in-run path (the run already holds it).
-
     def alloc_child_tensor(self, worker_id: int, shapes: tuple[int, ...], dtype: DataType) -> Buffer:
-        """Allocate device memory on next-level ``worker_id`` sized for ``shapes`` × ``dtype``; returns a
-        DEVICE_MALLOC ``Buffer``. Delegates to ``Worker.alloc_child_tensor``."""
+        """Allocate a caller-owned device buffer for a tensor on a next-level chip."""
         if self._worker is None:
             raise RuntimeError("orch.alloc_child_tensor requires a Worker context")
-        return self._worker.alloc_child_tensor(int(worker_id), tuple(shapes), dtype)
+        rank = int(worker_id)
+        nbytes = get_element_size(dtype)
+        for extent in shapes:
+            dim = int(extent)
+            if dim < 0:
+                raise ValueError("tensor dimensions must be nonnegative")
+            nbytes *= dim
+        self._worker._check_chip_worker_id(rank)
+        return self._worker._malloc_device_buffer(rank, nbytes, exportable=False)
 
     def free(self, handle: Buffer) -> None:
-        """Free a device ``Buffer`` (from ``alloc_child_tensor``). Delegates to ``Worker.free``."""
+        """Release a device buffer through the chip that allocated it."""
         if self._worker is None:
             raise RuntimeError("orch.free requires a Worker context")
-        self._worker.free(handle)
+        self._worker._free_device_buffer(handle)
 
     def copy_to(self, dst: Buffer, src, *, dst_offset: int = 0, src_offset: int = 0, nbytes: int | None = None) -> None:
         """H2D: copy ``nbytes`` from ``src_offset`` in host ``src`` to ``dst_offset`` in device
@@ -1029,13 +1046,7 @@ class Orchestrator:
         """
         _check_domain_initializer_context(self._worker, "Orchestrator.alloc")
         assert self._worker is not None, "orch.alloc requires an L3+ orchestration context"
-        shape_t = tuple(int(s) for s in shape)
-        identity = self._worker._burn_buffer_identity()
-        # alloc keys the synthetic producer slot by the ref's canonical identity (not a raw VA), so a
-        # consumer named via handle.tensor(...) dependency-wires to it. Same managed backing as
-        # worker.alloc_shared_tensor; additionally registered as an L3-L2 orch-comm host buffer.
-        va, descriptor = self._o._alloc_shared_buffer(list(shape_t), dtype, identity)
-        handle = _wrap_heap_allocation(int(va), descriptor, identity, f"L{self._worker.level}")
+        handle = self._worker._alloc_heap_tensor(self, shape, dtype)
         self._worker._register_worker_chip_orch_comm_host_buffer(handle)
         return handle
 
@@ -1051,6 +1062,12 @@ class Orchestrator:
 
     def _begin_run(self) -> int:
         return int(self._o._begin_run())
+
+    def _request_parent_cancel(self, run_id: int) -> None:
+        self._o._request_parent_cancel(run_id)
+
+    def _abandon_parent_cancel(self, run_id: int) -> None:
+        self._o._abandon_parent_cancel(run_id)
 
     def _close_run_submission(self, run_id: int) -> None:
         self._o._close_run_submission(run_id)
@@ -1071,7 +1088,10 @@ class Orchestrator:
         return bool(self._o._wait_run_for(run_id, timeout_seconds))
 
     def _run_done(self, run_id: int) -> bool:
-        return bool(self._o._run_done(run_id))
+        return bool(self._o._run_done(run_id) or self._run_cancel_cleanup_failed(run_id))
+
+    def _run_cancel_cleanup_failed(self, run_id: int) -> bool:
+        return bool(self._o._run_cancel_cleanup_failed(run_id))
 
     def _release_run(self, run_id: int) -> None:
         self._o._release_run(run_id)

@@ -284,12 +284,12 @@ static int publish_graph_section(
     );
 }
 
-static void get_graph_definition_staging(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size) {
+static void get_graph_staging(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size) {
     if (addr != nullptr) *addr = nullptr;
     if (size != nullptr) *size = 0;
     if (runner_ctx == nullptr) return;
     try {
-        static_cast<WseHostRunner *>(runner_ctx)->get_graph_definition_staging(pipeline_slot, addr, size);
+        static_cast<WseHostRunner *>(runner_ctx)->get_graph_staging(pipeline_slot, addr, size);
     } catch (...) {}
 }
 
@@ -468,7 +468,7 @@ static const HostApiOps g_host_api_ops = {
     .acquire_retained_temp = acquire_retained_temp,
     .acquire_graph_staging = acquire_graph_staging,
     .publish_graph_section = publish_graph_section,
-    .get_graph_definition_staging = get_graph_definition_staging,
+    .get_graph_staging = get_graph_staging,
     .acquire_scheduler_state_storage = acquire_scheduler_state_storage,
     .record_scheduler_runtime_mode = record_scheduler_runtime_mode,
     .acquire_sm_mirror = acquire_sm_mirror,
@@ -593,9 +593,8 @@ int finalize_device(DeviceContextHandle ctx) {
     }
 }
 
-const char *simpler_get_init_error_ctx(DeviceContextHandle) {
-    // Sim does not retain a context-specific initialization diagnostic.
-    return nullptr;
+const char *simpler_get_init_error_ctx(DeviceContextHandle ctx) {
+    return ctx ? static_cast<WseHostRunner *>(ctx)->initialization_error() : nullptr;
 }
 
 int simpler_init(
@@ -618,6 +617,8 @@ int simpler_init(
 
     WseHostRunner *runner = static_cast<WseHostRunner *>(ctx);
 
+    runner->set_initialization_error("");
+
     // Latching the identity is the first thing this entry does, so a context
     // that already belongs to kernel mode is refused before any process- or
     // runner-state mutation below. Latching PROGRAM is idempotent, which is
@@ -627,6 +628,13 @@ int simpler_init(
     if (latch_rc != 0) {
         LOG_ERROR("simpler_init: refused — this context already belongs to kernel mode");
         return latch_rc;
+    }
+
+    try {
+        runner->bind_group_memory(device_id);
+    } catch (const std::exception &error) {
+        runner->set_initialization_error(error.what());
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
 
     runner->set_program_initialized(false);
@@ -685,6 +693,7 @@ int simpler_init(
     try {
         runner->initialize_fixed_memory();
     } catch (const std::exception &error) {
+        runner->set_initialization_error(error.what());
         LOG_ERROR("WSE fixed memory initialization failed: %s", error.what());
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1422,7 +1431,7 @@ int simpler_run(
 // exists only onboard. So depth-2 pipelining is unreachable here rather than
 // switched off, and every overlap-dependent path in the shared runner base is
 // dead code when built for sim.
-int supports_concurrent_native_prepare_ctx(DeviceContextHandle) { return 0; }
+int supports_concurrent_native_prepare_ctx(DeviceContextHandle) { return PTO_NATIVE_PREPARE_UNAVAILABLE; }
 
 // Same reason, one step further on: with no second launched run reachable here,
 // there is never a predecessor to order anything behind. The entry exists so the

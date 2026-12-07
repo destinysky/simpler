@@ -134,8 +134,11 @@ public:
         opretry_retry_count_ = retry_count;
     }
 
-    // GIVE_UP stops the children; run-owned resources then retire with the tree.
+    // Reports GIVE_UP without implying that child teardown has completed.
     bool opretry_gave_up() const { return scheduler_.opretry_gave_up(); }
+
+    // Stop new dispatches while keeping child control endpoints available for terminal recovery.
+    void stop_dispatch_for_close() { scheduler_.stop_dispatch_for_close(); }
 
     // Shut down the Scheduler thread and release resources.
     void close();

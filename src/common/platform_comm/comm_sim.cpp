@@ -34,6 +34,7 @@
  */
 
 #include "platform_comm/comm.h"
+#include "platform_comm/domain_allocation_views.h"
 #include "platform_comm/comm_context.h"
 
 #include <cerrno>
@@ -202,6 +203,7 @@ struct GlobalPeerMapping {
 };
 
 struct GlobalDomainAllocation {
+    bool release_failed = false;
     ~GlobalDomainAllocation() {
         if (local_base != nullptr) {
             munmap(local_base, mapping_size);
@@ -715,6 +717,37 @@ extern "C" int comm_alloc_domain_windows(
     return -1;
 }
 
+extern "C" int comm_query_domain_allocation(
+    CommHandle h, uint64_t allocation_id, CommAllocationSpan *spans, size_t capacity, size_t *count_out
+) try {
+    if (count_out == nullptr) return -1;
+    *count_out = 0;
+    if (h == nullptr) return -1;
+    const auto found = h->domain_allocations.find(allocation_id);
+    if (found == h->domain_allocations.end() || !found->second) return -1;
+    const auto &owner = *found->second;
+    if (!owner.host_ctx || owner.mmap_base == nullptr || owner.nranks <= 0 ||
+        owner.nranks > static_cast<int>(COMM_MAX_RANK_NUM) || owner.mmap_size <= HEADER_SIZE)
+        return -1;
+    const size_t rank_count = static_cast<size_t>(owner.nranks);
+    const size_t payload_bytes = owner.mmap_size - HEADER_SIZE;
+    if (payload_bytes % rank_count != 0) return -1;
+    const size_t window_bytes = payload_bytes / rank_count;
+    std::vector<CommAllocationSpan> views;
+    views.reserve(rank_count + 1);
+    views.push_back({reinterpret_cast<uint64_t>(owner.host_ctx.get()), sizeof(CommContext)});
+    const auto mapping_base = reinterpret_cast<uint64_t>(owner.mmap_base);
+    if (owner.mmap_size > std::numeric_limits<uint64_t>::max() - mapping_base) return -1;
+    const auto base = mapping_base + HEADER_SIZE;
+    for (size_t rank = 0; rank < rank_count; ++rank) {
+        views.push_back({base + rank * window_bytes, window_bytes});
+    }
+    return simpler::comm::publish_domain_allocation_views(views, spans, capacity, count_out);
+} catch (...) {
+    if (count_out != nullptr) *count_out = 0;
+    return -1;
+}
+
 extern "C" int
 comm_release_domain_windows(CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank) try {
     // The shm header's `destroy_count` atomic is the subset-scoped release
@@ -869,7 +902,8 @@ extern "C" int comm_global_domain_import(
         return -1;
     }
     auto &allocation = it->second;
-    if (descriptor_count != allocation->nranks || allocation->host_ctx != nullptr) {
+    if (descriptor_count != allocation->nranks || allocation->host_ctx != nullptr ||
+        !allocation->peer_mappings.empty() || allocation->release_failed) {
         return -1;
     }
 
@@ -890,7 +924,7 @@ extern "C" int comm_global_domain_import(
     ctx->rankId = allocation->rank;
     ctx->rankNum = allocation->nranks;
     ctx->winSize = allocation->mapping_size;
-    std::vector<GlobalPeerMapping> peer_mappings;
+    auto &peer_mappings = allocation->peer_mappings;
     peer_mappings.reserve(allocation->nranks - 1);
     for (uint32_t rank = 0; rank < allocation->nranks; ++rank) {
         const auto *descriptor = rank_order[rank];
@@ -917,7 +951,6 @@ extern "C" int comm_global_domain_import(
         ctx->windowsOut[rank] = reinterpret_cast<uint64_t>(base);
     }
 
-    allocation->peer_mappings = std::move(peer_mappings);
     *device_ctx_out = reinterpret_cast<uint64_t>(ctx.get());
     allocation->host_ctx = std::move(ctx);
     return 0;
@@ -929,12 +962,34 @@ extern "C" int comm_global_domain_import(
     return -1;
 }
 
+extern "C" int comm_global_domain_unmap(uint64_t domain_id) try {
+    std::scoped_lock lock(global_domain_allocations_mutex);
+    const auto found = global_domain_allocations.find(domain_id);
+    if (found == global_domain_allocations.end()) return 0;
+    auto &allocation = found->second;
+    if (allocation->release_failed) return -1;
+    for (auto &mapping : allocation->peer_mappings) {
+        if (mapping.base == nullptr) continue;
+        if (munmap(mapping.base, mapping.size) != 0) {
+            allocation->release_failed = true;
+            return -1;
+        }
+        mapping.base = nullptr;
+    }
+    allocation->peer_mappings.clear();
+    allocation->host_ctx.reset();
+    return 0;
+} catch (...) {
+    return -1;
+}
+
 extern "C" int comm_global_domain_release(uint64_t domain_id) try {
     std::scoped_lock lock(global_domain_allocations_mutex);
     auto it = global_domain_allocations.find(domain_id);
     if (it == global_domain_allocations.end()) {
         return 0;
     }
+    if (it->second->release_failed || it->second->host_ctx != nullptr || !it->second->peer_mappings.empty()) return -1;
     global_domain_allocations.erase(it);
     return 0;
 } catch (const std::exception &e) {

@@ -9,8 +9,8 @@ For the broader picture see
 kernels sit in the L0–L6 layering),
 [task-flow.md](task-flow.md) (end-to-end task data flow), and
 [chip-level-arch.md](chip-level-arch.md) (Host / AICPU / AICore tiers).
-The kernel-author contract for the `host_build_graph` runtime is not
-covered here; this guide is `tensormap_and_ringbuffer`-specific.
+The SPMD argument layout below is specific to `tensormap_and_ringbuffer`.
+The register-state contract also applies to `host_build_graph`.
 
 ---
 
@@ -42,6 +42,19 @@ The constants live in
 [`src/{a2a3,a5}/runtime/tensormap_and_ringbuffer/common/intrinsic.h`](../src/a2a3/runtime/tensormap_and_ringbuffer/common/intrinsic.h);
 treat them as private to the runtime and always go through the
 accessor functions defined in that header.
+
+### Register state at incore entry
+
+On A2/A3 and A5 hardware, both TMR and HBG initialize registers before each
+callable. An AIV starts in Normal mode with a full vector mask. A callable
+that needs Count mode switches to it and writes the element count.
+An AIC starts with zero padding and, on A2/A3, the full L1 range for 3D
+loads. On A5, the GM-to-L1 (AIC) and GM-to/from-UB (AIV) copy loops start
+with one inner and one outer iteration. Atomic accumulation starts disabled
+on both core types. A5 preserves the active PMU enable bit (`CTRL[0]`) and
+the floating-point saturation policy (`CTRL[48]`). It sets bits 60 and 3
+to their SDK defaults of one, clears the remaining writable CTRL bits,
+and resets `ST_ATOMIC_CFG` to `0x24` with accumulation disabled.
 
 ### Reporting invalid kernel data (A2/A3 TMR)
 
@@ -488,6 +501,40 @@ sums into the existing `NotifPerfResult`. Build the producer once
 with `-DCCE_AICORE_ARCH=dav-c220-cube` for AIC and once with
 `-DCCE_AICORE_ARCH=dav-c220-vec` for AIV; both findings need the
 AIC/AIV comparison to be meaningful.
+
+## Reporting invalid kernel data
+
+In A2/A3 TMR, check data-dependent indices before using them to compute a
+memory address, or before publishing a computed index as an output. Apply the
+operator's valid-row and mask rules before the check. Pass the argument number
+and bounds when the caller needs the offending value.
+
+```cpp
+#include "kernel_error_api.h"
+
+// Inside kernel_entry, after reading a valid row's signed index.
+if (index < 0 || index >= vocab_size) {
+    auto ctx = get_async_ctx(args);
+    KernelErrorDetail detail{index, 0, vocab_size, 0};  // argument 0, upper bound exclusive
+    report_kernel_error(ctx, KernelErrorCode::INDEX_OUT_OF_RANGE, detail);
+    return;
+}
+```
+
+The two-argument form reports just the error code. A negative `arg_index`
+also reports the code alone. The first report wins, including its choice
+of whether to supply argument details. The scheduler associates
+the failure with its task, function and block before consumers can run. In
+Program mode the Host can read the original error from that execution's result.
+In Kernel mode the framework observes failure when it synchronizes the
+execution stream or replays the captured graph. A kernel waiting for a peer
+can poll `kernel_cancel_requested(ctx)` from `kernel_cancellation_api.h` and
+return when cancellation is requested.
+
+After a failed dispatch the caller stops submitting dependent work. The
+runtime retains buffers and communication resources while a participant or
+asynchronous request may still use them. Successful work on a new stream
+only establishes the health of that particular operation.
 
 ## 6. Related
 

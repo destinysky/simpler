@@ -13,12 +13,24 @@ A Core's block starts after the **full capacities** of preceding Cores.
 Applications query each window so their layouts also work on platforms that
 map the windows at different device addresses.
 
-Four consecutive Device IDs share one GM domain in a local L3 Worker.
+The WSE spec sets `hardware.devices_per_gm_domain` to four. In a local L3
+Worker, each consecutive group of four Device IDs shares one GM domain.
 Devices 0–3 address domain 0, Devices 4–7 address domain 1, and so on.
-The grouping uses physical simulation Device IDs even when only a subset
-participates. The spec sets the capacity of **one domain** with
+An L3 Worker may start any subset in any order. Each domain belongs to that
+Worker. Its lowest participating Device ID accounts for the full GM capacity
+in `committed_device_memory`. The spec sets the capacity of **one domain** with
 `hardware.global_memory_bytes`. Zero disables its window. Each standalone L2
 Worker and each new L3 Worker initializes its own storage.
+
+During local L3 startup the parent creates a private directory and passes its
+path and the physical Device list to each child. After fork, the WSE runtime
+uses its compiled spec to map the participating GM domains at distinct offsets
+in the group's sparse backing file. The parent removes
+the directory after all children have attached. Their mappings remain valid
+until their native contexts are destroyed, including across device
+finalization and reinitialization on the same context. A child that cannot
+attach fails Worker initialization and reports its Device and the reason.
+
 Host copies can populate both local and global windows. Moving data from
 global memory to a Core during execution requires a separate transfer.
 
@@ -40,13 +52,14 @@ from simpler.task_interface import DataType
 worker = Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=0)
 worker.init()
 try:
-    core3 = worker.get_base_addr(coreid=3)
+    memory = worker.device_memory()
+    core3 = memory.get_base_addr(coreid=3)
     data = torch.arange(16, dtype=torch.float32)
     address = core3 + 128
     worker.copy_to(address, data)
     tensor = address.tensor(shapes=(16,), dtype=DataType.FLOAT32)
 
-    global_memory = worker.get_base_addr(memory="global")
+    global_memory = memory.get_base_addr(memory="global")
     worker.copy_to(global_memory + 128, data)
 finally:
     worker.close()
@@ -56,19 +69,40 @@ finally:
 `get_base_addr(memory="local", coreid=0)`. Global memory takes no Core ID. When global memory is disabled, querying it reports that
 the window is unavailable.
 
-At L3, query GM through each participating child. For a Worker configured
-with `device_ids=[0, 1]`, these addresses refer to the same bytes:
+At L3, select a child explicitly with `worker.device_memory(worker_id=...)`.
+The rank indexes the configured Device list. For `device_ids=[3, 1]`,
+child 0 is Device 3 and child 1 is Device 1. Both addresses refer to the same
+KV bytes in domain 0, and Device 1 accounts for its capacity.
 
 ```python
 kv_offset = 4096
-producer_kv = worker.get_base_addr(memory="global", worker_id=0) + kv_offset
-consumer_kv = worker.get_base_addr(memory="global", worker_id=1) + kv_offset
+producer_kv = worker.device_memory(worker_id=0).get_base_addr(memory="global") + kv_offset
+consumer_kv = worker.device_memory(worker_id=1).get_base_addr(memory="global") + kv_offset
 ```
 
 Build the producer's Tensor argument from `producer_kv` and the consumer's
 from `consumer_kv`. Each handle belongs to its child process. Order the
 consumer submission after producer completion when it needs the updated KV.
-For `device_ids=[3, 4]`, the same queries address independent domains.
+For `device_ids=[3, 4]`, the same Host queries select GM 0 and GM 1.
+Every child maps both domains during Worker startup. A deployment identifies a
+KV page by its physical GM domain, byte offset, shape and element type. A WSE
+Host orchestration resolves that location in the executing Device's address
+space and passes it to the kernel as an ordinary Tensor.
+
+```cpp
+// On Device 4, read one 4 KiB page from Device 3's home GM.
+uint32_t shape[] = {1024};
+auto kv = rt_global_tensor(0, 4096, shape, 1, DataType::INT32);
+task.add_input(kv);
+```
+
+The PE can issue a normal `TLOAD` from this input and another from the same
+offset in its home GM. An inactive domain or a Tensor extending past its
+domain's capacity fails during orchestration. Mapping establishes
+addressability. For HBG dependency inference on overlapping ranges, resolve
+one Tensor for the allocation and derive its views from that Tensor so they
+share a buffer identity. The example waits for both producers to finish before
+submitting the consumer.
 
 Address arithmetic and copy offsets are in bytes. A derived address retains
 its original window identity and available length. Copies must fit in that
@@ -77,7 +111,7 @@ Application copies cannot write the runtime reservation. Layouts that need
 object-level overlap checks must also track the offset and length of each
 object placed within a window.
 
-## Asynchronous remote reads
+## Asynchronous DMA reads into local SRAM
 
 At Worker initialization wsesim starts one DMA thread per configured Core.
 All four PEs submit to their Core's engine. Each PE owns two descriptor slots
@@ -86,9 +120,14 @@ in the Core's runtime reserve. The SRAM report lists each pool as
 in `sync_memory`. Engines sleep while idle and are joined before the Worker
 releases its memory.
 
-A kernel includes `wse/dma.h` and supplies pointers into one remote Core's
-application SRAM and its own local application SRAM. For example, this reads
-three 64-byte rows starting 256 bytes apart into three adjacent local rows.
+A kernel includes `wse/dma.h`. The source can be its Device's home GM or
+another Core's application SRAM on the same Device. The destination is the
+issuing Core's application SRAM. On Device 4, for example, a PE can prefetch
+a KV page from GM 1. A DMA request using mapped GM 0 as its source is rejected
+at submission. That page remains accessible to a direct `TLOAD`.
+
+This example reads three 64-byte rows starting 256 bytes apart into three
+adjacent local rows.
 
 ```cpp
 wse::DmaTransfer copy{dst, src, 3, 64, 256, 64};
@@ -117,6 +156,13 @@ exercises two PEs on Core 6 reading Core 2. Chip swimlane capture shows the
 submitting PE and the executing DMA. Memory capture records the transferred
 rows and the subsequent local Tile reads separately. These CPU timestamps
 describe the observed run; chip bandwidth and latency require a timing model.
+
+To capture a home-GM prefetch, run the [KV page scene](../../../tests/st/wse/host_build_graph/shared_gm/test_shared_gm.py)
+with `--dma-prefetch` under the [access capture launcher](#trace-application-memory-in-wsesim) in `--mode all`.
+Device 4, Core 2, PE 2 submits a 4 KiB DMA from GM 1 and issues a direct `TLOAD`
+of the same page. After `dma_wait`, it loads the staged page from local SRAM.
+The scene checks both outputs against the original KV values. In the report,
+the DMA and direct `TLOAD` each account for one 4 KiB GM read.
 
 ## Lifetime
 
@@ -212,9 +258,31 @@ python -m simpler_setup.tools.wse.memory_report "$run_dir"
 | `merged_swimlane.json` | Open in Perfetto. Inspect PE instructions on the issuing kernel lane and DMA requests on the Core’s DMA lane. Swimlane and access records use the same capture ID and monotonic clock. |
 | `wse_memory_report.html` | Open locally. Filter replay by access path, adjust playback speed, and inspect the full window or zoom in on touched offsets. Earlier writes stay visible in the placement view. Compare measured remote traffic with declared expectations. |
 
+The single-device report opens with the Host and the captured memory windows in a fixed grid.
+Selecting a read or write draws an arrow in the direction the data moves. A local access
+highlights its Core. The adjacent event details show the issuing PE, byte ranges and matched
+kernel interval, with a link to the Perfetto trace from the same capture.
+
+For a large recording, export one PE's view with
+`python -m simpler_setup.tools.wse.memory_report "$run_dir" --task 1 --core 2 --pe 3 -o "$run_dir/task1-core2-pe3.html"`.
+The options select the displayed PE accesses and synchronization words after validation.
+Host transfers remain visible as deployment context. Placement shows writes from those
+displayed records. The capture-wide traffic totals, checks and original Perfetto trace
+remain available. Omit the selectors to replay all captured actors, including DMA.
+
+Pass `--task ID` to the **capture launcher** to record PE memory operands and synchronization
+for specific calendar tasks. Repeat the option to select multiple IDs. Task IDs belong to the
+submission's calendar and can repeat across submissions. In `--mode all`, Host transfers still
+cover the whole device run. The launcher rejects requested IDs that never execute. The
+`selected_tasks` field in the resolved capture and Perfetto memory metadata identifies the scope
+of measured traffic; the PE execution tracks retain the full calendar. Comparisons against
+whole-run expected byte counts and synchronization protocols require an unfiltered capture.
+Task-filtered capture rejects DMA completions because they do not carry a task ID.
+
 For DMA, the collector observes a completed engine request. Its source read and destination write
 share a request ID and completion timestamp. Row ranges exclude stride gaps, and transferred bytes
-include every row. The remote payload is counted once as a read; the destination write is local.
+include every row. A home-GM source contributes to its GM domain's read traffic. A source in
+another Core's SRAM contributes to remote reads. The destination write is local in both cases.
 The animation opens one step per DMA request and highlights the exact row ranges in both windows.
 For an example with two issuers and a strided request, run
 `tests.st.wse.host_build_graph.dma.test_dma_exchange` under the same launcher with `--sync`.
@@ -252,9 +320,14 @@ and measured reads and writes per Device, Core and PE.
 `wse_gm_layout.json` contains the same figures. Declare the KV once with its
 `gm_domain_id`, offset and length. Capacity and occupied ranges are counted
 once per domain, while traffic includes each executed read or write.
-Repeat with `--devices 3 4` in a fresh directory to exercise independent domains.
+Repeat with `--devices 3 4` in a fresh directory. In that run Device 4,
+Core 2, PE 2 reads two distinct KV pages from offset 4096 in the same kernel.
+Expect a 4096-byte `TLOAD` in GM 0 and another in GM 1, with 128 GiB total
+capacity. For `--devices 1 3` the consumer reads one shared page, with 64 GiB
+total capacity. Attribute traffic to the domain that owns the accessed
+address and to the Device, Core and PE that issued it.
 
-Use `--mode remote` for inter-Core reads and writes alone. Use `--mode all` to
+Use `--mode remote` for inter-Core SRAM and peer-domain GM reads and writes. Use `--mode all` to
 include local, global and Host traffic and see how storage was populated.
 The collector groups five public PTO calls: `TLOAD`, `TSTORE`, `TSTORE_FP`,
 `MGATHER` and `MSCATTER`. All CPU-supported overloads use the same boundary.

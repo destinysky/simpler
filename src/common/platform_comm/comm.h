@@ -85,6 +85,22 @@ enum { COMM_DOMAIN_ADMISSION_STOPPED = -8 };
 // Allocation reply ownership: zero means no result has been reported yet.
 enum { COMM_DOMAIN_OWNED = 1, COMM_DOMAIN_REJECTED = 2 };
 
+/** One published byte extent backed by a native communication allocation. */
+typedef struct CommAllocationSpan {
+    uint64_t addr;
+    uint64_t bytes;
+} CommAllocationSpan;
+
+/**
+ * Query all published context/window views of one live domain allocation.
+ * A null spans with zero capacity queries the required count. Insufficient
+ * capacity reports that count without writing any spans. Other failures set
+ * count_out to zero. The caller serializes this query with allocation/release.
+ */
+int comm_query_domain_allocation(
+    CommHandle h, uint64_t allocation_id, CommAllocationSpan *spans, size_t capacity, size_t *count_out
+);
+
 #define COMM_GLOBAL_DOMAIN_VERSION 2U
 #define COMM_GLOBAL_DOMAIN_HANDLE_BYTES 256U
 #define COMM_GLOBAL_DOMAIN_DESCRIPTOR_BYTES 288U
@@ -436,20 +452,27 @@ int comm_global_domain_prepare(
  *
  * descriptors must contain exactly one entry
  * for every dense domain rank.
- * The returned context and all imported mappings remain live until
- *
- * comm_global_domain_release().
+ * The returned context and imported mappings remain live until
+ * comm_global_domain_unmap(). The local owner window survives that operation.
  */
 int comm_global_domain_import(
     uint64_t domain_id, const CommGlobalDomainDescriptor *descriptors, size_t descriptor_count, uint64_t *device_ctx_out
 );
 
 /**
- * Release a prepared or imported Global CommDomain. This is local teardown.
- * The L4 owner is responsible for
- * draining all rank tasks before fanout.
+ * Release the local owner window after this rank has unmapped its imports.
+ * The coordinator must confirm all rank tasks are quiescent and every rank's
+ * unmap has succeeded before invoking release on any rank.
  */
 int comm_global_domain_release(uint64_t domain_id);
+
+/**
+ * Revoke this rank's peer imports while retaining its owner window.
+ *
+ * The caller must confirm that tasks using the domain have stopped before
+ * invoking unmap. Owner release requires successful unmap on every rank.
+ */
+int comm_global_domain_unmap(uint64_t domain_id);
 
 /**
  * Synchronize all ranks.
@@ -478,4 +501,8 @@ int comm_prepare_opretry(CommHandle h, int timeout_ms);
 
 #ifdef __cplusplus
 }
+static_assert(
+    std::is_trivially_copyable_v<CommAllocationSpan> && std::is_standard_layout_v<CommAllocationSpan> &&
+    sizeof(CommAllocationSpan) == 16
+);
 #endif

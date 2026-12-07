@@ -18,14 +18,16 @@
 #include <utility>
 #include <vector>
 
+#include "graph_execution.h"
 #include "graph_image_view.h"
 #include "region_plan.h"
+#include "scheduler/argument_metadata.h"
 #include "scheduler/scheduler_graph.h"
 #include "scheduler/wire_types.h"
 
 namespace simpler::percounter {
 
-/** One body task, as read from its SubTaskDefinition. */
+/** One body task, as read from its GraphSubTask. */
 struct BodyTaskShape {
     uint8_t active_mask;
     bool sync_start;
@@ -34,11 +36,15 @@ struct BodyTaskShape {
     int32_t total_required_subtasks;
     std::array<int32_t, PLATFORM_CORES_PER_BLOCKDIM> kernel_ids{};
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
+    bool observe_cache{false};
+    bool reads_parameter{false};
+    uint64_t min_internal_offset{UINT64_MAX};
+    CalendarArgumentPrefetch prefetch{};
 };
 
 enum class TemplateStatus : uint8_t {
     OK,
-    MALFORMED,    // the Definition contradicts itself; fails the bind
+    MALFORMED,    // the image cannot be decoded or bound
     UNSUPPORTED,  // a body task percounter does not run; the bind fails
 };
 
@@ -111,13 +117,19 @@ inline TemplateResult build_graph_template(
                     (shape.block_num < 1 || shape.block_num > UINT16_MAX / subtasks ||
                      shape.total_required_subtasks != shape.block_num * subtasks))
             return fail(TemplateStatus::MALFORMED, "inconsistent block and subtask counts", i);
+        if (shape.has_predicate && shape.total_required_subtasks != 1)
+            return fail(TemplateStatus::UNSUPPORTED, "a predicate on more than one block or lane", i);
         HostBodyTask &task = next.tasks[static_cast<size_t>(i)];
         task.subtask_total = static_cast<uint32_t>(shape.block_num * subtasks);
         task.active_mask = shape.active_mask;
         task.block_num = static_cast<uint32_t>(shape.block_num);
         task.sync_start = shape.sync_start;
         task.has_predicate = shape.has_predicate;
+        task.observe_cache = shape.observe_cache;
+        task.reads_parameter = shape.reads_parameter;
+        task.min_internal_offset = shape.min_internal_offset;
         task.kernel_ids = shape.kernel_ids;
+        task.prefetch = shape.prefetch;
         if (!dummy) task.timing_slot = shape.timing_slot;
         task.sink = !has_consumer[static_cast<size_t>(i)];
         if (task.sink) next.sink_subtask_total += task.subtask_total;
@@ -130,47 +142,102 @@ inline TemplateResult build_graph_template(
 }
 
 /**
- * Build a template from the already decoded Definition.
+ * Build a template from the already decoded Graph.
  *
- * Every read goes through upstream's bounded decoders, so a Definition the
+ * Every read goes through upstream's bounded decoders, so a Graph the
  * device would refuse to localize is refused here too, as MALFORMED.
  */
 inline TemplateResult read_graph_template(
     const GraphImageView &view, const GraphImageValue &object, uint64_t worker_count, HostGraphTemplate *out
 ) {
-    const Graph &definition = object.definition;
-    if (definition.task_count <= 0 || definition.task_count > SUB_TASK_MAX_NUM || definition.edge_count < 0)
-        return TemplateResult{TemplateStatus::MALFORMED, "the Definition's counts are out of range", -1};
+    const Graph &recorded_graph = object.graph;
+    GraphExecutionStorageLayout layout{};
+    if (!graph_execution_storage_layout(
+            recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
+            recorded_graph.edge_count, &layout, GraphArgumentStorage::KERNEL_ARGUMENTS
+        ))
+        return TemplateResult{TemplateStatus::MALFORMED, "the Graph's counts are out of range", -1};
 
-    const size_t n = static_cast<size_t>(definition.task_count);
+    const size_t n = static_cast<size_t>(recorded_graph.task_count);
     std::vector<BodyTaskShape> shapes(n);
-    for (int32_t i = 0; i < definition.task_count; ++i) {
-        SubTaskDefinition source{};
-        if (!graph_definition_load_element<SubTaskDefinition>(
-                view, object, definition.off_sub_tasks, definition.task_count, i, &source
+    for (int32_t i = 0; i < recorded_graph.task_count; ++i) {
+        GraphSubTask source{};
+        if (!graph_image_load_element<GraphSubTask>(
+                view, object, recorded_graph.off_sub_tasks, recorded_graph.task_count, i, &source
             ))
             return TemplateResult{TemplateStatus::MALFORMED, "a body task does not decode", i};
         const TaskAttrs attrs(source.task_attrs);
         auto &shape = shapes[static_cast<size_t>(i)];
-        shape = BodyTaskShape{source.active_mask.raw(), attrs.requires_sync_start(),    attrs.has_predicate(),
-                              source.logical_block_num, source.total_required_subtasks, {},
-                              attrs.timing_slot()};
+        shape = BodyTaskShape{
+            source.active_mask.raw(),
+            attrs.requires_sync_start(),
+            attrs.has_predicate(),
+            source.logical_block_num,
+            source.total_required_subtasks,
+            {},
+            attrs.timing_slot(),
+            (source.heap_flags & GRAPH_SUBTASK_OBSERVE_CACHE) != 0
+        };
+        if (source.tensor_count < 0 || source.tensor_count > MAX_TENSOR_ARGS || source.scalar_count < 0 ||
+            source.scalar_count > MAX_SCALAR_ARGS || source.tensor_offset < 0 ||
+            source.tensor_offset > recorded_graph.tensor_arg_count ||
+            source.tensor_count > recorded_graph.tensor_arg_count - source.tensor_offset)
+            return TemplateResult{TemplateStatus::MALFORMED, "a body task has invalid argument spans", i};
+        const size_t arguments_offset =
+            layout.arguments_offset + static_cast<size_t>(i) * GRAPH_KERNEL_ARGUMENT_WORDS * sizeof(uint64_t);
+        const size_t tensor_offset =
+            layout.tensors_offset + static_cast<size_t>(source.tensor_offset) * sizeof(simpler::hbg::Tensor);
+        const size_t distance = source.tensor_count == 0 ? 0 : arguments_offset - tensor_offset;
+        if (distance > UINT32_MAX)
+            return TemplateResult{TemplateStatus::MALFORMED, "a body task's argument span is too large", i};
+        shape.prefetch =
+            calendar_argument_prefetch(source.tensor_count, source.scalar_count, static_cast<uint32_t>(distance));
         std::copy_n(source.kernel_id, shape.kernel_ids.size(), shape.kernel_ids.begin());
+        const auto note_tensor = [&](const simpler::hbg::TensorData &tensor) {
+            if (tensor.owner_task_id.space() == TaskId::Space::PARAM) {
+                shape.reads_parameter = true;
+            } else if (tensor.owner_task_id.space() == TaskId::Space::SUB_TASK && tensor.buffer.size > 0) {
+                shape.min_internal_offset = std::min(shape.min_internal_offset, tensor.buffer.addr);
+            }
+        };
+        for (int32_t j = 0; j < source.tensor_count; ++j) {
+            simpler::hbg::TensorData tensor{};
+            if (!graph_image_load_element<simpler::hbg::TensorData>(
+                    view, object, recorded_graph.off_tensors, recorded_graph.tensor_arg_count, source.tensor_offset + j,
+                    &tensor
+                ))
+                return TemplateResult{TemplateStatus::MALFORMED, "a body tensor does not decode", i};
+            note_tensor(tensor);
+        }
+        if (source.predicate_slot != 0) {
+            if (source.predicate_slot > recorded_graph.predicate_count)
+                return TemplateResult{TemplateStatus::MALFORMED, "a body predicate slot is out of range", i};
+            GraphPredicate predicate{};
+            if (!graph_image_load_element<GraphPredicate>(
+                    view, object, recorded_graph.off_predicates, recorded_graph.predicate_count,
+                    static_cast<int32_t>(source.predicate_slot - 1), &predicate
+                ))
+                return TemplateResult{TemplateStatus::MALFORMED, "a body predicate does not decode", i};
+            note_tensor(predicate.operand);
+        }
     }
     std::vector<int32_t> rows(n + 1, 0);
-    std::vector<uint16_t> wire_indices(static_cast<size_t>(definition.edge_count), 0);
-    if (!graph_definition_copy_array<int32_t>(
-            view, object, definition.off_fanin_offsets, definition.task_count + 1, rows.data()
+    std::vector<uint16_t> wire_indices(static_cast<size_t>(recorded_graph.edge_count), 0);
+    if (!graph_image_copy_array<int32_t>(
+            view, object, recorded_graph.off_fanin_offsets, recorded_graph.task_count + 1, rows.data()
         ) ||
-        (definition.edge_count != 0 &&
-         !graph_definition_copy_array<uint16_t>(
-             view, object, definition.off_fanin_indices, definition.edge_count, wire_indices.data()
+        (recorded_graph.edge_count != 0 &&
+         !graph_image_copy_array<uint16_t>(
+             view, object, recorded_graph.off_fanin_indices, recorded_graph.edge_count, wire_indices.data()
          )))
         return TemplateResult{TemplateStatus::MALFORMED, "the fanin rows do not decode", -1};
     const std::vector<int32_t> indices(wire_indices.begin(), wire_indices.end());
-    return build_graph_template(
-        shapes.data(), definition.task_count, rows.data(), indices.data(), definition.edge_count, worker_count, out
+    const TemplateResult built = build_graph_template(
+        shapes.data(), recorded_graph.task_count, rows.data(), indices.data(), recorded_graph.edge_count, worker_count,
+        out
     );
+    if (built.status == TemplateStatus::OK) out->required_heap = recorded_graph.required_heap;
+    return built;
 }
 
 }  // namespace simpler::percounter

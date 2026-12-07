@@ -54,6 +54,10 @@
 // include would switch itself off silently if that path ever went away.
 #include "profiling_config.h"
 
+#if SIMPLER_DFX
+#include "aicpu/chip_swimlane_collector_aicpu.h"
+#endif
+
 #if SIMPLER_ORCH_PROFILING || SIMPLER_SCHED_PROFILING
 #include "aicpu/device_time.h"  // get_sys_cnt_aicpu, used only by the timed blocks below
 #endif
@@ -703,13 +707,6 @@ struct SchedulerState {
     // the dispatch loop and completed inline -- never goes to AICore.
     ChipReadyQueue dummy_ready_queue;
 
-    // An outer Graph is control work, never an AICore task, and it occupies no
-    // ready queue of its own: a shell's readiness is acted on inline by
-    // push_ready_routed's GRAPH branch, on the completion path. External
-    // dependency readiness and bounded materialization progress independently;
-    // this queue carries materialization alone.
-    ChipReadyQueue graph_prepare_queue;
-
     alignas(64) AsyncWaitList async_wait_list;
 
     // Statistics (cold path, isolated from hot-path fields)
@@ -728,12 +725,6 @@ struct SchedulerState {
     // ready_queues[].
     void latch_ready_queue_overflow(int32_t thread_idx) {
         report_scheduler_error(*sm_header, thread_idx, SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
-    }
-
-    bool push_graph_prepare(ChipTaskSlotState *slot_state, TaskId task_id, int32_t thread_idx) {
-        if (graph_prepare_queue.push_tagged(slot_state, task_id)) return true;
-        latch_ready_queue_overflow(thread_idx);
-        return false;
     }
 
     bool push_ready_routed(ChipTaskSlotState *slot_state, int32_t thread_idx) {
@@ -1021,7 +1012,7 @@ struct SchedulerState {
     // and unrelated event — the body retiring.
     //
     // Only roots already published can be staged. A root materialized after
-    // this pass is not picked up: graph_incremental_publish skips roots by
+    // this pass is not picked up: admit_graph_tasks skips roots by
     // construction, and the shell's NONE->STAGING claim admits this pass once,
     // so a late root simply takes the ordinary route. That costs the pre-stage,
     // never correctness.
@@ -1029,19 +1020,134 @@ struct SchedulerState {
     // Materialization decides which roots are stageable and marks them
     // ED_FLAG_CANDIDATE; this pass only enqueues. route_cursor is untouched:
     // staging is not routing, and the ordinary route must still run to ring.
+    static bool is_stageable_graph_root(const GraphExecution &execution, int32_t index) {
+        return (execution.task_at(index).slot.ed_flags & ED_FLAG_CANDIDATE) != 0 &&
+               execution.fanin_offsets[index] == execution.fanin_offsets[index + 1];
+    }
+
     inline void stage_graph_roots_early(ChipTaskSlotState &shell) {
-        auto *execution = static_cast<GraphExecution *>(shell.graph_context);
+        auto *execution = static_cast<GraphExecution *>(shell.graph_context.load(std::memory_order_acquire));
         if (execution == nullptr) return;
-        const int32_t published = execution->published_tasks.load(std::memory_order_acquire);
+        const int32_t published = execution->admitted_tasks.load(std::memory_order_acquire);
         for (int32_t i = 0; i < published; ++i) {
             ChipTaskSlotState &root = execution->task_at(i).slot;
-            if ((root.ed_flags & ED_FLAG_CANDIDATE) == 0) continue;
-            if (execution->fanin_offsets[i] != execution->fanin_offsets[i + 1]) continue;
+            if (!is_stageable_graph_root(*execution, i)) continue;
             enqueue_early_dispatch_candidate(root);
         }
     }
 
+    static bool prestage_resource_overlap(LaneMask mask, LaneMask demand) {
+        return (mask.has_aic() && demand.has_aic()) || (mask.has_any_aiv() && demand.has_any_aiv());
+    }
+
+    bool earlier_prestage_placements_published(
+        const ChipTaskSlotState &shell, const GraphExecution &previous, LaneMask demand
+    ) const {
+        if (task_view.tasks == nullptr) return false;
+        auto &tasks = *task_view.tasks;
+        const auto identity = shell.to_descriptor().task_id;
+        if (!identity.is_global() || identity.local_id() < 0 || identity.local_id() >= tasks.total_tasks) return false;
+        // A gated Graph can itself expose a frontier before any ancestor completes.
+        // The direct producer must place its whole body. Other earlier work retains
+        // priority on the core types that the successor's gated roots can occupy.
+        for (int32_t id = 0; id < identity.local_id(); ++id) {
+            if (tasks.is_completed(id)) continue;
+            auto &slot = tasks.get_slot_state_by_task_id(id);
+            if (slot.task_kind == TaskKind::GRAPH) {
+                auto *execution = graph_execution_from_outer_slot(slot);
+                if (execution == nullptr ||
+                    execution->admitted_tasks.load(std::memory_order_acquire) != execution->task_count)
+                    return false;
+                const LaneMask required = execution == &previous ? LaneMask::all() : demand;
+                for (int32_t i = 0; i < execution->task_count; ++i) {
+                    if (prestage_resource_overlap(execution->task_at(i).slot.active_mask, required) &&
+                        !execution->is_published(i))
+                        return false;
+                }
+            } else if (prestage_resource_overlap(slot.active_mask, demand) && !tasks.is_published(id)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void try_prestage_graph_successor(GraphExecution &previous, ChipTaskSlotState &shell) {
+        if (sm_header == nullptr || sm_header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE)
+            return;
+        auto *next = graph_execution_from_outer_slot(shell);
+        if (shell.to_payload().early_dispatch_state.load(std::memory_order_acquire) != EARLY_DISPATCH_NONE) return;
+        if (next == nullptr || graph_execution_external_ready(*next) ||
+            (shell.ed_flags & ED_FLAG_GRAPH_PRESTAGE) == 0 ||
+            previous.admitted_tasks.load(std::memory_order_acquire) != previous.task_count ||
+            next->admitted_tasks.load(std::memory_order_acquire) != next->task_count)
+            return;
+        const auto &payload = shell.to_payload();
+        for (int32_t f = 0; f < payload.fanin_count; ++f) {
+            const int32_t id = payload.fanin_data()[f];
+            const auto &producer = task_view.tasks->get_slot_state_by_task_id(id);
+            if (&producer != previous.outer_slot && !task_view.tasks->is_completed(id)) return;
+        }
+        LaneMask demand{};
+        for (int32_t i = 0; i < next->task_count; ++i) {
+            const auto &root = next->task_at(i).slot;
+            if (is_stageable_graph_root(*next, i)) demand = demand.merged_with(root.active_mask);
+        }
+        if (demand.is_empty()) return;
+        if (!earlier_prestage_placements_published(shell, previous, demand)) return;
+        enqueue_early_dispatch_candidate(shell);
+    }
+
+    static void notify_graph_prestage(ChipTaskSlotState &shell) {
+        if (auto *execution = graph_execution_from_outer_slot(shell))
+            execution->prestage_notified.store(true, std::memory_order_release);
+    }
+
+    // Only the successor's S calls this. A failed safety check stays pending,
+    // so placement progress needs no additional completion-path resource scan.
+    bool service_graph_prestage(GraphExecution &execution) {
+        auto *shell = execution.outer_slot;
+        if (shell == nullptr || graph_execution_external_ready(execution) ||
+            shell->to_payload().early_dispatch_state.load(std::memory_order_acquire) != EARLY_DISPATCH_NONE ||
+            (sm_header != nullptr && sm_header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE))
+            return true;
+        if (execution.prestage_previous != nullptr && execution.prestage_notified.load(std::memory_order_acquire)) {
+            try_prestage_graph_successor(*execution.prestage_previous, *shell);
+        }
+        return graph_execution_external_ready(execution) ||
+               shell->to_payload().early_dispatch_state.load(std::memory_order_acquire) != EARLY_DISPATCH_NONE;
+    }
+
+    void publish_graph_frontier(ChipTaskSlotState &task) {
+        if ((task.ed_flags & ED_FLAG_GRAPH_FRONTIER) == 0 || task.task_kind != TaskKind::KERNEL) return;
+        auto *context = sub_task_execution_of(task);
+        if (context == nullptr) return;
+        auto &execution = *context;
+        if (auto *successor = execution.prestage_handoff.publish_frontier()) notify_graph_prestage(*successor);
+    }
+
+    void register_graph_prestage(GraphExecution &execution) {
+        auto *shell = execution.outer_slot;
+        if (shell == nullptr || (shell->ed_flags & ED_FLAG_GRAPH_PRESTAGE) == 0 || task_view.tasks == nullptr ||
+            execution.admitted_tasks.load(std::memory_order_acquire) != execution.task_count)
+            return;
+        GraphExecution *previous = nullptr;
+        const auto &payload = shell->to_payload();
+        for (int32_t f = 0; f < payload.fanin_count; ++f) {
+            auto &producer = task_view.tasks->get_slot_state_by_task_id(payload.fanin_data()[f]);
+            if (producer.task_kind != TaskKind::GRAPH) continue;
+            auto *prior = graph_execution_from_outer_slot(producer);
+            if (prior == nullptr || prior == &execution || (previous != nullptr && previous != prior)) return;
+            previous = prior;
+        }
+        if (previous == nullptr || execution.prestage_previous != nullptr) return;
+        const auto registration = previous->prestage_handoff.register_successor(shell);
+        if (registration == GraphPrestageHandoff::Registration::Rejected) return;
+        execution.prestage_previous = previous;
+        if (registration == GraphPrestageHandoff::Registration::FrontierSeen) notify_graph_prestage(*shell);
+    }
+
     inline void enqueue_early_dispatch_candidate(ChipTaskSlotState &consumer) {
+        publish_graph_frontier(consumer);
         if (consumer.task_kind == TaskKind::GRAPH) {
             uint8_t expected_shell = EARLY_DISPATCH_NONE;
             if (consumer.to_payload().early_dispatch_state.compare_exchange_strong(
@@ -1140,8 +1246,10 @@ struct SchedulerState {
     // chain follows it for the same reason: a GRAPH shell is a task of the run
     // and takes the global path even though it carries a graph_context.
     static GraphExecution *sub_task_execution_of(ChipTaskSlotState &slot_state) {
-        if (slot_state.graph_context == nullptr || slot_state.task_kind == TaskKind::GRAPH) return nullptr;
-        return static_cast<GraphExecution *>(slot_state.graph_context);
+        if (slot_state.graph_context.load(std::memory_order_acquire) == nullptr ||
+            slot_state.task_kind == TaskKind::GRAPH)
+            return nullptr;
+        return static_cast<GraphExecution *>(slot_state.graph_context.load(std::memory_order_acquire));
     }
 
     // Called BEFORE the batch's MMIO token writes, with the count that batch is
@@ -1200,6 +1308,7 @@ struct SchedulerState {
         ChipTaskSlotState *head =
             slot_state.ed_publish_list_head.exchange(ED_PUBLISH_LIST_SENTINEL, std::memory_order_acq_rel);
         if (head == ED_PUBLISH_LIST_SENTINEL) return;
+        publish_graph_frontier(slot_state);
 #if SIMPLER_SCHED_PROFILING
         ed_publish_stats.publish_seals.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -1212,6 +1321,23 @@ struct SchedulerState {
         }
     }
 
+    template <typename PublishHead>
+    static bool link_ed_publish_waiter(PublishHead &head, ChipTaskSlotState &candidate, uint16_t cursor) {
+        // The successful CAS hands the node to a concurrent seal/rescan owner.
+        // Initialize all node fields before publication; never touch it afterward.
+        candidate.ed_publish_scan_cursor = cursor;
+        ChipTaskSlotState *expected = head.load(std::memory_order_acquire);
+        while (expected != ED_PUBLISH_LIST_SENTINEL) {
+            candidate.next_in_ed_publish_list = expected;
+            if (head.compare_exchange_weak(
+                    expected, &candidate, std::memory_order_acq_rel, std::memory_order_acquire
+                )) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Resume candidate `c`'s publish scan at its cursor. The row is sorted and
     // the state byte is monotone, so entries above the cursor stay published
     // forever and each entry is loaded once per life. Returns true when every
@@ -1222,7 +1348,7 @@ struct SchedulerState {
         SharedMemoryTaskHeader &tasks = *task_view.tasks;
         // The two cohorts differ in where the row lives and where the states do,
         // and in nothing else: a GLOBAL candidate scans its payload's inline
-        // fanin against the task header, a SUB_TASK one scans its Definition's
+        // fanin against the task header, a SUB_TASK one scans its Graph's
         // CSR row against its execution. Both rows are sorted by producer index
         // for a candidate, so the cursor means the same thing either way.
         GraphExecution *execution = sub_task_execution_of(c);
@@ -1240,21 +1366,7 @@ struct SchedulerState {
             }
             ChipTaskSlotState &producer = execution == nullptr ? tasks.get_slot_state_by_task_id(producer_index) :
                                                                  execution->task_at(producer_index).slot;
-            ChipTaskSlotState *expected = producer.ed_publish_list_head.load(std::memory_order_acquire);
-            bool hung = false;
-            while (expected != ED_PUBLISH_LIST_SENTINEL) {
-                c.next_in_ed_publish_list = expected;
-                if (producer.ed_publish_list_head.compare_exchange_weak(
-                        expected, &c, std::memory_order_acq_rel, std::memory_order_acquire
-                    )) {
-                    hung = true;
-                    break;
-                }
-            }
-            if (hung) {
-                c.ed_publish_scan_cursor = static_cast<uint16_t>(i);
-                return false;
-            }
+            if (link_ed_publish_waiter(producer.ed_publish_list_head, c, static_cast<uint16_t>(i))) return false;
             // Sentinel: the producer published between the bit load and here.
             i--;
         }
@@ -1393,7 +1505,7 @@ struct SchedulerState {
     // What the tail names depends on the row. A row holds the consumer's
     // deduplicated operand order, which is a declaration order and carries no
     // relation to producer depth. Only an early-dispatch candidate's row is
-    // sorted by producer index (graph_fill_definition), and a producer is
+    // sorted by producer index (graph_pack_image), and a producer is
     // emitted before its consumers, so there the tail is the deepest producer
     // and the bet is exact. On an unsorted row the tail is the last-declared
     // operand and the scan is a heuristic, no worse-founded than picking the
@@ -1478,7 +1590,7 @@ struct SchedulerState {
     // Return the routed count, or the negative status from a failed enqueue.
     int32_t graph_route_ready_roots(GraphExecution &execution, int32_t thread_idx) {
         if (execution.outer_slot == nullptr || !graph_execution_external_ready(execution)) return 0;
-        const int32_t published = execution.published_tasks.load(std::memory_order_acquire);
+        const int32_t published = execution.admitted_tasks.load(std::memory_order_acquire);
         int32_t routed = 0;
         while (true) {
             int32_t i = execution.route_cursor.load(std::memory_order_relaxed);
@@ -1497,15 +1609,15 @@ struct SchedulerState {
         return routed;
     }
 
-    // Register each newly materialized sub-task [first, last) on its first unmet
+    // Admit each prepared sub-task [first, last) on its first unmet
     // producer (or route it immediately when every producer already completed),
     // publish the range for routing, and route any roots the external gate now
-    // admits. Runs single-owner per graph via the prepare-queue slot, so the
+    // admits. One S owns intake for this Graph, so the
     // range never overlaps another thread's. register_graph_wake and
     // graph_first_unmet_producer are safe against a producer completing
     // concurrently, which is what lets a task dispatch before the whole graph is
     // materialized.
-    void graph_incremental_publish(GraphExecution &execution, int32_t first, int32_t last, int32_t thread_idx) {
+    void admit_graph_tasks(GraphExecution &execution, int32_t first, int32_t last, int32_t thread_idx) {
         for (int32_t i = first; i < last; ++i) {
             if (execution.fanin_offsets[i] == execution.fanin_offsets[i + 1]) continue;  // root
             ChipTaskSlotState &task = execution.task_at(i).slot;
@@ -1518,14 +1630,15 @@ struct SchedulerState {
                 // Same rule the global intake applies, against this body's CSR:
                 // a not-yet-ready candidate also enters the publish list, and
                 // one whose producers are all published already goes straight to
-                // the ED queue. Materialization owns this graph alone (the
-                // prepare-queue slot), so no peer registers the same task.
+                // the ED queue. This Graph has one intake owner, so no peer
+                // registers the same task.
                 if ((task.ed_flags & ED_FLAG_CANDIDATE) != 0 && register_on_ed_publish_list(task)) {
                     enqueue_early_dispatch_candidate(task);
                 }
             }
         }
-        execution.published_tasks.store(last, std::memory_order_release);
+        execution.admitted_tasks.store(last, std::memory_order_release);
+        if (last == execution.task_count) register_graph_prestage(execution);
         // The later RMW acquires the earlier one: either this publisher sees READY,
         // or the readiness caller sees the new range before claiming roots.
         if (execution.control.fetch_or(0, std::memory_order_acq_rel) & GRAPH_EXECUTION_EXTERNAL_READY) {
@@ -1533,7 +1646,26 @@ struct SchedulerState {
         }
     }
 
-    // `image` is the calling thread's own view of this run's Definition section;
+#if SIMPLER_DFX
+    static uint64_t graph_trace_start() {
+        return get_chip_swimlane_level() >= ChipSwimlaneLevel::SCHED_PHASES ? get_sys_cnt_aicpu() : 0;
+    }
+
+    static void graph_trace_point(int32_t thread_idx, SchedPhaseKind phase, TaskId identity) {
+        const uint64_t stamp = graph_trace_start();
+        if (stamp != 0) {
+            chip_swimlane_aicpu_record_task_phase(thread_idx, phase, stamp, stamp, 0, identity, 0);
+        }
+    }
+
+    static void
+    graph_trace_record(int32_t thread_idx, SchedPhaseKind phase, uint64_t start, TaskId identity, uint32_t tasks = 0) {
+        if (start == 0) return;
+        chip_swimlane_aicpu_record_task_phase(thread_idx, phase, start, get_sys_cnt_aicpu(), 0, identity, tasks);
+    }
+#endif
+
+    // `image` is the calling thread's own view of this run's Graph section;
     // it is passed down rather than held here, because a view names the launch
     // arguments of one thread and this context is shared by all of them.
     GraphMaterializeResult prepare_graph_task(
@@ -1542,13 +1674,34 @@ struct SchedulerState {
     ) {
         GraphExecution *execution = graph_execution_from_outer_slot(outer_slot);
         if (execution == nullptr) return GraphMaterializeResult::INVALID;
+#if SIMPLER_DFX
         const int32_t before = execution->materialized_tasks;
+#else
+        (void)thread_idx;
+#endif
         const GraphMaterializeResult result =
             graph_execution_materialize_slice(outer_slot, *execution, image, max_tasks, tasks_materialized);
         if (result == GraphMaterializeResult::PENDING || result == GraphMaterializeResult::MATERIALIZED) {
-            graph_incremental_publish(*execution, before, execution->materialized_tasks, thread_idx);
+#if SIMPLER_DFX
+            const uint64_t publish_start = graph_trace_start();
+#endif
+            execution->published_tasks.store(execution->materialized_tasks, std::memory_order_release);
+#if SIMPLER_DFX
+            graph_trace_record(
+                thread_idx, SchedPhaseKind::GraphPublish, publish_start, outer_slot.to_descriptor().task_id,
+                static_cast<uint32_t>(execution->materialized_tasks - before)
+            );
+#endif
         }
         return result;
+    }
+
+    GraphExecution *initialize_graph_shell(ChipTaskSlotState &slot, const GraphImageView &image, int32_t thread_idx) {
+        GraphExecution *execution = graph_execution_initialize_shell(slot, image);
+        if (execution != nullptr && slot.graph_ready_latch.exchange(false, std::memory_order_acq_rel)) {
+            open_graph_external_ready(*execution, slot, thread_idx);
+        }
+        return execution;
     }
 
     // The release half of a Graph shell: called from push_ready_routed the moment
@@ -1558,14 +1711,30 @@ struct SchedulerState {
     // A published root can run while the graph is SUBMITTED. Lifecycle phase
     // does not gate routing: only external readiness and the published range do.
     //
-    // Every staged root is covered: staging claims roots below published_tasks at
-    // claim time, published_tasks only grows, and route_cursor starts at 0, so the
+    // Every staged root is covered: staging claims roots below admitted_tasks at
+    // claim time, admitted_tasks only grows, and route_cursor starts at 0, so the
     // range this routes is a superset of what was staged.
     int32_t signal_graph_external_ready(ChipTaskSlotState &outer_slot, int32_t thread_idx) {
+        // This RMW and the shell publisher's exchange form a two-sided handoff:
+        // either M consumes early readiness or this caller acquires the published shell.
+        outer_slot.graph_ready_latch.exchange(true, std::memory_order_acq_rel);
         GraphExecution *execution = graph_execution_from_outer_slot(outer_slot);
         if (execution == nullptr) return 0;
-        graph_execution_signal_external_ready(*execution);
+        open_graph_external_ready(*execution, outer_slot, thread_idx);
         return graph_route_ready_roots(*execution, thread_idx);
+    }
+
+    static void open_graph_external_ready(
+        GraphExecution &execution, [[maybe_unused]] ChipTaskSlotState &outer_slot, [[maybe_unused]] int32_t thread_idx
+    ) {
+        const bool opened = graph_execution_signal_external_ready(execution);
+#if SIMPLER_DFX
+        if (opened) {
+            graph_trace_point(thread_idx, SchedPhaseKind::GraphExternalReady, outer_slot.to_descriptor().task_id);
+        }
+#else
+        (void)opened;
+#endif
     }
 
     struct TaskCompletionOutcome {
@@ -1580,7 +1749,8 @@ struct SchedulerState {
         // — including the outer GRAPH shell — is a task of the run and releases its
         // fanout. graph_context is null for the common case, so this short-circuits
         // before the kind is read.
-        if (slot_state.graph_context == nullptr || slot_state.task_kind == TaskKind::GRAPH) {
+        if (slot_state.graph_context.load(std::memory_order_acquire) == nullptr ||
+            slot_state.task_kind == TaskKind::GRAPH) {
             if (!on_mixed_task_complete(slot_state, thread_idx)) {
                 outcome.error_code = SIMPLER_ERROR_READY_QUEUE_OVERFLOW;
                 return outcome;
@@ -1591,8 +1761,9 @@ struct SchedulerState {
 
         // Membership is established by the branch above: graph_context names this task's
         // execution, and the shell case has already returned.
-        GraphExecution *execution = static_cast<GraphExecution *>(slot_state.graph_context);
-        if (execution->definition_offset == 0 || execution->task_storage == nullptr) {
+        GraphExecution *execution =
+            static_cast<GraphExecution *>(slot_state.graph_context.load(std::memory_order_acquire));
+        if (execution->graph_image_offset == 0 || execution->task_storage == nullptr) {
             outcome.error_code = SIMPLER_ERROR_INVALID_ARGS;
             return outcome;
         }
@@ -1612,6 +1783,7 @@ struct SchedulerState {
         // loses registration to the sentinel acquires this state when it
         // rescans the Orch-built fanin wire, so no wakeup can be lost.
         execution->store_completed(task_index);
+        publish_graph_frontier(slot_state);
         // COMPLETED >= PUBLISHED, so a tracked producer that never published
         // (DUMMY, predicate-retired) releases its publish-list waiters here.
         // Idempotent after a publish-time seal, exactly as on the global path.
@@ -1626,6 +1798,9 @@ struct SchedulerState {
         const bool graph_completed = graph_execution_complete_sub_task(*execution);
         graph_execution_retire_sub_task(*execution);
         if (!graph_completed) return outcome;
+#if SIMPLER_DFX
+        const uint64_t complete_start = graph_trace_start();
+#endif
 
         // Internal tasks count as zero stream tasks. The final sub-task publishes
         // the outer task exactly once, waking external consumers and
@@ -1638,6 +1813,14 @@ struct SchedulerState {
             outcome.stream_tasks_completed = 1;
         }
         graph_execution_mark_completed(*execution);
+#if SIMPLER_DFX
+        if (execution->outer_slot != nullptr) {
+            graph_trace_record(
+                thread_idx, SchedPhaseKind::GraphComplete, complete_start,
+                execution->outer_slot->to_descriptor().task_id, static_cast<uint32_t>(execution->task_count)
+            );
+        }
+#endif
         return outcome;
     }
 

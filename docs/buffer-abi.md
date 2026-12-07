@@ -304,23 +304,30 @@ type change rather than a silently wrong address.
 
 ## Allocating buffers
 
-```python
-h  = worker.create_buffer(nbytes)                 # kind3: explicit shared host buffer (POSIX shm)
+Select an initialized Device with `worker.device_memory()` at L2, or
+`worker.device_memory(worker_id=rank)` at L3. The rank indexes the configured
+Device list. Applications that support both kinds of Device can use
+`isinstance(memory, FixedDeviceMemory)` after importing the type from
+`simpler.device_memory`.
 
-def orch_fn(orch, args, config):
-    intermediate = worker.alloc_shared_tensor((M, N), dtype)  # managed HeapRing allocation
-    d = orch.alloc_child_tensor(worker_id, (M, N), dtype)      # kind4: DEVICE_MALLOC on that chip
-```
+| Storage | How to obtain it | Who releases it |
+| ------- | ---------------- | --------------- |
+| Shared Host staging | `host = worker.create_buffer(nbytes)` | The caller uses `worker.release_buffer(host)` after its users finish. |
+| Orchestration intermediate | `tmp = orch.alloc(shape, dtype)` inside the orchestration function | The runtime reclaims the HeapRing allocation after the scope and its consumers finish. |
+| Dynamically allocated device buffer | `buf = memory.malloc(nbytes)` | The caller uses `memory.free(buf)` on the selected Device. |
+| Fixed WSE window | `addr = memory.get_base_addr(coreid=2)` or `memory.get_base_addr(memory="global")` | The Worker owns the window until close. Use a byte offset to locate the application object. |
 
-`create_buffer` returns a `Buffer` backed by a POSIX shm the consumer maps
-lazily on first receipt of a tensor over it (map-once, by identity);
-`alloc_shared_tensor` returns a runtime-managed intermediate. After direct A5 L2 initialization, a top-level A5 `tensormap_and_ringbuffer` L3 Worker starts
-its chip children in new interpreters. These children require explicit shared inputs from
-`create_buffer`. Managed intermediates use `SHARED_FD_SLICE` to locate the backing and offset
-independently of the consumer address. Forked chip children retain `FORK_SHM` for managed intermediates.
-`alloc_child_tensor` allocates device memory on a specific next-level worker
-and wraps the pointer; its `.base` is the device pointer (the `orch.copy_to`
-destination), and a tensor over it must be dispatched only to that worker.
+`worker.copy_to` and `worker.copy_from` use the registered owner and bounds.
+A Tensor view for a chip task inherits the device buffer or window's identity.
+At L3, submit it to the child that owns the handle. Two WSE children sharing
+physical GM each query their own handle for that GM.
+
+`create_buffer` uses POSIX shared memory. After direct A5 L2 initialization,
+a top-level A5 `tensormap_and_ringbuffer` L3 Worker starts chip children in
+new interpreters and uses explicit shared inputs. Managed intermediates use
+`SHARED_FD_SLICE` for these children, and `FORK_SHM` for forked chip children.
+`orch.alloc` and `worker.alloc_shared_tensor` share the HeapRing allocator.
+`orch.alloc` also registers the intermediate as an orchestration queue payload.
 
 ## Naming a view
 
@@ -470,7 +477,7 @@ gates, or keys on it.
 | `FORK_SHM` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork `MAP_SHARED` host buffer (e.g. `share_memory_()`), writable from the child |
 | `FORK_COW` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork plain host buffer: copy-on-write, so **READ only** |
 | `VMM_WINDOW` | the device VA of the window carved by `allocate_domain`, no map | exactly 8 bytes, a non-zero u64 LE base | communication-domain window / buffer |
-| `DEVICE_MALLOC` | the device pointer, no map (chip-local) | exactly 8 bytes, a non-zero u64 LE base | `alloc_child_tensor` |
+| `DEVICE_MALLOC` | the device pointer, no map (chip-local) | exactly 8 bytes, a non-zero u64 LE base | `memory.malloc` or `orch.alloc_child_tensor` |
 | `REMOTE_SIDECAR` | (P2) resolved via the remote transport | empty | an arg to a remote L3; the descriptor rides in the sidecar |
 
 **The body rule is enforced, not advisory.** `backend_kind` is what selects how a
@@ -533,7 +540,7 @@ verified in `a2a3sim` and onboard `a2a3`. The remote **receive** side is a later
 phase (P2).
 
 Buffer lifecycle robustness is partly in place, and which guarantee applies
-depends on the API that releases the storage. `Worker.free` is atomic with a
+depends on the API that releases the storage. `DynamicDeviceMemory.free` is atomic with a
 direct L2 submission's accepted-use registration — see
 [Direct L2 invocation binding](#direct-l2-invocation-binding). `release_buffer`
 and deferred physical free are still P2.
@@ -551,7 +558,7 @@ descriptor on the target chip, including its identity and generation. A cached
 import does not authorize a revoked allocation. Rejection precedes import and
 native submission.
 
-Validation and in-flight identity registration share the chip lock `Worker.free`
+Validation and in-flight identity registration share the chip lock `DynamicDeviceMemory.free`
 holds across its own revoke, which makes the two orderings exhaustive: a
 submission that registers first makes a later free refuse, and a free that
 revokes first makes the submission reject. The reservation then protects
@@ -631,7 +638,7 @@ from the existing Buffer rather than wrapping its address again.
 `source.close()` refuses in-flight use and revokes an idle registration under
 the same source lock that reserves submissions. Cached consumer metadata
 cannot revive it. Rewrapping a released address mints a different identity.
-`Worker.free` never frees source storage. Worker copy operations currently
+`DynamicDeviceMemory.free` never frees source storage. Worker copy operations currently
 accept owned buffers only; use the external allocator's IO for source storage.
 
 The caller guarantees the actual device, capacity, address stability and

@@ -268,42 +268,28 @@ typedef struct NativeRunDescriptor {
 /**
  * What one late-read retention probe is asked to do.
  *
- * `launch_successor` 0 runs the same sequence with no successor at all, which
- * is the no-successor baseline the overlapped arms are compared against.
- *
- * `use_retained_sync` performs the whole-pair synchronize `wait_run_fence`
- * still appends, before reading the record. It is the control arm rather than
- * an option: with a successor in flight that call waits for it, so the
- * successor's completion boundary reads Complete afterwards where the candidate
- * leaves it Pending. Running both arms over one sequence is what makes the
- * Pending observation evidence instead of an assumption.
+ * A launched successor receives successor_gate_addr as its kernel argument.
+ * The test owns that device allocation through finalization. The kernel
+ * acknowledges entry and waits for the probe to release it. The control arm
+ * releases the gate before synchronizing the stream pair. The direct-read
+ * arm releases it after sampling completion on both sides of the read.
  */
 typedef struct RunRetentionProbeConfig {
     uint32_t launch_successor;
     uint32_t boundary_timeout_ms;
     uint32_t successor_start_timeout_ms;
     uint32_t use_retained_sync;
+    uint64_t successor_gate_addr;
 } RunRetentionProbeConfig;
 
 /**
  * What that probe observed. Every `_rc` is 0 on success; the first non-zero one
  * is the step the sequence stopped at, and the fields after it are unset.
  *
- * Durations are monotonic nanoseconds. `record_read_ns` is the measurement the
- * probe exists for: the time to read the predecessor's result while the
- * successor is still executing. It is reported beside
- * `successor_completion_before_read` / `_after_read` because a read that
- * silently waited for the successor and a read that did not are
- * indistinguishable from the duration alone — the successor having still been
- * Pending on both sides of the read is what makes the number mean anything.
- *
- * That reading is one-sided, and deliberately so. `Pending` after the read can
- * only mean the read did not wait. `Complete` after it has two causes — the read
- * waited, or the successor finished on its own — and **nothing here separates
- * them.** In particular `successor_drain_ns` does not: a drain costs time even
- * on an already-finished run, which the retained-sync arm measures directly, so
- * no threshold on it distinguishes "still had work" from "already done". It is
- * reported for comparison between arms, never as a per-sample verdict.
+ * Durations are diagnostic monotonic nanoseconds. The direct-read arm
+ * must observe Pending before and after reading the predecessor while the
+ * successor gate is held. The control must observe Complete after release
+ * and whole-pair synchronization.
  */
 typedef struct RunRetentionProbeReport {
     int32_t launch_rc;
@@ -319,7 +305,7 @@ typedef struct RunRetentionProbeReport {
     uint32_t successor_completion_before_read;
     uint32_t successor_completion_after_read;
     uint32_t successor_started;
-    uint32_t reserved;
+    int32_t successor_gate_rc;
     uint64_t boundary_wait_ns;
     uint64_t successor_start_ns;
     uint64_t record_read_ns;
@@ -519,6 +505,14 @@ const PipelineContract *get_pipeline_contract(void);
 DeviceContextHandle create_device_context(void);
 
 /**
+ * Construct one participating device's context. The sibling IDs are physical device IDs in
+ * launch order. The parent owns the private group directory through initialization of every
+ * member. All arguments are borrowed for this call. Returns NULL on failure.
+ */
+DeviceContextHandle
+create_device_context_for_group(const char *directory, const int32_t *device_ids, size_t count, int32_t device_id);
+
+/**
  * Destroy a device context created by create_device_context().
  * The caller must finalize every prepared native run and call
  * finalize_device() first. Two conditions make this operation log an error and
@@ -579,7 +573,7 @@ typedef struct CallerBufferSpan {
 } CallerBufferSpan;
 
 /**
- * Take `borrow_id`'s reference on the caller allocations covering `spans`.
+ * Take `borrow_id`'s reference on known caller allocations and registered native domain views.
  *
  * Every known allocation is retained, including when other spans are external. Re-borrowing
  * replaces this id's set. The caller must release the id even after incomplete coverage.
@@ -590,6 +584,26 @@ typedef struct CallerBufferSpan {
 int device_borrow_caller_buffers_ctx(
     DeviceContextHandle ctx, const CallerBufferSpan *spans, uint32_t count, uint64_t borrow_id
 );
+
+/** Register native allocation views after the communication backend proves their owner. */
+int device_register_domain_owner_ctx(
+    DeviceContextHandle ctx, uint64_t session, uint64_t allocation, const CallerBufferSpan *spans, uint32_t count
+);
+
+/** 1 for an enrolled owner (including revoked), 0 for absent, negative for query failure. */
+int device_domain_owner_registered_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation);
+
+/** Reserve all enrolled session owners atomically before an implicit backend close. */
+int device_begin_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session);
+
+/** Confirm the backend close, or quarantine all its enrolled owners. */
+int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int confirmed);
+
+/** Revoke new loans and reserve one platform release; refuses while any consumer remains. */
+int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation);
+
+/** Confirm a successful release, or quarantine an ambiguous result without authorizing a retry. */
+int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int confirmed);
 
 /**
  * Drop `borrow_id`'s reference, or keep it for the process's remaining life.
@@ -621,10 +635,6 @@ int device_memory_info_ctx(DeviceContextHandle ctx, DeviceMemoryInfo *info);
  * selected memory kind returns PTO_RUNTIME_ERR_UNSUPPORTED.
  */
 int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64_t *base, uint64_t *bytes);
-
-/* Optional for a simulator with shared global windows. Borrow fd during this
- * pre-init call and charge its capacity to one participant in the domain. */
-int bind_global_memory_ctx(DeviceContextHandle ctx, int fd, int charge_capacity);
 
 /**
  * Let the swimlane collector hold a run past its own boundary. Latched once at
@@ -1088,10 +1098,14 @@ int simpler_prepare_caller_run(
     const NativeRunDescriptor *descriptor
 );
 
-/**
- * Return nonzero when non-diagnostic preparation may overlap the execution
- * claim held by a run in another pipeline slot.
- */
+enum {
+    PTO_NATIVE_PREPARE_UNAVAILABLE = 0,
+    PTO_NATIVE_PREPARE_CONCURRENT = 1,
+    // Concurrent prepare uses application DEVICE arguments only for their addresses and metadata.
+    PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY = 2,
+};
+
+/** Return the supported preparation mode for a run in another pipeline slot. */
 int supports_concurrent_native_prepare_ctx(DeviceContextHandle ctx);
 
 /**

@@ -74,6 +74,10 @@ static inline const char *error_name(int32_t code) {
         return "ASYNC_REGISTRATION_FAILED";
     case SIMPLER_ERROR_READY_QUEUE_OVERFLOW:
         return "READY_QUEUE_OVERFLOW";
+#ifdef SIMPLER_ERROR_PEER_RUN_FAILED
+    case SIMPLER_ERROR_PEER_RUN_FAILED:
+        return "PEER_RUN_FAILED";
+#endif
 #ifdef SIMPLER_ERROR_KERNEL_INVALID_OUTPUT
     case SIMPLER_ERROR_KERNEL_INVALID_OUTPUT:
         return "KERNEL_INVALID_OUTPUT";
@@ -97,6 +101,10 @@ static inline const char *error_desc(int32_t code) {
         return "an AICore kernel rejected an index outside its valid range";
     case SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE:
         return "an AICore kernel rejected a non-finite value";
+#endif
+#ifdef SIMPLER_ERROR_PEER_RUN_FAILED
+    case SIMPLER_ERROR_PEER_RUN_FAILED:
+        return "this run was cancelled because a peer failed";
 #endif
     case SIMPLER_ERROR_NONE:
         return "no error";
@@ -135,7 +143,7 @@ static inline const char *error_desc(int32_t code) {
 #endif
     case SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED:
         return "a submission needed more of a fixed capacity than the run has: task slots, heap "
-               "bytes, the compact argument pools, or the Definition cache";
+               "bytes, the compact argument pools, or the Graph cache";
     case SIMPLER_ERROR_SCHEDULER_TIMEOUT:
         return "the scheduler saw no forward progress within its timeout; the sub_class= line below "
                "carries the device-classified reason and locators";
@@ -158,6 +166,10 @@ static inline const char *error_desc(int32_t code) {
 // What to do next about a latched SIMPLER_ERROR_* code. Empty string for an uncovered code.
 static inline const char *error_hint(int32_t code) {
     switch (code) {
+#ifdef SIMPLER_ERROR_PEER_RUN_FAILED
+    case SIMPLER_ERROR_PEER_RUN_FAILED:
+        return "inspect the originating rank's first failure before retrying the group";
+#endif
 #ifdef SIMPLER_ERROR_KERNEL_INVALID_OUTPUT
     case SIMPLER_ERROR_KERNEL_INVALID_OUTPUT:
     case SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE:
@@ -206,7 +218,7 @@ static inline const char *error_hint(int32_t code) {
 #endif
     case SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED:
         return "read the preceding line for which capacity ran out. Task slots are a run-time knob: "
-               "raise runtime_env.ring_task_window. The Definition cache is not -- GRAPH_MAX_DEFINITIONS "
+               "raise runtime_env.ring_task_window. The Graph cache is not -- MAX_RECORDED_GRAPHS_PER_RUN "
                "is a compile-time constant (currently 16), so raising it means rebuilding the runtime; "
                "the preceding line lists the keys already held, and near-identical keys mean a Config "
                "field is varying when it should be fixed. Otherwise shrink the submitted boundary or its "

@@ -37,6 +37,22 @@ macro(platform_cases)
     simpler_ut_cases(platform_case ${ARGV})
 endmacro()
 
+# The device linker combines the cube and vector compilations into one mixed image.
+platform_case(test_incore_state.cpp PER_ARCH
+    SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/aicore/incore_state.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/support/incore_state/vector.cpp
+    INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR}
+    DEFINES __CCE_AICORE__=1)
+foreach(arch a2a3 a5)
+    set(target test_${arch}_incore_state)
+    target_include_directories(${target} BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support/incore_state)
+    if(arch STREQUAL "a2a3")
+        target_compile_definitions(${target} PRIVATE __NPU_ARCH__=2201)
+    else()
+        target_compile_definitions(${target} PRIVATE __NPU_ARCH__=3510)
+    endif()
+endforeach()
+
 # Hand a PMU case the arch discriminator it needs, for every runtime the case
 # was built against. a5 declares write_reg out-of-line with a 64-bit value
 # where a2a3 has it inline, and the headers carry no arch macro to tell them
@@ -1000,7 +1016,6 @@ platform_case(test_chip_swimlane_aicore.cpp PER_ARCH PER_RUNTIME BARE
 file(GLOB NATIVE_ADMISSION_SHARED_HOST CONFIGURE_DEPENDS
     ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/*.cpp)
 set(NATIVE_ADMISSION_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/test_entry_cache_qualification.cpp
     ${SIMPLER_SRC}/common/worker/chip_run_lane.cpp
     ${SIMPLER_SRC}/common/worker/chip_worker.cpp
     ${SIMPLER_SRC}/common/worker/native_submission_state.cpp
@@ -1056,7 +1071,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 if(TARGET test_a5_hbg_native_admission)
     target_sources(test_a5_hbg_native_admission PRIVATE
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/graph_validation.cpp
         ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/profiling.cpp)
 endif()
 tmr_case(test_native_admission.cpp
@@ -1112,12 +1126,19 @@ set_target_properties(test_aicore_pmu_lease PROPERTIES ENABLE_EXPORTS ON)
 # measurement: a case listed here that does open one of those trees is a
 # reported gap, not a silent single build.
 # ---------------------------------------------------------------------------
+platform_single_case(test_domain_allocation_views.cpp
+    SOURCES ${SIMPLER_SRC}/common/platform_comm/comm_sim.cpp)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_domain_allocation_views PRIVATE rt)
+endif()
+
 simpler_ut_cases(platform_single_case
     test_acl_hal_device.cpp
     test_arena_replacement_transaction.cpp
     test_auto_admission.cpp
     test_caller_device_buffers.cpp
     test_native_invocation_completion.cpp
+    test_device_buffer_owners.cpp
     test_context_lifecycle.cpp
     test_device_fault_monitor.cpp
     test_device_health_state.cpp
@@ -1224,6 +1245,20 @@ else()
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+platform_case(test_incore_dispatch.cpp PER_ARCH PER_RUNTIME
+    INCLUDES_BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/support/incore_dispatch
+    INCLUDES ${SIMPLER_SRC}/@arch@/runtime/@runtime@/aicore
+        ${SIMPLER_SRC}/@arch@/runtime/@runtime@/runtime
+        ${SIMPLER_SRC}/@arch@/runtime/@runtime@/common
+        ${SIMPLER_SRC}/@arch@/platform/sim/aicore)
+target_compile_definitions(test_a5_hbg_incore_dispatch PRIVATE TEST_CALENDAR_DISPATCH=1)
+foreach(arch a2a3 a5)
+    foreach(tag hbg tmr)
+        target_compile_options(test_${arch}_${tag}_incore_dispatch PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(test_${arch}_${tag}_incore_dispatch PRIVATE -Wl,--gc-sections)
+    endforeach()
+endforeach()
+
 platform_case(test_abort_aicore_startup.cpp PER_ARCH PER_RUNTIME
     SOURCES
         ${SIMPLER_SRC}/common/platform/shared/aicpu/device_run_result_base_aicpu.cpp
@@ -1256,6 +1291,7 @@ foreach(arch a2a3 a5)
     endforeach()
 endforeach()
 else()
+    simpler_ut_exclude_case(test_incore_dispatch.cpp)
     simpler_ut_exclude_case(test_abort_aicore_startup.cpp)
 endif()
 

@@ -14,6 +14,7 @@ from collections import defaultdict
 from html import escape
 from urllib.parse import quote
 
+from . import selected_tasks
 from .memory_events import KINDS, _footprint, _integer, _span
 
 
@@ -44,49 +45,77 @@ def _place_objects(domains, annotations):
         row["declared_bytes"] = sum(hi - lo for lo, hi in _range_union(_span(r) for r in row["regions"]))
 
 
+def _domains(devices):
+    domains = {}
+    mappings = {}
+    for stream in devices:
+        home = _integer(stream, "gm_domain_id")
+        device = _integer(stream, "device_id")
+        visible = set()
+        for window in stream["windows"]:
+            if window["memory"] != "global":
+                continue
+            domain = _integer(window, "gm_domain_id") if "gm_domain_id" in window else home
+            offset = _integer(window, "backing_offset") if "backing_offset" in window else 0
+            size = _integer(window, "bytes", minimum=1)
+            file = (_integer(stream, "backing_device"), _integer(stream, "backing_inode", minimum=1))
+            extent = file, offset, offset + size
+            if domain in visible or mappings.setdefault(domain, extent) != extent:
+                raise ValueError(f"inconsistent or duplicate mapping of GM {domain} on Device {device}")
+            visible.add(domain)
+            if domain not in domains:
+                domains[domain] = {
+                    "gm_domain_id": domain,
+                    "capacity_bytes": size,
+                    "device_ids": [],
+                    "mapped_device_ids": [],
+                    "regions": [],
+                    "traffic": [],
+                }
+            domains[domain]["mapped_device_ids"].append(device)
+            if domain == home:
+                domains[domain]["device_ids"].append(device)
+        if visible and home not in visible:
+            raise ValueError(f"Device {device} has no mapping for its home GM {home}")
+    extents = sorted(mappings.values())
+    for left, right in zip(extents, extents[1:]):
+        if left[0] == right[0] and left[2] > right[1]:
+            raise ValueError("distinct GM domains have overlapping physical backing")
+    return domains
+
+
 def summarize(capture, annotations):
     if capture["mode"] != "all" or capture["tile_detail"] == "tile_only":
         raise ValueError("measuring shared global memory requires an all-access capture with executed operands")
-    domains = {}
-    backing_by_domain = {}
-    domain_by_backing = {}
+    tasks = selected_tasks(capture)
+    domains = _domains(capture["devices"])
     spans = defaultdict(set)
     traffic = defaultdict(lambda: {"read_bytes": 0, "write_bytes": 0})
     for stream in capture["devices"]:
         if stream.get("complete") is not True or stream["capture_id"] != capture["capture_id"]:
             raise ValueError("incomplete Device stream or mismatched capture ID")
-        device, domain = (_integer(stream, k) for k in ("device_id", "gm_domain_id"))
-        windows = [w for w in stream["windows"] if w["memory"] == "global"]
-        if not windows:
-            continue
-        backing = (_integer(stream, "backing_device"), _integer(stream, "backing_inode", minimum=1))
-        if domain_by_backing.setdefault(backing, domain) != domain:
-            raise ValueError("different GM domains mapped the same backing storage")
-        size = _integer(windows[0], "bytes", minimum=1)
-        if domain not in domains:
-            domains[domain] = {
-                "gm_domain_id": domain,
-                "capacity_bytes": size,
-                "device_ids": [],
-                "regions": [],
-                "traffic": [],
-            }
-        row = domains[domain]
-        if row["capacity_bytes"] != size or backing_by_domain.setdefault(domain, backing) != backing:
-            raise ValueError(f"devices in GM domain {domain} report different backing storage or capacities")
-        row["device_ids"].append(device)
+        if selected_tasks(stream) != tasks:
+            raise ValueError("Device stream and GM report have different task selections")
+        device = stream["device_id"]
         for access in stream["accesses"]:
             if access["memory"] != "global":
                 continue
+            target = access.get("gm_domain_id", stream["gm_domain_id"])
+            if target not in domains or device not in domains[target]["mapped_device_ids"]:
+                raise ValueError(f"Device {device} accessed unmapped GM {target}")
             core, pe = access.get("issuer_core_id"), access.get("pe_id")
-            tally = traffic[domain, device, core, pe]
-            spans[domain, device, core, pe, access["op"]].update(_footprint(access))
+            tally = traffic[target, device, core, pe]
+            spans[target, device, core, pe, access["op"]].update(_footprint(access))
             tally[access["op"] + "_bytes"] += access.get("measured_bytes", access["bytes"])
     _place_objects(domains, annotations)
     for (domain, device, core, pe), tally in traffic.items():
         ranges = {op + "_ranges": _range_union(spans[domain, device, core, pe, op]) for op in ("read", "write")}
         domains[domain]["traffic"].append({"device_id": device, "core_id": core, "pe_id": pe, **tally, **ranges})
-    return {"capture_id": capture["capture_id"], "domains": [domains[d] for d in sorted(domains)]}
+    return {
+        "capture_id": capture["capture_id"],
+        **({"selected_tasks": sorted(tasks)} if tasks else {}),
+        "domains": [domains[d] for d in sorted(domains)],
+    }
 
 
 def write(summary, directory, destination):
@@ -97,7 +126,8 @@ def write(summary, directory, destination):
     for domain in summary["domains"]:
         label = f"GM {domain['gm_domain_id']}"
         devices = ", ".join(str(i) for i in domain["device_ids"])
-        rows.append((label, devices, domain["capacity_bytes"], domain["declared_bytes"]))
+        mapped = ", ".join(str(i) for i in domain["mapped_device_ids"])
+        rows.append((label, devices, mapped, domain["capacity_bytes"], domain["declared_bytes"]))
         for obj in domain["regions"]:
             offset, size = obj["offset"], obj["bytes"]
             objects.append((label, obj["name"], obj["kind"], f"[{offset:#x}, {offset + size:#x})", size))
@@ -114,6 +144,10 @@ def write(summary, directory, destination):
         body = "".join("<tr>" + "".join(f"<td>{escape(str(x))}</td>" for x in row) + "</tr>" for row in values)
         return f"<h2>{title}</h2><table><thead><tr>{cells}</tr></thead><tbody>{body}</tbody></table>"
 
+    scope = ""
+    if "selected_tasks" in summary:
+        ids = ", ".join(str(t) for t in summary["selected_tasks"])
+        scope = f"<p>Measured PE traffic covers task IDs {ids}. Host transfers cover the run.</p>"
     record_url = quote(os.path.relpath(directory / "memory_accesses.json", destination.parent))
     html = (
         '<!doctype html><html lang="en"><meta charset="utf-8"><title>Shared global memory</title>'
@@ -121,12 +155,15 @@ def write(summary, directory, destination):
         "table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:.6rem;border-bottom:1px solid #ccd8d2}"
         "h2{margin-top:2rem}</style><h1>Shared global memory</h1>"
         + table(
-            "Physical capacity", ("Domain", "Participating Devices", "Capacity (B)", "Declared range union (B)"), rows
+            "Physical capacity",
+            ("Domain", "Home Devices", "Mapped by Devices", "Capacity (B)", "Declared range union (B)"),
+            rows,
         )
         + table("Declared objects", ("Domain", "Name", "Data class", "Byte range", "Size (B)"), objects)
+        + scope
         + table(
             "Measured accesses",
-            ("Domain", "Device", "Issuer", "Access", "Measured (B)", "Touched byte ranges"),
+            ("Target GM", "Issuing Device", "Issuer", "Access", "Measured (B)", "Touched byte ranges"),
             traffic,
         )
         + f'<p><a href="{record_url}">Captured operations, offsets and timestamps</a></p></html>'

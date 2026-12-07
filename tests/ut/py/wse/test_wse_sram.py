@@ -70,7 +70,7 @@ int main() {
     subprocess.run([str(binary)], check=True, timeout=20)
 
 
-@pytest.mark.parametrize("global_bytes", [0, 4096])
+@pytest.mark.parametrize("global_bytes", [0, 4097])
 def test_sram_native_contracts(tmp_path, global_bytes):
     compiler = KernelCompiler("wsesim")
     root = compiler.project_root
@@ -81,6 +81,7 @@ def test_sram_native_contracts(tmp_path, global_bytes):
         "#pragma once\n#include <cstdint>\nnamespace wse {\n"
         f"constexpr unsigned DEFAULT_CORES = {cores};\n"
         "constexpr unsigned DEFAULT_PES = 4;\n"
+        "constexpr uint32_t DEVICES_PER_GM_DOMAIN = 3;\n"
         "constexpr uint64_t DEFAULT_KERNEL_SYNC_BYTES = 256;\n"
         "constexpr uint64_t DEFAULT_CALENDAR_SYNC_BYTES = 256;\n"
         f"constexpr uint64_t DEFAULT_GLOBAL_MEMORY_BYTES = {global_bytes}ULL;\n"
@@ -94,15 +95,83 @@ def test_sram_native_contracts(tmp_path, global_bytes):
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <filesystem>
+#include <unistd.h>
 #include <stdexcept>
 #include <limits>
 template <class F> void rejected(F f) {
  bool caught=false; try { f(); } catch(const std::exception &) { caught=true; } assert(caught);
 }
-int main() {
+void check_group_memory(const char *directory) {
+    // The test chip puts devices 3 and 4 in domain 1. The default four-wide chip splits them.
+    const std::vector<int32_t> devices{4, 21, 3};
+    wse::SramStorage reader({directory, devices, 4});
+    wse::SramStorage writer({directory, devices, 3});
+    wse::SramStorage separate({directory, devices, 21});
+    rejected([&] { reader.bind_group_memory(3); });
+    rejected([&] { wse::SramStorage({directory, {2, 3}, 4}).bind_group_memory(4); });
+    rejected([&] { wse::SramStorage({directory, {4, 4}, 4}).bind_group_memory(4); });
+    reader.bind_group_memory(4);
+    reader.initialize(4);
+    writer.bind_group_memory(3);
+    writer.initialize(3);
+    separate.bind_group_memory(21);
+    separate.initialize(21);
+
+    const auto shared = reader.global_memory_backing();
+    assert(shared.domain_id == 1 && !shared.charge_capacity);
+    const auto owner = writer.global_memory_backing();
+    assert(owner.domain_id == 1 && owner.charge_capacity && owner.file_inode == shared.file_inode);
+    const auto other = separate.global_memory_backing();
+    assert(other.domain_id == 7 && other.charge_capacity && other.file_inode == shared.file_inode);
+    const auto windows = reader.global_memory_windows();
+    assert(windows.size() == 2 && windows[0].domain_id == 1 && windows[1].domain_id == 7);
+    assert(windows[0].file_offset == 0 && windows[0].window.base == reader.window(wse::GLOBAL_MEMORY).base);
+    const auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const auto stride = (wse::DEFAULT_GLOBAL_MEMORY_BYTES + page - 1) / page * page;
+    assert(windows[1].file_offset == stride);
+    assert(separate.global_memory_windows()[1].window.base == separate.window(wse::GLOBAL_MEMORY).base);
+    const auto charged = reader.committed_bytes();
+    assert(writer.committed_bytes() == charged + wse::DEFAULT_GLOBAL_MEMORY_BYTES);
+
+    const auto writer_window = writer.window(wse::GLOBAL_MEMORY);
+    if (writer_window.bytes) {
+        std::memcpy(reinterpret_cast<void *>(writer_window.base), "KV17", 4);
+        assert(std::memcmp(reinterpret_cast<void *>(reader.window(wse::GLOBAL_MEMORY).base), "KV17", 4) == 0);
+        const auto peer = reinterpret_cast<void *>(windows[1].window.base);
+        assert(std::memcmp(peer, "KV17", 4) != 0);
+        std::memcpy(peer, "PEER", 4);
+        assert(std::memcmp(reinterpret_cast<void *>(separate.window(wse::GLOBAL_MEMORY).base), "PEER", 4) == 0);
+        rejected([&] { reader.check_application(windows[1].window.base, 1); });
+        reader.check_application(windows[0].window.base, wse::DEFAULT_GLOBAL_MEMORY_BYTES);
+        rejected([&] { reader.check_application(windows[0].window.base + windows[0].window.bytes - 1, 2); });
+    }
+    const auto file = std::filesystem::directory_iterator(directory)->path();
+    assert(std::filesystem::file_size(file) == 2 * stride);
+    std::filesystem::resize_file(file, 2 * stride + 1);
+    rejected([&] { wse::SramStorage({directory, devices, 4}).bind_group_memory(4); });
+    std::filesystem::remove_all(directory);
+    reader.clear();
+    assert(reader.global_memory_windows().empty());
+    reader.bind_group_memory(4);
+    reader.initialize(4);
+    assert(reader.global_memory_backing().file_inode == shared.file_inode);
+    assert(reader.committed_bytes() == charged);
+    if (writer_window.bytes) {
+        const auto base = reader.window(wse::GLOBAL_MEMORY).base;
+        assert(std::memcmp(reinterpret_cast<void *>(base), "KV17", 4) == 0);
+        const auto peer = reader.global_memory_windows()[1].window.base;
+        assert(std::memcmp(reinterpret_cast<void *>(peer), "PEER", 4) == 0);
+    }
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    check_group_memory(argv[1]);
     wse::SramStorage storage;
     assert(storage.core_count()==40 && storage.committed_bytes()==0);
-    storage.initialize();
+    storage.initialize(6);
+    assert(storage.global_memory_backing().domain_id==2);
     const auto regions=storage.regions();
     assert(regions.size()==40);
     assert(regions[1].base==regions[0].base+1024);
@@ -132,7 +201,7 @@ int main() {
     auto *data=reinterpret_cast<unsigned char *>(local.base);
     std::memset(data,37,768);
     std::memset(reinterpret_cast<void *>(regions[1].base),19,1536);
-    storage.initialize();
+    storage.initialize(6);
     assert(storage.window(0).base==local.base && data[0]==37);
     auto allocations=storage.allocations();
     assert(allocations.size()==40 && allocations[1].owner==1 && allocations[1].bytes==1536);
@@ -142,7 +211,7 @@ int main() {
     rejected([&]{storage.set_runtime_used(excess);});
     assert(storage.info(0)[6]==128);
     storage.reset_runtime_used();assert(storage.info(0)[6]==0);
-    wse::SramStorage other;other.initialize();
+    wse::SramStorage other;other.initialize(0);
     assert(other.window(0).base!=local.base);
     storage.clear();
     assert(storage.committed_bytes()==0 && storage.regions().empty() && storage.allocations().empty());
@@ -159,6 +228,7 @@ int main() {
             "-I" + str(tmp_path),
             "-I" + str(root / "src/wse/platform/include"),
             "-I" + str(root / "src/wse/platform/sim/host"),
+            "-I" + str(root / "src/common/platform/include"),
             str(source),
             str(root / "src/wse/platform/sim/host/sram_storage.cpp"),
             "-o",
@@ -167,7 +237,9 @@ int main() {
         check=True,
         timeout=90,
     )
-    subprocess.run([str(binary)], check=True, timeout=20)
+    group = tmp_path / "worker"
+    group.mkdir()
+    subprocess.run([str(binary), str(group)], check=True, timeout=20)
 
 
 def test_sram_default_config_generation(tmp_path):
@@ -192,6 +264,7 @@ def test_sram_default_config_generation(tmp_path):
         "hardware": {
             "core_count": 40,
             "pe_per_core": 4,
+            "devices_per_gm_domain": 3,
             "sram_bytes_per_core": [4096, 8192] + [4096] * 38,
             "kernel_sync_sram_bytes": 96,
             "calendar_sync_sram_bytes": 32,
@@ -205,6 +278,7 @@ def test_sram_default_config_generation(tmp_path):
     header = (tmp_path / "build/generated/hardware_defaults.h").read_text()
     assert "4096ULL,8192ULL," in header and "1024ULL,1024ULL," in header
     assert "DEFAULT_GLOBAL_MEMORY_BYTES = 0ULL" in header
+    assert "DEVICES_PER_GM_DOMAIN = 3" in header
     config["hardware"]["global_memory_bytes"] = 4096
     path.write_text(json.dumps(config))
     subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
@@ -212,12 +286,17 @@ def test_sram_default_config_generation(tmp_path):
     assert "DEFAULT_GLOBAL_MEMORY_BYTES = 4096ULL" in header
     assert "DEFAULT_KERNEL_SYNC_BYTES = 96ULL" in header
     assert "DEFAULT_CALENDAR_SYNC_BYTES = 32ULL" in header
-    for section, key in (("hardware", "kernel_sync_sram_bytes"), ("hardware", "calendar_sync_sram_bytes")):
-        size = config[section].pop(key)
+    for key in ("devices_per_gm_domain", "kernel_sync_sram_bytes", "calendar_sync_sram_bytes"):
+        size = config["hardware"].pop(key)
         path.write_text(json.dumps(config))
         rejected = subprocess.run(command, check=False, capture_output=True, text=True, timeout=60)
-        assert rejected.returncode != 0 and f"Missing WSE {section}.{key}" in rejected.stderr
-        config[section][key] = size
+        assert rejected.returncode != 0 and f"Missing WSE hardware.{key}" in rejected.stderr
+        config["hardware"][key] = size
+    config["hardware"]["devices_per_gm_domain"] = 0
+    path.write_text(json.dumps(config))
+    rejected = subprocess.run(command, check=False, capture_output=True, text=True, timeout=60)
+    assert rejected.returncode != 0 and "devices_per_gm_domain" in rejected.stderr
+    config["hardware"]["devices_per_gm_domain"] = 3
     config["hardware"]["unknown"] = 1
     path.write_text(json.dumps(config))
     rejected = subprocess.run(command, check=False, capture_output=True, text=True, timeout=60)

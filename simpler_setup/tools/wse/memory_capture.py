@@ -17,7 +17,7 @@ import uuid
 from bisect import bisect_right
 from pathlib import Path
 
-from . import PTO_MEMORY_INSTRUCTIONS
+from . import PTO_MEMORY_INSTRUCTIONS, selected_tasks
 
 RAW = "memory_access_records.jsonl"
 RESOLVED = "memory_accesses.json"
@@ -28,6 +28,10 @@ def _uint(row, key):
     if type(value) is not int or value < 0:
         raise ValueError(f"invalid {key}: {value!r}")
     return value
+
+
+def _window_id(region):
+    return region["memory"], region.get("gm_domain_id", region.get("core_id"))
 
 
 class _Windows:
@@ -43,7 +47,7 @@ class _Windows:
         core = row["core_id"]
         if self.closed or self.owner not in (None, owner):
             raise ValueError("capture requires one Worker memory context")
-        if type(core) is not int or core < -2 or core in self.cores or not length:
+        if type(core) is not int or core < -2 or not length:
             raise ValueError(f"invalid or duplicate window for core {core}")
         at = bisect_right(self.bases, base)
         if (at and self.bases[at - 1] + self.regions[at - 1]["bytes"] > base) or (
@@ -58,6 +62,10 @@ class _Windows:
             if public > length:
                 raise ValueError("invalid application synchronization SRAM extent")
             region["app_bytes"] = public
+        if core == -1 and "gm_domain_id" in row:
+            region.update(gm_domain_id=_uint(row, "gm_domain_id"), backing_offset=_uint(row, "backing_offset"))
+        if any(_window_id(other) == _window_id(region) for other in self.regions):
+            raise ValueError(f"duplicate Worker memory window {_window_id(region)}")
         self.owner = owner
         self.cores.add(core)
         self.bases.insert(at, base)
@@ -77,7 +85,12 @@ class _Windows:
             if offset + length > region["app_bytes"]:
                 raise ValueError("access overlaps private calendar synchronization SRAM")
             return {"memory": "sync", "offset": offset, "bytes": length}
-        return {**region, "offset": offset, "bytes": length}
+        location = {"memory": region["memory"], "offset": offset, "bytes": length}
+        if region["memory"] == "local":
+            location["core_id"] = region["core_id"]
+        elif "gm_domain_id" in region:
+            location["gm_domain_id"] = region["gm_domain_id"]
+        return location
 
     def resolve(self, row):
         self.check_live(row)
@@ -90,7 +103,7 @@ class _Windows:
             "monotonic_ns": _uint(row, "monotonic_ns"),
         }
 
-    def dma(self, row, mode):
+    def dma(self, row, mode, home_domain):
         """Decode completed DMA payload using its two physical windows and row geometry."""
         self.check_live(row)
         rows, width, core = (_uint(row, k) for k in ("rows", "row_bytes", "issuer_core_id"))
@@ -100,9 +113,14 @@ class _Windows:
             address, stride = _uint(row, side), _uint(row, side + "_stride_bytes")
             extent = (rows - 1) * stride + width
             location = self.location(address, extent)
-            if location["memory"] != "local" or (location["core_id"] == core) != (op == "write"):
-                raise ValueError("DMA transfer must read remote and write local application SRAM")
-            if mode == "remote" and op == "write":
+            remote_core = location["memory"] == "local" and location["core_id"] != core
+            if op == "read":
+                home_gm = home_domain is not None and _window_id(location) == ("global", home_domain)
+                if not (remote_core or home_gm):
+                    raise ValueError("DMA source must be remote Core SRAM or home GM")
+            elif location.get("core_id") != core:
+                raise ValueError("DMA destination must be the issuing Core's application SRAM")
+            if mode == "remote" and not remote_core:
                 continue
             offset = location["offset"]
             ranges = (
@@ -134,9 +152,7 @@ class _Windows:
         if not parts or sum(p["bytes"] for p in parts) != total or row.get("ranges", [row])[0]["addr"] != base:
             raise ValueError("Tile logical size or base disagrees with its ranges")
         for prev, cur in zip(parts, parts[1:]):
-            if (prev["memory"], prev.get("core_id")) != (cur["memory"], cur.get("core_id")) or prev["offset"] + prev[
-                "bytes"
-            ] > cur["offset"]:
+            if _window_id(prev) != _window_id(cur) or prev["offset"] + prev["bytes"] > cur["offset"]:
                 raise ValueError("Tile ranges overlap, are out of order, or cross a memory window")
         if parts[0]["memory"] == "sync":
             raise ValueError("synchronization traffic must be a sync record")
@@ -263,14 +279,14 @@ class _KernelRecords:
         declared = call.pop("declared", None)
         by_window = {}
         for operand in call.pop("operands", []):
-            key = operand["memory"], operand.get("core_id"), operand["op"]
+            key = (*_window_id(operand), operand["op"])
             by_window.setdefault(key, []).append({k: operand[k] for k in ("offset", "bytes", "monotonic_ns", "pc")})
         if self.mode == "all" and not row["groups"]:
             self.empty_calls.append(call)
         seen = set()
         for group in row["groups"]:
             part = self.windows.footprint(group)
-            key = part["memory"], part.get("core_id"), group["op"]
+            key = (*_window_id(part), group["op"])
             if key in seen or key[2] not in {"read", "write"}:
                 raise ValueError("duplicate or invalid PTO window/direction group")
             seen.add(key)
@@ -279,8 +295,7 @@ class _KernelRecords:
                 raise ValueError("invalid PTO footprint source")
             part.update(call, op=key[2], footprint_source=source)
             if declared is not None and key == (
-                declared["memory"],
-                declared.get("core_id"),
+                *_window_id(declared),
                 "read" if call["instruction"] == "TLOAD" else "write",
             ):
                 part["logical_bytes"] = declared["bytes"]
@@ -347,7 +362,7 @@ class _KernelRecords:
         if "op" not in tile:
             tile["operands"].append(event)
             return
-        if event["op"] != tile["op"] or event.get("core_id") != tile.get("core_id"):
+        if event["op"] != tile["op"] or _window_id(event) != _window_id(tile):
             raise ValueError("Tile operand has inconsistent direction or window")
         offset, size = event["offset"], event["bytes"]
         ranges = tile.get("ranges", [[tile["offset"], tile["bytes"]]])
@@ -358,11 +373,11 @@ class _KernelRecords:
         tile["operands"].append({k: event[k] for k in ("offset", "bytes", "monotonic_ns", "pc")})
 
 
-def _access_locality(access):
+def _access_locality(access, home_domain):
     if access["actor"] == "host":
         return "host"
     if access["memory"] == "global":
-        return "global"
+        return "remote" if access.get("gm_domain_id", home_domain) != home_domain else "global"
     return "local" if access["core_id"] == access["issuer_core_id"] else "remote"
 
 
@@ -388,17 +403,22 @@ def resolve_records(lines):  # noqa: PLR0912
                 detail = row["tile_detail"]
                 if detail not in ("semantic", "operands", "tile_only"):
                     raise ValueError("unknown Tile capture detail")
+                tasks = selected_tasks(row)
                 kernel = _KernelRecords(windows, detail, row["mode"])
                 header = row
             elif kind == "window":
                 windows.add(row)
             elif kind in ("pe_begin", "pe_end", "pe", "tile_begin", "tile_end", "pto_begin", "pto_end", "sync"):
+                if kind == "pe_begin" and tasks and _uint(row, "task_id") not in tasks:
+                    raise ValueError("kernel invocation outside selected tasks")
                 kernel.accept(row)
             elif kind == "host":
                 kernel.accesses.append(windows.resolve(row))
                 host_records += 1
             elif kind == "dma":
-                operations = list(windows.dma(row, header["mode"]))
+                if tasks:
+                    raise ValueError("cannot attribute DMA completion to selected tasks")
+                operations = list(windows.dma(row, header["mode"], header.get("gm_domain_id")))
                 kernel.accesses.extend(operations)
                 dma_records += 1
                 dma_accesses += len(operations)
@@ -429,7 +449,7 @@ def resolve_records(lines):  # noqa: PLR0912
     kernel.accesses.sort(key=lambda event: event["monotonic_ns"])
     remote_bytes = None if kernel.detail == "tile_only" else {"read": 0, "write": 0}
     for access in kernel.accesses:
-        locality = _access_locality(access)
+        locality = _access_locality(access, header.get("gm_domain_id"))
         access["locality"] = locality
         if header["mode"] == "remote" and locality != "remote":
             raise ValueError(f"unexpected {locality} access in remote capture")
@@ -450,6 +470,7 @@ def resolve_records(lines):  # noqa: PLR0912
             else {}
         ),
         "tile_detail": kernel.detail,
+        **({"selected_tasks": sorted(tasks)} if tasks else {}),
         "raw_record_counts": raw,
         "remote_bytes": remote_bytes,
         "version": header["version"],
@@ -465,6 +486,10 @@ def resolve_records(lines):  # noqa: PLR0912
     }
 
 
+def _gm_extent(window):
+    return tuple(_uint(window, key) for key in ("gm_domain_id", "backing_offset", "bytes"))
+
+
 def _verify_device_layouts(directory, devices):
     streams = {device["device_id"]: device for device in devices}
     for path in directory.rglob("wse_sram.json"):
@@ -474,7 +499,13 @@ def _verify_device_layouts(directory, devices):
             raise ValueError(f"missing memory capture for Device {device} in {path}")
         stream = streams[device]
         gm = layout["global_memory"]
-        capacity = next((w["bytes"] for w in stream["windows"] if w["memory"] == "global"), 0)
+        windows = [w for w in stream["windows"] if w["memory"] == "global"]
+        capacity = next(
+            (w["bytes"] for w in windows if w.get("gm_domain_id", stream["gm_domain_id"]) == stream["gm_domain_id"]), 0
+        )
+        if "global_memory_windows" in layout:
+            if sorted(map(_gm_extent, windows)) != sorted(map(_gm_extent, layout["global_memory_windows"])):
+                raise ValueError(f"captured GM windows differ from Device {device} layout")
         if stream["gm_domain_id"] != gm["gm_domain_id"] or capacity != gm["bytes"]:
             raise ValueError(f"captured GM domain or capacity differs from Device {device} layout")
 
@@ -494,14 +525,19 @@ def convert(directory):
             raise ValueError("repeated Device ID in chip process captures")
         _verify_device_layouts(directory, devices)
         first = devices[0]
-        settings = ("capture_id", "mode", "tile_detail")
-        if any(d[key] != first[key] for d in devices for key in settings):
+        settings = ("capture_id", "mode", "tile_detail", "selected_tasks")
+        if any(d.get(key) != first.get(key) for d in devices for key in settings):
             raise ValueError("chip process captures have different IDs or collection settings")
-        capture = {key: first[key] for key in settings}
+        capture = {key: first[key] for key in settings if key in first}
         capture["devices"] = devices
     else:
         with raw.open() as records:
             capture = resolve_records(records)
+    tasks = selected_tasks(capture)
+    if tasks:
+        observed = {s["task_id"] for d in capture.get("devices", [capture]) for s in d["kernel_scopes"]}
+        if missing := tasks - observed:
+            raise ValueError(f"selected task IDs did not execute: {sorted(missing)}")
     output = directory / RESOLVED
     stream = tempfile.NamedTemporaryFile("w", dir=directory, delete=False)
     temporary = Path(stream.name)
@@ -527,6 +563,9 @@ def main():
         choices=("semantic", "operands", "tile_only"),
         help="summarize measured PTO operands (default), retain individual operands, or collect only PTO footprints",
     )
+    parser.add_argument(
+        "--task", action="append", type=int, help="capture PE memory and sync for this task ID (repeatable)"
+    )
     parser.add_argument("--sync", action="store_true", help="capture executed synchronization SRAM word values")
     parser.add_argument("--drrun", default="drrun", help="DynamoRIO launcher")
     parser.add_argument("--client", type=Path, help="compiled WSE memory capture client")
@@ -547,6 +586,10 @@ def main():
         options = [str(raw), args.mode or "all", capture_id, args.tile_detail or "semantic"]
         if args.sync:
             options.append("sync")
+        if args.task:
+            if any(not 0 <= task < 2**32 for task in args.task):
+                parser.error("--task requires an unsigned 32-bit task ID")
+            options.extend(f"task={task}" for task in sorted(set(args.task)))
         env = {**os.environ, "SIMPLER_WSE_MEMORY_CAPTURE_ID": capture_id}
         # Keep generated blocks within DynamoRIO's size bound when both sides of a word instruction are instrumented.
         dbi = ["-max_bb_instrs", "48", "-disable_traces"] if args.sync else []
@@ -555,7 +598,7 @@ def main():
             env=env,
             check=True,
         )
-    elif args.mode or args.tile_detail or args.sync:
+    elif args.mode or args.tile_detail or args.sync or args.task:
         parser.error("capture options apply when launching a workload")
     print(convert(args.directory))
 

@@ -142,7 +142,7 @@ def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, cores, split):
                 release_view(worker, buffer)
             # Clearing the case's placement cursors leaves the Worker's SRAM windows alive.
             counter_address = buffers[0].address
-            assert counter_address.identity == worker.get_base_addr(coreid=0).identity
+            assert counter_address.identity == worker.device_memory().get_base_addr(coreid=0).identity
             persisted = torch.empty_like(tensors[0])
             worker.copy_from(persisted, counter_address)
             torch.testing.assert_close(persisted, tensors[0])
@@ -174,9 +174,6 @@ def test_counter_wait_timeout_and_close(tmp_path, st_platform):
         assert gate.wait_probe(), "producer and consumers must be simultaneously active"
         with pytest.raises(TimeoutError):
             run.wait(timeout=0.01)
-        for buffer in buffers:
-            with pytest.raises(NotImplementedError):
-                worker.free(buffer.address)
         gate.release_probe()
         run.wait()
         check(worker, buffers, tensors, 29, 40, path, True)

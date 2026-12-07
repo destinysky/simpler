@@ -368,6 +368,33 @@ public:
 
     bool borrow_caller_buffers(uint64_t identity, const CallerDeviceBuffers::Span *spans, size_t count);
     void release_caller_buffers(uint64_t identity, bool keep);
+
+    bool register_domain_buffer_owner(
+        uint64_t session, uint64_t allocation, const CallerDeviceBuffers::Span *spans, std::size_t count
+    ) {
+        return caller_device_buffers_.register_domain_owner(session, allocation, spans, count);
+    }
+
+    bool has_domain_buffer_owner(uint64_t session, uint64_t allocation) const {
+        return caller_device_buffers_.has_domain_owner(session, allocation);
+    }
+
+    bool begin_domain_session_release(uint64_t session) {
+        return caller_device_buffers_.begin_domain_session_release(session);
+    }
+
+    bool finish_domain_session_release(uint64_t session, bool confirmed) {
+        return caller_device_buffers_.finish_domain_session_release(session, confirmed);
+    }
+
+    bool begin_domain_buffer_release(uint64_t session, uint64_t allocation) {
+        return caller_device_buffers_.begin_domain_release(session, allocation);
+    }
+
+    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, bool confirmed) {
+        return confirmed ? caller_device_buffers_.finish_domain_release(session, allocation) :
+                           caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
+    }
     /**
      * Declare which caller allocations `identity` produces; see host/caller_device_buffers.h.
      *
@@ -384,7 +411,7 @@ public:
     bool caller_buffer_written_by_other_run(uint64_t identity, uint64_t addr, uint64_t bytes) const {
         return caller_device_buffers_.written_by_other_run(identity, addr, bytes);
     }
-    size_t caller_buffer_count() const { return caller_device_buffers_.allocation_count(); }
+    size_t caller_buffer_count() const { return caller_device_buffers_.caller_allocation_count(); }
     size_t caller_buffer_borrow_count() const { return caller_device_buffers_.borrow_count(); }
     size_t caller_buffer_retained_count() const { return caller_device_buffers_.retained_count(); }
 
@@ -417,7 +444,7 @@ public:
     void set_retained_temp_buffer(uint32_t pipeline_slot, void *addr, size_t size);
     int acquire_graph_staging(uint32_t pipeline_slot, size_t bytes, size_t alignment, void **staging_out);
     /**
-     * Take this run's packed Definition section into its run-owned snapshot.
+     * Take this run's packed Graph section into its run-owned snapshot.
      *
      * Simulation has no launch package and no RTS to copy one: the device side
      * is called in-process with the `Runtime`, so the section is delivered as a
@@ -431,7 +458,7 @@ public:
     int publish_graph_section(
         uint32_t pipeline_slot, const void *bytes, size_t length, uint32_t *source_out, uint64_t *base_out
     );
-    void get_graph_definition_staging(uint32_t pipeline_slot, void **addr, size_t *size);
+    void get_graph_staging(uint32_t pipeline_slot, void **addr, size_t *size);
     /**
      * Hand one pipeline slot its retained scheduler-state storage, both sides.
      *
@@ -941,7 +968,7 @@ protected:
     // Bulk-free the shared callable / chip-callable / orch-SO state. Subclass
     // finalize() calls this before mem_alloc_.finalize(). Idempotent.
     void release_callable_state();
-    void release_graph_definition_staging();
+    void release_graph_staging();
 
     /**
      * Release every slot's retained scheduler-state storage.
@@ -988,17 +1015,17 @@ protected:
     CallerDeviceBuffers caller_device_buffers_;
     RunResourceSlots<void *> retained_temp_addrs_;
     RunResourceSlots<size_t> retained_temp_sizes_;
-    // One pipeline slot's Graph Definition bytes: `staging` is what the
+    // One pipeline slot's recorded Graph bytes: `staging` is what the
     // recorders build their objects into, grow-only and content-preserving, and
     // `snapshot` is the copy a published run reads. Two buffers rather than one
     // because the device side reads the snapshot in this same process: a later
     // bind growing the staging must not move bytes a run still names. No device
-    // member — simulation allocates no device Definition block either.
+    // member — simulation allocates no device Graph block either.
     struct RetainedGraphStaging {
         std::vector<std::byte> bytes;
         std::vector<std::byte> snapshot;
     };
-    RunResourceSlots<RetainedGraphStaging> graph_definition_staging_;
+    RunResourceSlots<RetainedGraphStaging> graph_staging_;
     // Scheduler-state storage, one retained pair per pipeline slot — see
     // HostApi acquire_scheduler_state_storage and
     // utils/retained_scheduler_storage.h, which holds the grow, alignment and
@@ -1076,7 +1103,7 @@ protected:
     struct RunResourceStaging {
         RunResourceSlots<void *>::Storage retained_temp_addrs;
         RunResourceSlots<size_t>::Storage retained_temp_sizes;
-        RunResourceSlots<RetainedGraphStaging>::Storage graph_definition_staging;
+        RunResourceSlots<RetainedGraphStaging>::Storage graph_staging;
         RunResourceSlots<RetainedSchedulerStorage>::Storage scheduler_state_storage;
         RunResourceSlots<std::shared_ptr<void>>::Storage orchestration_scratch;
         RunResourceSlots<RetainedSmMirror>::Storage sm_mirrors;

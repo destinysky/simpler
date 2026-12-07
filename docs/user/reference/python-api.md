@@ -105,11 +105,21 @@ run until graph destruction and checked cleanup. See the
 
 ### Memory
 
+Use `worker.device_memory()` after L2 initialization. At L3, select a
+child with `worker.device_memory(worker_id=rank)`. The rank is its index in
+`device_ids`. For example, with `device_ids=[3, 1]`, rank 0 selects Device 3.
+The selected device determines which operations are available.
+
+| Selected memory | Obtaining storage | Lifetime |
+| --------------- | ----------------- | -------- |
+| `DynamicDeviceMemory` (A2/A3, A5) | `buf = memory.malloc(nbytes)` | The caller releases the buffer with `memory.free(buf)` on the same Worker and rank. |
+| `FixedDeviceMemory` (WSE) | `base = memory.get_base_addr(coreid=2)` for Core 2 local application SRAM or `base = memory.get_base_addr(memory="global")` for GM | Worker initialization creates the windows. Use `base + byte_offset` within a window. Worker close ends the view's lifetime. |
+
+Use `worker.copy_to` and `worker.copy_from` with either kind of memory.
+Use `buf.tensor(shapes, dtype)` to describe a tensor within a device allocation.
+
 | Method | Notes |
 | ------ | ----- |
-| `malloc(size) -> Buffer` | L2 only; allocates on this worker's chip |
-| `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Allocates on an L3 worker's chip child; use `Tensor(handle, shapes=shapes, dtype=dtype)` to name a task argument |
-| `free(handle)` | Releases a device `Buffer` returned by either allocation method |
 | `copy_to(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | H2D; `dst` is a device `Buffer`, `src` a host `Buffer` from `create_buffer` (at L2, also any torch tensor or writable buffer). `nbytes` defaults to the rest of the host side after `src_offset`, so `copy_to(dst, src)` transfers the whole host backing |
 | `copy_from(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | D2H; `dst` is the host `Buffer` (at L2, also any writable buffer). Same defaulting, measured from `dst_offset` on the host side |
 | `create_buffer(nbytes) -> Buffer` / `Buffer.close()` | Shared host backing this Worker owns; build a view over `handle.shm.buf`, name it on the wire with `Tensor(handle, shapes=shapes, dtype=dtype)` |
@@ -200,7 +210,9 @@ callable is a **Python orchestration function** `f(orch, args, cfg)`, where
 | `get_or_allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | Reuse the same live handle after full configuration validation, or create it |
 | `get_domain(name_or_ref)` / `release_domain(handle)` | Creator-local name lookup or borrowing by `CommDomainRef`; only the creator owns release |
 | `copy_to_domain(handle, rank, data, ...)` / `copy_from_domain(handle, rank, nbytes, ...)` | Synchronous bounded staging for Device-source domains before task submission. L3 requires declared slices. |
-| `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Delegates allocation to the owning Worker; target chip memory is named by the returned handle |
+| `alloc(shape, dtype) -> Buffer` | Allocates an orchestration intermediate on the shared heap and registers it for use as a message queue payload. The runtime reclaims it after its consumers and scope finish. |
+| `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. Release it with `orch.free(handle)`. |
+| `free(handle)` | Releases a device allocation through its registered chip owner after all accepted uses retire. |
 
 Onboard A2/A3 and A5 TMR L3 domains may select `memory_source=AddressSpace.HOST`.
 Each rank has a Host window. L3 accesses it with `buffer.shm.buf` and selects named
@@ -267,8 +279,10 @@ args = TaskArgs()
 args.add_tensor(Tensor(device_buffer, shapes=(rows, cols), dtype=DataType.FLOAT32), TensorArgType.INPUT)
 ```
 
-`device_buffer` is a `Buffer` returned by `malloc`, `alloc_child_tensor`, or
-`Buffer.wrap` for a local direct-L2 device source.
+For a dynamically allocated device buffer, use the `Buffer` returned by
+`memory.malloc(nbytes)`. At direct L2 a local device source can also use
+`Buffer.wrap`. For a fixed window, construct the view with
+`(base + byte_offset).tensor(shapes, dtype)`.
 `Tensor(buffer, *, shapes, dtype, strides=None, byte_offset=0)` validates a view
 without allocation or transfer. `buffer.tensor(...)` remains a compatibility
 forwarder. Views carry descriptor values; they do not own the backing allocation.
@@ -326,7 +340,7 @@ storage without consumer attachment. Submission performs that attachment.
 
 The caller owns the allocation and guarantees its real device, capacity and
 lifetime. `source.close()` revokes an idle registration without freeing memory;
-it refuses in-flight or unproven completion. `Worker.free` and Worker copy
+it refuses in-flight or unproven completion. `DynamicDeviceMemory.free` and Worker copy
 operations do not manage this external allocation. Use its allocator for IO
 and physical release. HOST and remote wrapping are outside this interface.
 The provider may use owned or borrowed RTS initialization; this does not transfer

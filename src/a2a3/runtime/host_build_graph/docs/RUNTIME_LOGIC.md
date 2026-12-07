@@ -11,14 +11,16 @@ host run/bind: stage external tensors, execute orchestration to completion
         ↓
 host: copy the prebuilt graph image to device memory
         ↓
-device: attach the image, classify tasks, dispatch with AICPU schedulers
+device: attach/reset the image, then prepare, classify and dispatch concurrently
         ↓
 host: collect outputs and destroy/reset per-run state
 ```
 
-The device has no orchestration thread. Every launched AICPU thread participates
-in scheduling its assigned AICore workers; the highest-index thread first
-attaches the prebuilt runtime and publishes the boot barrier.
+The device has no orchestration thread. Graph runs reserve M for preparation and P for completion
+resolution; the remaining S threads own AICore workers. The highest-index
+thread attaches the image, then all threads join task-state initialization.
+P/S classify outer-task strides incrementally while M publishes prepared Graph
+prefixes; each Graph has one S intake owner.
 
 This ordering is the defining constraint of the runtime. The host constructs the
 whole graph before any device task can complete.
@@ -50,7 +52,7 @@ For each run, the host:
 3. binds the runtime to the orchestration DSO;
 4. calls the orchestration entry synchronously;
 5. finalizes task counts and records the prepared metadata sources in Runtime's host-only pending publication;
-6. returns from bind, then synchronously publishes Definitions, any resident
+6. returns from bind, then synchronously publishes Graph images, any resident
    scheduler state, and finally the shared-memory image with the copied zone.
 
 The exclusive pipeline slot retains only `OrchestrationScratch`: TensorMap
@@ -77,10 +79,10 @@ hold old and replacement arrays. No new lock or device allocation is involved.
 
 Ready-queue populations are accumulated when a task slot receives its final
 classification. Ordinary tasks, hidden allocation tasks and outer Graph tasks
-participate; Graph definition populations are still combined at bind. Output
+participate. Bind folds the recorded sub-tasks into the queue counts. Output
 layout entries are initialized and read only at `OUTPUT` argument positions.
 
-`publish_run_image_impl` is the single metadata consumer. Definition and compact
+`publish_run_image_impl` is the single metadata consumer. Recorded Graph images and compact task
 image sources are retained by the exclusive pipeline slot; A5 scheduler source
 storage moves into the same pending record. Device allocations keep their
 existing owners. No rebind/growth may replace borrowed staging before the copy
@@ -387,7 +389,8 @@ the readiness truth on device.
 ## 6. Boot Classification and Wake Lists
 
 Submit does not push tasks into ready queues. After the graph arrives on device,
-boot classification scans every submitted task exactly once:
+P/S intake classifies each submitted outer task exactly once in disjoint
+strides, with bounded work per scheduler iteration:
 
 - a task whose fanins are all complete is routed to its shape queue;
 - otherwise it registers on its latest-submitted unmet producer's intrusive
@@ -395,6 +398,13 @@ boot classification scans every submitted task exactly once:
   often a waiter is transferred between wake lists and the CAS contention
   those transfers cause; and
 - producer completion reclassifies every detached waiter.
+
+There is no classification-complete barrier before dispatch. M publishes
+`published_tasks` only after constructing a Graph slice; its S intake owner
+registers dependencies before advancing `admitted_tasks`. External readiness
+and the admitted prefix jointly gate root routing. Ordinary intake continues
+past a Graph whose next slice is not ready, and intake errors stop dispatch
+before another queued task is issued.
 
 Completion flags are monotonic, so this consumer-pull scheme cannot miss a
 producer transition and does not require periodic dependency polling.
@@ -523,7 +533,7 @@ tests check lane eligibility and placement.
 
 ## Graph preparation threads
 
-A run with a Definition section reserves a dedicated materialization thread M,
+A run with a Graph image section reserves a dedicated materialization thread M,
 in addition to completion resolution P. With five active AICPU threads, three
 S threads own AICore clusters, P resolves completed tasks and external Graph
 gates, and M prepares Graph bodies. Explicit counts of three and four allocate
@@ -536,11 +546,19 @@ progress and publication completion; S and P observe that progress through one
 interface while retaining their own stall clocks. All roles share diagnostic
 finalization after their last role-specific record.
 
-Bootstrap localizes and queues every invocation before the execution barrier.
-M owns each tagged queue entry until all slices are materialized and published;
-it does not wait for external fanin and does not join the S drain barrier.
+Classification initializes ordinary ready queues and Graph wake lists, then
+releases P/S without a Graph-collection pass. M walks the Host task list directly
+in submission order. It creates each shell, copies the recorded fanin CSR into
+that invocation's storage and publishes slices of materialized sub-tasks. A completion may precede shell
+creation: an atomic readiness latch and release/acquire shell publication form a
+two-sided handoff, so either M consumes the signal or P acquires the shell.
+Root routing requires external readiness and a prefix admitted by S. The
+route cursor gives every root exactly one routing owner. Independent ordinary
+kernels can dispatch and complete before M reaches the first Graph.
+
+M does not wait for external fanin and does not join the S drain barrier.
 Published tasks execute only after their ordinary dependencies are satisfied.
-M uses its own launch-package Definition view. Invalid identities, BUSY results
+M uses its own launch-package Graph image view. Invalid identities, BUSY results
 and zero-progress pending slices terminate through the scheduler error protocol.
 
 Materialization progress contributes to the S/P stall budget. Normal completion
