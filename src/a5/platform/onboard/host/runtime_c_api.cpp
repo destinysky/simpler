@@ -19,8 +19,11 @@
  * surface.
  */
 
+#include "common/unified_log.h"
 #include "device_runner.h"
 #include "runtime_c_api.h"
+#include "platform_comm/comm.h"
+#include "urma_comm_context.h"
 
 extern "C" {
 
@@ -63,6 +66,15 @@ int destroy_comm_stream_ctx(DeviceContextHandle ctx, void *stream) {
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+void bind_worker_comm_ctx(DeviceContextHandle ctx, void *comm) try {
+    if (!ctx || !comm) return;
+    auto *runner = static_cast<DeviceRunner *>(ctx);
+    comm_bind_sdma_workspace(static_cast<CommHandle>(comm), runner->dma_workspace_owner());
+    bind_hbg_urma_comm(static_cast<CommHandle>(comm), runner->urma_comm_context());
+} catch (...) {
+    LOG_ERROR("bind_worker_comm_ctx failed");
 }
 
 }  // extern "C"

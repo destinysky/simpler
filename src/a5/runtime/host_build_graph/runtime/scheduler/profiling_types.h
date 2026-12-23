@@ -18,8 +18,8 @@ enum class ProfilePhase : uint8_t {
     Window,
     Resolve,
     Fanin,
-    BindContext,
-    Run,
+    LoadBinding,
+    ExecuteLane,
     Complete,
     Step,
     Claim,
@@ -49,14 +49,16 @@ enum class ProfilePhase : uint8_t {
     TraceFinishBarrier,
     BypassStoreIssue,
     DsbDdr,
-    ResolveRow,
-    RangeEnter,
-    RangeExit,
+    BoundarySync,
     MixRendezvous,
     OutputFence,
     SocSramRead,
     SocSramAddIssue,
     SocSramOrIssue,
+    SignalCalendarBarrier,
+    WaitCalendarBarrier,
+    AdvanceCalendarBarrier,
+    WaitWaveDefer,
 };
 
 constexpr bool percounter_profile_is_soc_sram(ProfilePhase phase) {
@@ -72,10 +74,10 @@ constexpr const char *profile_phase_name(ProfilePhase kind) {
         return "scalar_percounter_resolve";
     case ProfilePhase::Fanin:
         return "scalar_percounter_probe_fanin";
-    case ProfilePhase::BindContext:
-        return "scalar_percounter_bind_context";
-    case ProfilePhase::Run:
-        return "scalar_percounter_run_task";
+    case ProfilePhase::LoadBinding:
+        return "scalar_percounter_load_calendar_binding";
+    case ProfilePhase::ExecuteLane:
+        return "scalar_percounter_calendar_execute_lane";
     case ProfilePhase::Complete:
         return "scalar_percounter_publish_completion";
     case ProfilePhase::Step:
@@ -134,12 +136,8 @@ constexpr const char *profile_phase_name(ProfilePhase kind) {
         return "scalar_bypass_store_issue";
     case ProfilePhase::DsbDdr:
         return "scalar_dsb_ddr";
-    case ProfilePhase::ResolveRow:
-        return "scalar_calendar_resolve_row";
-    case ProfilePhase::RangeEnter:
-        return "scalar_calendar_range_enter";
-    case ProfilePhase::RangeExit:
-        return "scalar_calendar_range_exit";
+    case ProfilePhase::BoundarySync:
+        return "scalar_calendar_boundary_sync";
     case ProfilePhase::MixRendezvous:
         return "scalar_calendar_mix_rendezvous";
     case ProfilePhase::OutputFence:
@@ -150,18 +148,88 @@ constexpr const char *profile_phase_name(ProfilePhase kind) {
         return "scalar_soc_sram_add_issue";
     case ProfilePhase::SocSramOrIssue:
         return "scalar_soc_sram_or_issue";
+    case ProfilePhase::SignalCalendarBarrier:
+        return "scalar_percounter_signal_calendar_barrier";
+    case ProfilePhase::WaitCalendarBarrier:
+        return "scalar_percounter_wait_calendar_barrier";
+    case ProfilePhase::AdvanceCalendarBarrier:
+        return "scalar_percounter_advance_calendar_barrier";
+    case ProfilePhase::WaitWaveDefer:
+        return "scalar_percounter_calendar_wait_wave_defer";
     }
     return "unknown";
 }
 
+enum class PercounterWaitSource : uint32_t {
+    NoDependency,
+    InitialReady,
+    PeriodicCounter,
+    DirectCounter,
+    MixRelease,
+    GmWatermark,
+    HardwareBarrier,
+    DeferredCompletion,
+    WaitCalendarBarrier,
+    AdvanceCalendarBarrier,
+    VectorProgress,
+    CubeProgress
+};
+struct PercounterWaitObservation {
+    uint64_t begin, ready;
+    uint32_t detail;
+};
+inline constexpr uint32_t WAIT_SOURCE_MASK = 15;
+inline constexpr uint32_t WAIT_ROUNDS_SHIFT = 4;
+
 struct PercounterTaskTiming {
     uint64_t dispatch;
     uint64_t start;
-    uint64_t finish;
+    union {
+        uint64_t finish;        // L3/L4 post-fence timestamp.
+        uint32_t l2_row_index;  // L2 position in the continuous lane calendar.
+    };
     TaskId task_token;
     uint64_t entry;
     uint64_t kernel_end;
+
+    // Only L3/L4 record a per-member post-fence timestamp.
+    uint64_t scheduler_finish(uint32_t profiling_level) const { return profiling_level >= 3 ? finish : kernel_end; }
 };
+
+struct PercounterL2TaskTiming {
+    PercounterTaskTiming timing;
+    // L2 packs the local completion checkpoint and its call site with the 0/1 DONE contribution.
+    // A deferred row has no immediate issue; its transition uses the async event stream.
+    uint64_t completion_event;
+    uint64_t l2_row_begin;
+    PercounterWaitObservation wait;
+};
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr uint64_t percounter_task_record_bytes(uint32_t level) {
+    return level == 2 ? sizeof(PercounterL2TaskTiming) : sizeof(PercounterTaskTiming);
+}
+
+static_assert(sizeof(PercounterTaskTiming) == 48);
+static_assert(sizeof(PercounterL2TaskTiming) == 88);
+static_assert(
+    std::is_trivially_copyable_v<PercounterL2TaskTiming> && std::is_standard_layout_v<PercounterL2TaskTiming>
+);
+
+// Store adjacent timestamps in the same two Scalar cache lines.
+// A non-window row uses the original event stream and zero bind_begin.
+struct alignas(64) PercounterWindowTiming {
+    PercounterL2TaskTiming row;
+    uint64_t bind_begin, bind_end;
+    // The completion event precedes a separate exit signal, if any.
+    uint64_t signal_end, wait_begin, wait_end;
+};
+static_assert(sizeof(PercounterWindowTiming) == 128);
+static_assert(
+    std::is_trivially_copyable_v<PercounterWindowTiming> && std::is_standard_layout_v<PercounterWindowTiming>
+);
 
 enum class PercounterTaskEventKind : uint32_t {
     RowBegin,
@@ -175,22 +243,18 @@ enum class PercounterTaskEventKind : uint32_t {
     DeferredCompletionIssue,
     DeferPollBegin,
     DeferSignalReady,
-    RangeEnterBegin,
-    GraphReadyObserved,
-    RangeEntered,
-    PeerPublished,
-    PeerObserved,
-    PeerWriteBegin,
-    PeerWaitBegin,
-    PeerInitialProof,
-    PeerBatchBegin,
-    PeerScalarBatchIssued,
-    PeerMteBatchIssued,
-    PeerMtePublished,
-    PeerDmbMovAtEntry,
-    PeerDmbMovChanged,
-    PeerPeriodicReady,
-    PeerInitialCountProof,
+    SkippedRowWait,
+    HandoffLoadBinding,
+    HandoffWaitBarrier,
+    HandoffPrefetchBinding,
+    HandoffSignalBarrier,
+    HandoffRelayBarrier,
+    HandoffSpillRow,
+    HandoffMixArrival,
+    SyncAllIssued,
+    SyncAllReceived,
+    CalendarExitWait,
+    HandoffCubeProgress,
 };
 
 struct PercounterTaskEvent {
@@ -198,7 +262,7 @@ struct PercounterTaskEvent {
     uint64_t entry;
     uint64_t detail;  // For RowBegin, the Ready timestamp or zero if the row never became ready.
     PercounterTaskEventKind kind;
-    uint32_t previous_poll_delta;  // MOV samples only; UINT32_MAX when no previous poll is available.
+    uint32_t wait_detail{0};  // Skipped-row dependency observation or MIX arrival peer-lane mask.
 };
 
 inline constexpr uint32_t PERCOUNTER_SCALAR_WORD_CAPACITY =
@@ -256,7 +320,9 @@ struct alignas(64) PercounterProfileBuffer {
     uint32_t event_committed;
     uint32_t event_dropped;
     uint64_t event_records_offset;
+    uint32_t window_l2;
 };
+static_assert(sizeof(PercounterProfileBuffer) == 128);
 static_assert(
     std::is_trivially_copyable_v<PercounterProfileBuffer> && std::is_standard_layout_v<PercounterProfileBuffer>
 );

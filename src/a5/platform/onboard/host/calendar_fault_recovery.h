@@ -15,7 +15,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
-#include <map>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -24,19 +25,46 @@
 #include "host/device_fault_monitor.h"
 #include "native_run_execution.h"
 
-// One observer for the Program's owned stream pair. Entries are pinned only
-// while the observer uses their device backing. The lane can retire a run
-// without waiting unless that pin is held, and ordinary polling never waits
-// for the observer's device operations.
+struct OnboardRunResult;
+
+// The execution and recovery worker share the watch until the last readback
+// releases its device backing. The recovery mutex protects all mutable state.
+class CalendarFaultWatch {
+public:
+    struct Run {
+        NativeRunIdentity identity;
+        void *aicpu_stream;
+        void *aicore_stream;
+        DeviceTaskFaultWatch notice;
+        std::shared_ptr<OnboardRunResult> run_result{};
+    };
+
+    explicit CalendarFaultWatch(Run run_in) :
+        run(std::move(run_in)) {}
+    CalendarFaultWatch(const CalendarFaultWatch &) = delete;
+    CalendarFaultWatch &operator=(const CalendarFaultWatch &) = delete;
+
+private:
+    friend class CalendarFaultRecovery;
+    using Clock = std::chrono::steady_clock;
+
+    Run run;
+    std::optional<Clock::time_point> notice_until;
+    std::optional<Clock::time_point> readback_until;
+    bool in_flight{false};
+    bool settled{false};
+
+    const std::optional<Clock::time_point> &deadline() const { return readback_until ? readback_until : notice_until; }
+};
+
+// One observer for the Program's owned stream pairs. Only a matching readback
+// pins the execution's device backing. Ordinary polling never waits for it.
 class CalendarFaultRecovery {
     using Clock = std::chrono::steady_clock;
 
 public:
-    struct Run {
-        NativeRunIdentity identity;
-        void *aicore_stream;
-        DeviceTaskFaultWatch notice;
-    };
+    using Run = CalendarFaultWatch::Run;
+    using Watch = std::shared_ptr<CalendarFaultWatch>;
     enum class Outcome { Retry, Retired, Aborted };
     using Recover = std::function<Outcome(const Run &, int)>;
     using Now = std::function<Clock::time_point()>;
@@ -46,10 +74,11 @@ public:
 
     ~CalendarFaultRecovery() { stop(); }
 
-    void arm(Run run, DeviceFaultMonitor &monitor, Recover recover) {
+    [[nodiscard]] Watch arm(Run run, DeviceFaultMonitor &monitor, Recover recover) {
+        auto watch = std::make_shared<CalendarFaultWatch>(std::move(run));
         std::lock_guard<std::mutex> lock(mu_);
-        const auto epoch = run.identity.run_epoch;
-        entries_.emplace(epoch, Entry{std::move(run)});
+        if (stopping_) return {};
+        watches_.push_back(watch);
         try {
             if (!worker_.joinable()) {
                 worker_ = std::thread([this, &monitor, recover = std::move(recover)] {
@@ -57,78 +86,87 @@ public:
                 });
             }
         } catch (...) {
-            entries_.erase(epoch);
+            watches_.pop_back();
             throw;
         }
         changed_.notify_all();
+        return watch;
     }
 
-    bool retire(uint64_t epoch, bool blocking) {
+    bool retire(Watch watch, bool blocking) {
+        if (!watch) return true;
         std::unique_lock<std::mutex> lock(mu_);
-        const auto it = entries_.find(epoch);
-        if (it == entries_.end()) return true;
-        const auto available = [&] {
-            return !it->second.in_flight;
-        };
-        if (blocking) changed_.wait(lock, available);
-        if (!available()) return false;
-        entries_.erase(epoch);
+        if (blocking)
+            changed_.wait(lock, [&] {
+                return !watch->in_flight;
+            });
+        if (watch->in_flight) return false;
+        watch->settled = true;
+        watches_.remove(watch);
+        changed_.notify_all();
         return true;
     }
 
-    bool pending(uint64_t epoch, bool sdk_error = false) {
+    bool pending(const Watch &watch, bool sdk_error = false) {
+        if (!watch) return false;
         std::lock_guard<std::mutex> lock(mu_);
-        const auto it = entries_.find(epoch);
-        if (it == entries_.end() || it->second.settled) return false;
-        auto &entry = it->second;
-        if (sdk_error && !entry.deadline()) {
+        if (watch->settled) return false;
+        if (sdk_error && !watch->deadline()) {
             // An SDK observer can see the exception before the callback.
-            entry.notice_until = now_() + kNoticeWait;
+            watch->notice_until = now_() + kNoticeWait;
             changed_.notify_all();
         }
-        return entry.deadline().has_value();
+        return watch->deadline().has_value();
     }
 
-    void wait(uint64_t epoch) {
+    void wait(Watch watch) {
+        if (!watch) return;
         std::unique_lock<std::mutex> lock(mu_);
         changed_.wait(lock, [&] {
-            const auto it = entries_.find(epoch);
-            return it == entries_.end() || it->second.settled;
+            return watch->settled;
         });
     }
 
-    // An explicit stream observer covers the whole pair. Give any affected
-    // successor time to handle its own exception before the observer falls
-    // back to a device-wide drain. The observer keeps the stream's SDK rc.
-    void wait_after_stream_error(bool aicpu_exception) {
+    // SDK observation covers all live watches on the observed pair, even
+    // across slot reuse. Other pairs keep their independent notice budgets.
+    void wait_after_stream_error(void *aicpu_stream, void *aicore_stream, bool aicpu_exception) {
         std::unique_lock<std::mutex> lock(mu_);
+        const auto affected = [&](const Watch &watch) {
+            return !watch->settled && watch->run.aicpu_stream == aicpu_stream &&
+                   watch->run.aicore_stream == aicore_stream;
+        };
         if (aicpu_exception) {
             const auto deadline = now_() + kNoticeWait;
-            for (auto &[epoch, entry] : entries_) {
-                (void)epoch;
-                if (!entry.deadline() && !entry.settled) entry.notice_until = deadline;
+            for (const auto &watch : watches_) {
+                if (affected(watch) && !watch->deadline()) watch->notice_until = deadline;
             }
             changed_.notify_all();
         }
         changed_.wait(lock, [&] {
-            return std::none_of(entries_.begin(), entries_.end(), [](const auto &item) {
-                const auto &entry = item.second;
-                return entry.deadline().has_value() && !entry.settled;
+            return std::none_of(watches_.begin(), watches_.end(), [&](const Watch &watch) {
+                return affected(watch) && watch->deadline().has_value();
             });
         });
     }
 
     // Shutdown precedes monitor release, event destruction, and device reset.
     void stop() {
-        if (!worker_.joinable()) return;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            stopping_ = true;
-            changed_.notify_all();
+        std::unique_lock<std::mutex> lock(mu_);
+        if (stopping_) {
+            changed_.wait(lock, [&] {
+                return !stopping_;
+            });
+            return;
         }
+        if (!worker_.joinable()) return;
+        stopping_ = true;
+        changed_.notify_all();
+        lock.unlock();
         worker_.join();
-        std::lock_guard<std::mutex> lock(mu_);
-        entries_.clear();
+        lock.lock();
+        for (const auto &watch : watches_)
+            watch->settled = true;
+        watches_.clear();
         stopping_ = aborted_ = false;
         changed_.notify_all();
     }
@@ -138,30 +176,18 @@ private:
     static constexpr auto kNoticeWait = std::chrono::milliseconds(250);
     static constexpr auto kReadbackRetry = std::chrono::milliseconds(250);
 
-    struct Entry {
-        Run run;
-        std::optional<Clock::time_point> notice_until{};
-        std::optional<Clock::time_point> readback_until{};
-        bool in_flight{false};
-        bool settled{false};
-
-        const std::optional<Clock::time_point> &deadline() const {
-            return readback_until ? readback_until : notice_until;
-        }
-    };
-
     void service(DeviceFaultMonitor &monitor, const Recover &recover) {
         std::unique_lock<std::mutex> lock(mu_);
         auto ready = [&] {
-            return stopping_ || std::any_of(entries_.begin(), entries_.end(), [](const auto &entry) {
-                       return !entry.second.settled;
+            return stopping_ || std::any_of(watches_.begin(), watches_.end(), [](const Watch &watch) {
+                       return !watch->settled;
                    });
         };
         while (true) {
             changed_.wait(lock, ready);
             if (stopping_) return;
-            for (auto &[epoch, entry] : entries_) {
-                (void)epoch;
+            for (const auto &watch : watches_) {
+                auto &entry = *watch;
                 if (entry.settled) continue;
                 const int failure = entry.run.notice.poll(monitor);
                 const auto now = now_();
@@ -182,8 +208,6 @@ private:
                 lock.unlock();
                 const Outcome outcome = recover(entry.run, failure);
                 lock.lock();
-                // The current entry cannot be erased during recover(). Other
-                // entries may be inserted or removed while the lock is dropped.
                 entry.in_flight = false;
                 entry.settled = outcome != Outcome::Retry;
                 aborted_ = outcome == Outcome::Aborted;
@@ -197,7 +221,9 @@ private:
     const Now now_;
     std::mutex mu_;
     std::condition_variable changed_;
-    std::map<uint64_t, Entry> entries_;
+    // Appending or retiring another watch preserves the worker's current
+    // iterator. The in-flight pin prevents removal of that watch itself.
+    std::list<Watch> watches_;
     bool stopping_{false};
     bool aborted_{false};
     std::thread worker_;

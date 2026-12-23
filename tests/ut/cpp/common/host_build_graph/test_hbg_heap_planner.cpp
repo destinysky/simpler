@@ -11,9 +11,18 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <initializer_list>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
+#include "host/raii_scope_guard.h"
 #include "host_build_graph/host/heap_planner.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
@@ -37,9 +46,11 @@ protected:
     void SetUp() override {
         auto *sm = SharedMemoryHandle::create_and_init_default(arena);
         ASSERT_NE(sm, nullptr);
-        ASSERT_TRUE(orch.init(
-            sm->sm_base, reinterpret_cast<void *>(HEAP_VIRTUAL_BASE), MAX_HEAP_CAPACITY, CHIP_DEFAULT_GRAPH_TASKS
-        ));
+        begin_graph(sm->sm_base);
+    }
+
+    void begin_graph(void *sm_base, uint64_t task_window = CHIP_DEFAULT_GRAPH_TASKS) {
+        ASSERT_TRUE(orch.init(sm_base, reinterpret_cast<void *>(HEAP_VIRTUAL_BASE), MAX_HEAP_CAPACITY, task_window));
         orch.begin_scope();
     }
 
@@ -271,6 +282,95 @@ TEST_F(HbgHeapPlannerTest, ParallelTasksNeverAddDependenciesOrAlias) {
     EXPECT_EQ(addr(fourth), HEAP_VIRTUAL_BASE + 3 * kBufferBytes);
 }
 
+TEST_F(HbgHeapPlannerTest, RepeatedBindUsesCurrentCompletionEdgesAndSearchBudget) {
+    // The two producers can run concurrently. The sink can reuse only the one it waits for.
+    struct Bind {
+        bool wait_for_first;
+        bool early_dispatch;
+        uint64_t max_checks;
+        bool expect_hit;
+    };
+    // Bounded multi-slot LRU keeps {false, false, 0} cached across the intervening early-dispatch bind (i=4 -> i=5).
+    const Bind binds[] = {
+        {true, false, 0, false}, {true, false, 0, true},  {false, false, 0, false}, {false, false, 0, true},
+        {false, true, 0, false}, {false, false, 0, true}, {false, false, 1, false}, {false, false, 0, true},
+    };
+    static uint64_t repeat_epoch = 0;
+    const uint64_t host_cap = simpler::hbg::kDefaultHeapPlannerMaxHostBytes + (repeat_epoch++);
+    for (size_t i = 0; i < std::size(binds); ++i) {
+        SCOPED_TRACE(i);
+        if (i != 0) ASSERT_NO_FATAL_FAILURE(begin_graph(orch.sm_header));
+        const auto &bind = binds[i];
+        auto first = produce();
+        auto second = produce();
+        auto sink = produce({bind.wait_for_first ? first.task_id() : second.task_id()});
+        if (bind.early_dispatch) entry(sink.task_id()).slot.ed_flags |= ED_FLAG_CANDIDATE;
+        for (int j = 0; j < 256; ++j)
+            produce();
+
+        HeapPlanOptions options{/*respect_early_dispatch=*/true};
+        options.max_host_bytes = host_cap;
+        options.max_conflict_checks = bind.max_checks;
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats, options));
+        EXPECT_EQ(stats.placement_cache_hit, bind.expect_hit);
+        EXPECT_EQ(stats.fell_back_to_raw, bind.max_checks == 1);
+        const bool can_reuse = !bind.early_dispatch && bind.max_checks != 1;
+        EXPECT_EQ(stats.reused_buffer_count, can_reuse ? 1u : 0u);
+        EXPECT_EQ(addr(first), HEAP_VIRTUAL_BASE);
+        EXPECT_EQ(addr(second), HEAP_VIRTUAL_BASE + kBufferBytes);
+        EXPECT_EQ(addr(sink) == addr(first), can_reuse && bind.wait_for_first);
+        EXPECT_EQ(addr(sink) == addr(second), can_reuse && !bind.wait_for_first);
+        EXPECT_EQ(reinterpret_cast<uint64_t>(entry(sink.task_id()).task.packed_buffer_base), addr(sink));
+    }
+}
+
+TEST_F(HbgHeapPlannerTest, RepeatedBindTracksTheBufferReadByAPredicate) {
+    // Swap the readers without changing any completion edge or either buffer's user count.
+    // The sink may overwrite the gate's input, but it still needs its own predicate.
+    static uint64_t repeat_epoch = 0;
+    const uint64_t host_cap = simpler::hbg::kDefaultHeapPlannerMaxHostBytes + 1024 + (repeat_epoch++);
+    const bool read_first[] = {true, true, false, false, true};
+    for (size_t i = 0; i < std::size(read_first); ++i) {
+        SCOPED_TRACE(i);
+        if (i != 0) ASSERT_NO_FATAL_FAILURE(begin_graph(orch.sm_header));
+        auto first = produce();
+        auto second = produce();
+        auto gate_input = read_first[i] ? second.get_ref(0) : first.get_ref(0);
+        auto sink_input = read_first[i] ? first.get_ref(0) : second.get_ref(0);
+        CoreTaskPredicate predicate{};
+        predicate.operand.tensor = &gate_input;
+        predicate.operand.ndims = 1;
+        predicate.op = PredicateOp::GT;
+        CoreTaskArgs gate_args;
+        gate_args.set_predicate(predicate);
+        TaskId deps[]{first.task_id(), second.task_id()};
+        gate_args.set_dependencies(deps, 2);
+        auto gate = submit(gate_args);
+        CoreTaskArgs sink_args;
+        sink_args.add_output(output);
+        predicate.operand.tensor = &sink_input;
+        sink_args.set_predicate(predicate);
+        TaskId gate_id = gate.task_id();
+        sink_args.set_dependencies(&gate_id, 1);
+        auto sink = submit(sink_args);
+        for (int j = 0; j < 256; ++j)
+            produce();
+
+        HeapPlanOptions options{};
+        options.max_host_bytes = host_cap;
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats, options));
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        EXPECT_EQ(stats.placement_cache_hit, i == 1 || i == 3 || i == 4);
+        EXPECT_NE(addr(first), addr(second));
+        EXPECT_EQ(addr(sink), read_first[i] ? addr(second) : addr(first));
+        EXPECT_EQ(reinterpret_cast<uint64_t>(entry(sink.task_id()).task.packed_buffer_base), addr(sink));
+        EXPECT_EQ(entry(sink.task_id()).payload.predicate.addr, read_first[i] ? addr(first) : addr(second));
+        EXPECT_EQ(entry(gate.task_id()).payload.predicate.addr, addr(sink));
+    }
+}
+
 TEST_F(HbgHeapPlannerTest, HostMemoryCapFallsBackToRawLayout) {
     auto first = produce();
     auto second = produce({first.task_id()});
@@ -286,7 +386,6 @@ TEST_F(HbgHeapPlannerTest, HostMemoryCapFallsBackToRawLayout) {
     EXPECT_TRUE(stats.fell_back_to_raw);
     EXPECT_EQ(stats.planned_heap_bytes, stats.raw_heap_bytes);
     EXPECT_EQ(stats.reused_buffer_count, 0u);
-    EXPECT_TRUE(stats.task_observe_cache.empty());
     EXPECT_EQ(addr(first), raw0);
     EXPECT_EQ(addr(second), raw1);
     EXPECT_EQ(addr(third), raw2);
@@ -307,11 +406,71 @@ TEST_F(HbgHeapPlannerTest, ConflictCheckCapFallsBackToRawLayout) {
     EXPECT_TRUE(stats.fell_back_to_raw);
     EXPECT_EQ(stats.planned_heap_bytes, stats.raw_heap_bytes);
     EXPECT_EQ(stats.reused_buffer_count, 0u);
-    EXPECT_TRUE(stats.task_observe_cache.empty());
     EXPECT_EQ(addr(first), raw0);
     EXPECT_EQ(addr(second), raw1);
     EXPECT_EQ(addr(third), raw2);
 }
+
+class HbgHeapCapacityTest : public HbgHeapPlannerTest,
+                            public ::testing::WithParamInterface<bool> {
+protected:
+    static constexpr int kTaskWindow = 24000;
+
+    void SetUp() override {
+        const auto bytes = SharedMemoryHandle::calculate_size(kTaskWindow);
+        const auto offset = arena.reserve(bytes, CHIP_ALIGN_SIZE);
+        ASSERT_NE(arena.commit(), nullptr);
+        SharedMemoryHandle sm{};
+        ASSERT_TRUE(sm.init(arena.region_ptr(offset), bytes, kTaskWindow));
+        begin_graph(sm.sm_base, kTaskWindow);
+    }
+};
+
+TEST_P(HbgHeapCapacityTest, FitsPublishedDeviceCapacityWithBoundedPlanning) {
+    // Independent outputs must coexist. Only the last output, after the first
+    // producer has completed, can reuse its slot. A full search exceeds 16M checks.
+    constexpr uint64_t buffers = 6000;
+    auto first = produce();
+    for (uint64_t i = 1; i < buffers - 1; ++i)
+        produce();
+    auto last = produce({first.task_id()});
+    const uint64_t raw = buffers * kBufferBytes;
+    const bool raw_fits = GetParam();
+    const uint64_t capacity = raw_fits ? raw : raw - kBufferBytes;
+    const auto options = HeapPlanOptions::for_bind(raw, capacity);
+    EXPECT_TRUE(options.respect_early_dispatch);
+    EXPECT_EQ(options.max_conflict_checks, raw_fits ? 16'000'000u : 512'000'000u);
+    HeapPlanStats stats{};
+    ASSERT_TRUE(plan(stats, options));
+    EXPECT_EQ(stats.raw_heap_bytes, raw);
+    EXPECT_EQ(stats.planned_heap_bytes, capacity);
+    EXPECT_EQ(stats.reused_buffer_count, raw_fits ? 0u : 1u);
+    EXPECT_EQ(stats.fell_back_to_raw, raw_fits);
+    EXPECT_EQ(addr(first) == addr(last), !raw_fits);
+}
+
+TEST_P(HbgHeapCapacityTest, LargeTaskGraphNeedsMoreHostMemoryButOnlyOneConflictCheck) {
+    // Two outputs isolate the host budget from the search budget. The completion
+    // matrix alone takes 24,000 * 375 * 8 bytes, above the default 64 MiB.
+    auto first = produce();
+    for (int i = 1; i < kTaskWindow - 1; ++i)
+        submit(CoreTaskArgs{});
+    auto last = produce({first.task_id()});
+    constexpr uint64_t raw = 2 * kBufferBytes;
+    const bool raw_fits = GetParam();
+    const uint64_t capacity = raw_fits ? raw : kBufferBytes;
+    const auto options = HeapPlanOptions::for_bind(raw, capacity);
+    EXPECT_EQ(options.max_host_bytes, (raw_fits ? 64ULL : 512ULL) * 1024 * 1024);
+    HeapPlanStats stats{};
+    ASSERT_TRUE(plan(stats, options));
+    EXPECT_GT(stats.estimated_host_bytes, simpler::hbg::kDefaultHeapPlannerMaxHostBytes);
+    EXPECT_EQ(stats.raw_heap_bytes, raw);
+    EXPECT_EQ(stats.planned_heap_bytes, capacity);
+    EXPECT_EQ(stats.fell_back_to_raw, raw_fits);
+    EXPECT_EQ(addr(first) == addr(last), !raw_fits);
+}
+
+INSTANTIATE_TEST_SUITE_P(RawLayoutFits, HbgHeapCapacityTest, ::testing::Bool());
 
 TEST_F(HbgHeapPlannerTest, DeferredHeapGraphTaskSortsAndPinsCorrectly) {
     // Task 0 is a GRAPH task whose heap is reserved after task 1 (out of task-id order).
@@ -341,6 +500,491 @@ TEST_F(HbgHeapPlannerTest, DeferredHeapGraphTaskSortsAndPinsCorrectly) {
     EXPECT_EQ(g_base, HEAP_VIRTUAL_BASE);
     EXPECT_EQ(g_end - g_base, kBufferBytes);
     EXPECT_GE(addr(first), g_end);
+}
+
+TEST_F(HbgHeapPlannerTest, InterleavedGraphPass1HandlesBoundariesPredicatesSharedOutputsAndCacheHits) {
+    // Matches the bind_recorded_graphs layout: ordinary tasks interleaved with multiple Graph shells
+    // carrying inline or deferred execution storage, a shared tail-allocated packed output range,
+    // boundary inputs (heap, external GM, zero-size), ordinary consumers of Graph outputs, and
+    // predicates targeting both ordinary and Graph output buffers.
+    static uint64_t repeat_epoch = 0;
+    const uint64_t budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 10000 + (repeat_epoch++) * 16;
+
+    struct Snapshot {
+        uint64_t planned_peak{0};
+        uint32_t reused{0};
+        uint32_t buffer_count{0};
+        std::vector<uint64_t> tensor_addrs;
+        std::vector<uint64_t> pred_addrs;
+        std::vector<uint64_t> packed_bases;
+        std::vector<uint64_t> packed_ends;
+        std::vector<uint64_t> graph_exec_addrs;
+    };
+
+    auto capture_snapshot = [&](const HeapPlanStats &stats) -> Snapshot {
+        Snapshot snap{};
+        snap.planned_peak = stats.planned_heap_bytes;
+        snap.reused = stats.reused_buffer_count;
+        snap.buffer_count = stats.buffer_count;
+        const int32_t total = orch.task_allocator.active_count();
+        for (int32_t i = 0; i < total; ++i) {
+            const auto &st = orch.sm_header->tasks.storage_at(i);
+            const auto *ts = st.payload.tensor_data();
+            for (int32_t j = 0; j < st.payload.tensor_count; ++j)
+                snap.tensor_addrs.push_back(ts[j].buffer.addr);
+            if (st.payload.predicate.op != PredicateOp::NONE) snap.pred_addrs.push_back(st.payload.predicate.addr);
+            snap.packed_bases.push_back(reinterpret_cast<uint64_t>(st.task.packed_buffer_base));
+            snap.packed_ends.push_back(reinterpret_cast<uint64_t>(st.task.packed_buffer_end));
+            snap.graph_exec_addrs.push_back(st.task.graph_execution_address);
+        }
+        return snap;
+    };
+
+    auto run_graph_topology = [&](int dep_variant, uint64_t run_budget, bool expect_hit) -> Snapshot {
+        begin_graph(orch.sm_header);
+        // Non-identity reused prefix so Pass 1 speculatively rewrites earlier tasks on warm hits.
+        auto pre0 = produce();
+        auto pre1 = produce({pre0.task_id()});
+        auto pred_src = produce();
+        auto p0 = produce();
+        auto p1 = produce();
+
+        // Graph #0: inline execution storage allocated in task-id order, boundary heap input from
+        // pre1, external GM input, zero-size heap tensor, and a predicate reading pred_src.
+        auto pre1_ref = pre1.get_ref(0);
+        auto pred_src_ref = pred_src.get_ref(0);
+        Tensor ext_tensor = pred_src_ref;
+        ext_tensor.buffer.addr = 0x4000;
+        ext_tensor.owner_task_id = TaskId{};
+        Tensor zero_tensor = pred_src_ref;
+        zero_tensor.buffer.size = 0;
+        CoreTaskPredicate g0_pred{};
+        g0_pred.operand.tensor = &pred_src_ref;
+        g0_pred.operand.ndims = 1;
+        g0_pred.op = PredicateOp::GT;
+        CoreTaskArgs g0_args;
+        g0_args.add_output(output);  // Claim inline bump range to serve as Graph #0 execution storage.
+        g0_args.add_input(pre1_ref);
+        g0_args.add_input(ext_tensor);
+        g0_args.add_input(zero_tensor);
+        g0_args.set_predicate(g0_pred);
+        TaskId g0_deps[]{pre1.task_id()};
+        g0_args.set_dependencies(g0_deps, 1);
+        auto g0 = submit(g0_args);
+
+        // Interleaved ordinary tasks, including a fanin variant for secondary LRU testing and
+        // >= 256 buffers so the placement is admitted to the cache.
+        const TaskId chosen = (dep_variant == 0) ? p0.task_id() : p1.task_id();
+        auto mid_reuse = produce({chosen});
+        CoreTaskArgs tail_consumer_args;
+        tail_consumer_args.add_input(pre1_ref);  // Patched below to point into shared Graph tail output.
+        tail_consumer_args.add_output(output);
+        CoreTaskPredicate tail_pred{};
+        tail_pred.operand.tensor = &pred_src_ref;  // Patched below to point into shared Graph tail output.
+        tail_pred.operand.ndims = 1;
+        tail_pred.op = PredicateOp::GT;
+        tail_consumer_args.set_predicate(tail_pred);
+        TaskId tc_deps[]{g0.task_id()};
+        tail_consumer_args.set_dependencies(tc_deps, 1);
+        auto tail_consumer = submit(tail_consumer_args);
+
+        for (int i = 0; i < 256; ++i)
+            produce();
+
+        // Graph #1: deferred (tail-allocated) execution storage + same shared tail output range.
+        CoreTaskArgs g1_args;
+        g1_args.add_input(mid_reuse.get_ref(0));
+        TaskId g1_deps[]{mid_reuse.task_id()};
+        g1_args.set_dependencies(g1_deps, 1);
+        auto g1 = submit(g1_args);
+
+        auto suffix = produce({g1.task_id(), tail_consumer.task_id()});
+        (void)suffix;
+
+        // Wire bind_recorded_graphs layout: Graph #0 uses its inline slot as execution storage;
+        // Graph #1 reserves deferred execution storage at the tail; both share one packed output
+        // range reserved at the very tail after all execution storage.
+        auto &g0_entry = entry(g0.task_id());
+        g0_entry.slot.task_kind = TaskKind::GRAPH;
+        const uint64_t g0_exec_base = reinterpret_cast<uint64_t>(g0_entry.task.packed_buffer_base);
+        const uint64_t g0_exec_end = reinterpret_cast<uint64_t>(g0_entry.task.packed_buffer_end);
+        g0_entry.task.graph_execution_address = g0_exec_base;
+        g0_entry.task.graph_execution_bytes = g0_exec_end - g0_exec_base;
+        // Repoint Graph #0's arg 0 (originally its inline output) to an external tensor so its
+        // boundary tensors reflect real Graph inputs rather than pointing inside execution storage.
+        g0_entry.payload.tensor_data()[0].buffer.addr = 0x5000;
+
+        void *g1_exec_base = nullptr;
+        void *g1_exec_end = nullptr;
+        EXPECT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &g1_exec_base, &g1_exec_end)
+        );
+        auto &g1_entry = entry(g1.task_id());
+        g1_entry.slot.task_kind = TaskKind::GRAPH;
+        g1_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(g1_exec_base);
+        g1_entry.task.graph_execution_bytes = kBufferBytes;
+
+        void *shared_out_base = nullptr;
+        void *shared_out_end = nullptr;
+        EXPECT_TRUE(orch.task_allocator.reserve_deferred_heap(
+            static_cast<int32_t>(2 * kBufferBytes), &shared_out_base, &shared_out_end
+        ));
+        g0_entry.task.packed_buffer_base = shared_out_base;
+        g0_entry.task.packed_buffer_end = shared_out_end;
+        g1_entry.task.packed_buffer_base = shared_out_base;
+        g1_entry.task.packed_buffer_end = shared_out_end;
+
+        // Point tail_consumer's input tensor and predicate inside Graph #0's tail output buffer.
+        const uint64_t shared_out_vaddr = reinterpret_cast<uint64_t>(shared_out_base);
+        auto &tc_entry = entry(tail_consumer.task_id());
+        tc_entry.payload.tensor_data()[0].buffer.addr = shared_out_vaddr + 64;
+        tc_entry.payload.tensor_data()[0].owner_task_id = g0.task_id();
+        tc_entry.payload.predicate.addr = shared_out_vaddr + 128;
+
+        HeapPlanOptions opts{};
+        opts.max_conflict_checks = run_budget;
+        HeapPlanStats stats{};
+        EXPECT_TRUE(plan(stats, opts));
+        EXPECT_EQ(stats.placement_cache_hit, expect_hit);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+
+        // Verify key invariants on every run (cold, warm MRU, and secondary LRU).
+        const auto &g0_desc = entry(g0.task_id()).task;
+        const auto &g1_desc = entry(g1.task_id()).task;
+        EXPECT_EQ(g0_desc.packed_buffer_base, g1_desc.packed_buffer_base);
+        EXPECT_EQ(g0_desc.packed_buffer_end, g1_desc.packed_buffer_end);
+        const uint64_t out_base = reinterpret_cast<uint64_t>(g0_desc.packed_buffer_base);
+        const uint64_t out_end = reinterpret_cast<uint64_t>(g0_desc.packed_buffer_end);
+        EXPECT_EQ(out_end - out_base, 2 * kBufferBytes);
+        EXPECT_NE(g0_desc.graph_execution_address, g1_desc.graph_execution_address);
+        EXPECT_EQ(entry(tail_consumer.task_id()).payload.tensor_data()[0].buffer.addr, out_base + 64);
+        EXPECT_EQ(entry(tail_consumer.task_id()).payload.predicate.addr, out_base + 128);
+        EXPECT_EQ(entry(g0.task_id()).payload.tensor_data()[0].buffer.addr, 0x5000u);
+        EXPECT_EQ(entry(g0.task_id()).payload.tensor_data()[1].buffer.addr, addr(pre1));
+        EXPECT_EQ(entry(g0.task_id()).payload.tensor_data()[2].buffer.addr, 0x4000u);
+        EXPECT_EQ(entry(g0.task_id()).payload.tensor_data()[3].buffer.addr, HEAP_VIRTUAL_BASE);
+        EXPECT_EQ(entry(g0.task_id()).payload.predicate.addr, addr(pred_src));
+        EXPECT_EQ(addr(pre0), addr(pre1));
+        EXPECT_EQ(addr(mid_reuse), dep_variant == 0 ? addr(p0) : addr(p1));
+        return capture_snapshot(stats);
+    };
+
+    const Snapshot cold_a = run_graph_topology(0, budget, false);
+    const Snapshot warm_a = run_graph_topology(0, budget, true);
+    EXPECT_EQ(warm_a.planned_peak, cold_a.planned_peak);
+    EXPECT_EQ(warm_a.reused, cold_a.reused);
+    EXPECT_EQ(warm_a.buffer_count, cold_a.buffer_count);
+    EXPECT_EQ(warm_a.tensor_addrs, cold_a.tensor_addrs);
+    EXPECT_EQ(warm_a.pred_addrs, cold_a.pred_addrs);
+    EXPECT_EQ(warm_a.packed_bases, cold_a.packed_bases);
+    EXPECT_EQ(warm_a.packed_ends, cold_a.packed_ends);
+    EXPECT_EQ(warm_a.graph_exec_addrs, cold_a.graph_exec_addrs);
+
+    // Same header, distinct topology B -> cold miss, then A hits secondary LRU, then B hits secondary LRU.
+    const Snapshot cold_b = run_graph_topology(1, budget, false);
+    const Snapshot sec_a = run_graph_topology(0, budget, true);
+    const Snapshot sec_b = run_graph_topology(1, budget, true);
+    EXPECT_EQ(sec_a.tensor_addrs, cold_a.tensor_addrs);
+    EXPECT_EQ(sec_a.pred_addrs, cold_a.pred_addrs);
+    EXPECT_EQ(sec_a.packed_bases, cold_a.packed_bases);
+    EXPECT_EQ(sec_a.graph_exec_addrs, cold_a.graph_exec_addrs);
+    EXPECT_EQ(sec_b.tensor_addrs, cold_b.tensor_addrs);
+    EXPECT_EQ(sec_b.pred_addrs, cold_b.pred_addrs);
+    EXPECT_EQ(sec_b.packed_bases, cold_b.packed_bases);
+    EXPECT_EQ(sec_b.graph_exec_addrs, cold_b.graph_exec_addrs);
+}
+
+TEST_F(HbgHeapPlannerTest, MalformedDuplicateGraphOutputRangeRollsBackSpeculativeRewrites) {
+    static uint64_t repeat_epoch = 0;
+    const uint64_t budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 20000 + (repeat_epoch++) * 16;
+
+    auto build_two_graph_run = [&](TaskId &g0_out, TaskId &g1_out) {
+        begin_graph(orch.sm_header);
+        auto pre0 = produce();
+        auto pre1 = produce({pre0.task_id()});
+        CoreTaskArgs g_args;
+        g_args.add_input(pre1.get_ref(0));
+        TaskId deps[]{pre1.task_id()};
+        g_args.set_dependencies(deps, 1);
+        g0_out = submit(g_args).task_id();
+        for (int i = 0; i < 256; ++i)
+            produce();
+        g1_out = submit(g_args).task_id();
+
+        void *g0_exec_base = nullptr;
+        void *g0_exec_end = nullptr;
+        void *g1_exec_base = nullptr;
+        void *g1_exec_end = nullptr;
+        void *shared_base = nullptr;
+        void *shared_end = nullptr;
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &g0_exec_base, &g0_exec_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &g1_exec_base, &g1_exec_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &shared_base, &shared_end)
+        );
+
+        auto &g0_entry = entry(g0_out);
+        g0_entry.slot.task_kind = TaskKind::GRAPH;
+        g0_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(g0_exec_base);
+        g0_entry.task.graph_execution_bytes = kBufferBytes;
+        g0_entry.task.packed_buffer_base = shared_base;
+        g0_entry.task.packed_buffer_end = shared_end;
+
+        auto &g1_entry = entry(g1_out);
+        g1_entry.slot.task_kind = TaskKind::GRAPH;
+        g1_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(g1_exec_base);
+        g1_entry.task.graph_execution_bytes = kBufferBytes;
+        g1_entry.task.packed_buffer_base = shared_base;
+        g1_entry.task.packed_buffer_end = shared_end;
+    };
+
+    // Warm the cache so speculative Pass-1 rewriting is active before Graph #1 is reached.
+    HeapPlanOptions opts{};
+    opts.max_conflict_checks = budget;
+    TaskId g0{}, g1{};
+    ASSERT_NO_FATAL_FAILURE(build_two_graph_run(g0, g1));
+    HeapPlanStats stats{};
+    ASSERT_TRUE(plan(stats, opts));
+    EXPECT_FALSE(stats.placement_cache_hit);
+
+    ASSERT_NO_FATAL_FAILURE(build_two_graph_run(g0, g1));
+    stats = {};
+    ASSERT_TRUE(plan(stats, opts));
+    EXPECT_TRUE(stats.placement_cache_hit);
+
+    auto assert_fails_with_full_rollback = [&](auto corrupt_g1) {
+        ASSERT_NO_FATAL_FAILURE(build_two_graph_run(g0, g1));
+        corrupt_g1(entry(g1));
+        const int32_t total = orch.task_allocator.active_count();
+        std::vector<uint64_t> original_addrs;
+        for (int32_t i = 0; i < total; ++i) {
+            const auto &p = orch.sm_header->tasks.storage_at(i).payload;
+            for (int32_t j = 0; j < p.tensor_count; ++j)
+                original_addrs.push_back(p.tensor_data()[j].buffer.addr);
+        }
+        HeapPlanStats fail_stats{};
+        EXPECT_FALSE(plan(fail_stats, opts));
+        size_t idx = 0;
+        for (int32_t i = 0; i < total; ++i) {
+            const auto &p = orch.sm_header->tasks.storage_at(i).payload;
+            for (int32_t j = 0; j < p.tensor_count; ++j, ++idx) {
+                EXPECT_EQ(p.tensor_data()[j].buffer.addr, original_addrs[idx]) << "task " << i << " arg " << j;
+            }
+        }
+    };
+
+    // Case 1: duplicate packed_buffer_base with mismatched packed_buffer_end.
+    assert_fails_with_full_rollback([](ChipTaskStorage &st) {
+        st.task.packed_buffer_end = static_cast<char *>(st.task.packed_buffer_base) + kBufferBytes;
+    });
+    // Case 2: duplicate packed_buffer_base..end with graph_execution_bytes == 0.
+    assert_fails_with_full_rollback([](ChipTaskStorage &st) {
+        st.task.graph_execution_address = 0;
+        st.task.graph_execution_bytes = 0;
+    });
+}
+
+TEST_F(HbgHeapPlannerTest, OutOfOrderGraphBuffersFallBackToPass2AndRejectOverlap) {
+    static uint64_t repeat_epoch = 0;
+    const uint64_t budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 30000 + (repeat_epoch++) * 16;
+
+    // Deliberately place Graph #0's execution storage at a higher vaddr than Graph #0's packed output,
+    // and interleave ordinary tasks between Graph #0 and Graph #1 to force Pass-2 sorting fallback.
+    auto run_out_of_order = [&](bool expect_hit) {
+        begin_graph(orch.sm_header);
+        auto pre0 = produce();
+        auto pre1 = produce({pre0.task_id()});
+        CoreTaskArgs g_args;
+        g_args.add_input(pre1.get_ref(0));
+        TaskId deps[]{pre1.task_id()};
+        g_args.set_dependencies(deps, 1);
+        auto g0 = submit(g_args);
+        for (int i = 0; i < 256; ++i)
+            produce();
+        auto g1 = submit(g_args);
+
+        void *shared_base = nullptr;
+        void *shared_end = nullptr;
+        void *g1_exec_base = nullptr;
+        void *g1_exec_end = nullptr;
+        void *g0_exec_base = nullptr;
+        void *g0_exec_end = nullptr;
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &shared_base, &shared_end)
+        );
+        // Reserve g1_exec BEFORE g0_exec so tail_exec_buffers is strictly descending (out of order).
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &g1_exec_base, &g1_exec_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &g0_exec_base, &g0_exec_end)
+        );
+
+        auto &g0_entry = entry(g0.task_id());
+        g0_entry.slot.task_kind = TaskKind::GRAPH;
+        g0_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(g0_exec_base);
+        g0_entry.task.graph_execution_bytes = kBufferBytes;
+        g0_entry.task.packed_buffer_base = shared_base;
+        g0_entry.task.packed_buffer_end = shared_end;
+
+        auto &g1_entry = entry(g1.task_id());
+        g1_entry.slot.task_kind = TaskKind::GRAPH;
+        g1_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(g1_exec_base);
+        g1_entry.task.graph_execution_bytes = kBufferBytes;
+        g1_entry.task.packed_buffer_base = shared_base;
+        g1_entry.task.packed_buffer_end = shared_end;
+
+        HeapPlanOptions opts{};
+        opts.max_conflict_checks = budget;
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats, opts));
+        EXPECT_EQ(stats.placement_cache_hit, expect_hit);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        EXPECT_EQ(stats.planned_heap_bytes, stats.raw_heap_bytes - kBufferBytes);
+        EXPECT_EQ(addr(pre0), addr(pre1));
+        EXPECT_EQ(g0_entry.task.packed_buffer_base, g1_entry.task.packed_buffer_base);
+        EXPECT_EQ(g0_entry.task.packed_buffer_end, g1_entry.task.packed_buffer_end);
+        EXPECT_NE(g0_entry.task.graph_execution_address, g1_entry.task.graph_execution_address);
+        EXPECT_EQ(g0_entry.payload.tensor_data()[0].buffer.addr, addr(pre1));
+        EXPECT_EQ(g1_entry.payload.tensor_data()[0].buffer.addr, addr(pre1));
+    };
+
+    ASSERT_NO_FATAL_FAILURE(run_out_of_order(false));
+    ASSERT_NO_FATAL_FAILURE(run_out_of_order(true));
+
+    // Overlapping execution and packed output buffers on a Graph task must be rejected cleanly.
+    begin_graph(orch.sm_header);
+    auto g = submit(CoreTaskArgs{});
+    void *buf_base = nullptr;
+    void *buf_end = nullptr;
+    ASSERT_TRUE(orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &buf_base, &buf_end));
+    auto &g_entry = entry(g.task_id());
+    g_entry.slot.task_kind = TaskKind::GRAPH;
+    g_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(buf_base);
+    g_entry.task.graph_execution_bytes = kBufferBytes;
+    g_entry.task.packed_buffer_base = buf_base;
+    g_entry.task.packed_buffer_end = buf_end;
+    HeapPlanStats overlap_stats{};
+    EXPECT_FALSE(plan(overlap_stats));
+
+    // The same overlapping layout must also be rejected before raw fallback under a tight host budget.
+    begin_graph(orch.sm_header);
+    auto g_tight = submit(CoreTaskArgs{});
+    void *tight_base = nullptr;
+    void *tight_end = nullptr;
+    ASSERT_TRUE(
+        orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &tight_base, &tight_end)
+    );
+    auto &g_tight_entry = entry(g_tight.task_id());
+    g_tight_entry.slot.task_kind = TaskKind::GRAPH;
+    g_tight_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(tight_base);
+    g_tight_entry.task.graph_execution_bytes = kBufferBytes;
+    g_tight_entry.task.packed_buffer_base = tight_base;
+    g_tight_entry.task.packed_buffer_end = tight_end;
+    HeapPlanOptions tight_opts{};
+    tight_opts.max_host_bytes = 8;
+    HeapPlanStats tight_overlap_stats{};
+    EXPECT_FALSE(plan(tight_overlap_stats, tight_opts));
+    EXPECT_FALSE(tight_overlap_stats.fell_back_to_raw);
+
+    // Disjoint Graph execution and packed output ranges under the same tight host budget still fall back to raw.
+    begin_graph(orch.sm_header);
+    auto g_disjoint = submit(CoreTaskArgs{});
+    void *disjoint_exec_base = nullptr;
+    void *disjoint_exec_end = nullptr;
+    void *disjoint_out_base = nullptr;
+    void *disjoint_out_end = nullptr;
+    ASSERT_TRUE(orch.task_allocator.reserve_deferred_heap(
+        static_cast<int32_t>(kBufferBytes), &disjoint_exec_base, &disjoint_exec_end
+    ));
+    ASSERT_TRUE(orch.task_allocator.reserve_deferred_heap(
+        static_cast<int32_t>(kBufferBytes), &disjoint_out_base, &disjoint_out_end
+    ));
+    auto &g_disjoint_entry = entry(g_disjoint.task_id());
+    g_disjoint_entry.slot.task_kind = TaskKind::GRAPH;
+    g_disjoint_entry.task.graph_execution_address = reinterpret_cast<uint64_t>(disjoint_exec_base);
+    g_disjoint_entry.task.graph_execution_bytes = kBufferBytes;
+    g_disjoint_entry.task.packed_buffer_base = disjoint_out_base;
+    g_disjoint_entry.task.packed_buffer_end = disjoint_out_end;
+    HeapPlanStats tight_disjoint_stats{};
+    EXPECT_TRUE(plan(tight_disjoint_stats, tight_opts));
+    EXPECT_TRUE(tight_disjoint_stats.fell_back_to_raw);
+    EXPECT_EQ(tight_disjoint_stats.planned_heap_bytes, tight_disjoint_stats.raw_heap_bytes);
+
+    // Out-of-order descending Graph output ranges switch deduplication to the map path while
+    // preserving duplicate-base validation (matching end + execution storage).
+    auto setup_descending_graphs = [&](bool duplicate_mismatched_end, bool duplicate_without_exec) {
+        begin_graph(orch.sm_header);
+        auto g_hi = submit(CoreTaskArgs{});
+        auto g_lo = submit(CoreTaskArgs{});
+        auto g_dup = submit(CoreTaskArgs{});
+        void *lo_out_base = nullptr;
+        void *lo_out_end = nullptr;
+        void *hi_out_base = nullptr;
+        void *hi_out_end = nullptr;
+        void *exec0_base = nullptr;
+        void *exec0_end = nullptr;
+        void *exec1_base = nullptr;
+        void *exec1_end = nullptr;
+        void *exec2_base = nullptr;
+        void *exec2_end = nullptr;
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &lo_out_base, &lo_out_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &hi_out_base, &hi_out_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &exec0_base, &exec0_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &exec1_base, &exec1_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &exec2_base, &exec2_end)
+        );
+
+        auto &hi = entry(g_hi.task_id());
+        hi.slot.task_kind = TaskKind::GRAPH;
+        hi.task.graph_execution_address = reinterpret_cast<uint64_t>(exec0_base);
+        hi.task.graph_execution_bytes = kBufferBytes;
+        hi.task.packed_buffer_base = hi_out_base;
+        hi.task.packed_buffer_end = hi_out_end;
+
+        auto &lo = entry(g_lo.task_id());
+        lo.slot.task_kind = TaskKind::GRAPH;
+        lo.task.graph_execution_address = reinterpret_cast<uint64_t>(exec1_base);
+        lo.task.graph_execution_bytes = kBufferBytes;
+        lo.task.packed_buffer_base = lo_out_base;
+        lo.task.packed_buffer_end = lo_out_end;
+
+        auto &dup = entry(g_dup.task_id());
+        dup.slot.task_kind = TaskKind::GRAPH;
+        dup.task.graph_execution_address = duplicate_without_exec ? 0 : reinterpret_cast<uint64_t>(exec2_base);
+        dup.task.graph_execution_bytes = duplicate_without_exec ? 0 : kBufferBytes;
+        dup.task.packed_buffer_base = lo_out_base;
+        dup.task.packed_buffer_end =
+            duplicate_mismatched_end ?
+                reinterpret_cast<void *>(reinterpret_cast<uint64_t>(lo_out_base) + kBufferBytes) :
+                lo_out_end;
+    };
+
+    ASSERT_NO_FATAL_FAILURE(setup_descending_graphs(false, false));
+    HeapPlanStats desc_ok_stats{};
+    EXPECT_TRUE(plan(desc_ok_stats));
+    EXPECT_EQ(desc_ok_stats.buffer_count, 5u);
+
+    ASSERT_NO_FATAL_FAILURE(setup_descending_graphs(true, false));
+    HeapPlanStats desc_bad_end_stats{};
+    EXPECT_FALSE(plan(desc_bad_end_stats));
+
+    ASSERT_NO_FATAL_FAILURE(setup_descending_graphs(false, true));
+    HeapPlanStats desc_no_exec_stats{};
+    EXPECT_FALSE(plan(desc_no_exec_stats));
 }
 
 TEST_F(HbgHeapPlannerTest, GraphShellsShareOutputsAndKeepSeparateExecutionState) {
@@ -432,19 +1076,16 @@ TEST_F(HbgHeapPlannerTest, GraphHeapRestoresAllOffsetsWhenPlacementBudgetRunsOut
     const std::vector<std::vector<int32_t>> fanins{{}, {0}, {}};
     const std::vector<uint8_t> ed_flags{0, 0, 0};
     uint64_t peak = 0;
-    std::vector<uint8_t> observe;
-    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak, &observe));
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak));
     ASSERT_EQ(buffers[0].new_offset, buffers[1].new_offset);
-    ASSERT_FALSE(observe.empty());
 
-    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak, &observe, /*max_conflict_checks=*/1));
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak, /*max_conflict_checks=*/1));
     EXPECT_EQ(peak, 3 * kBufferBytes);
     for (const auto &buffer : buffers)
         EXPECT_EQ(buffer.new_offset, buffer.vaddr);
-    EXPECT_TRUE(observe.empty());
 }
 
-TEST_F(HbgHeapPlannerTest, GraphHeapObservesTheLaterUserOfAnEarlierInlineAllocation) {
+TEST_F(HbgHeapPlannerTest, GraphHeapPacksInlineAllocationsUsingExecutionLifetimes) {
     // Allocation 0 has no execution access at its owner. Task 1 uses the
     // other buffer first, then task 2 uses the inline allocation's span.
     std::vector<simpler::hbg::HeapBuffer> buffers(2);
@@ -458,11 +1099,9 @@ TEST_F(HbgHeapPlannerTest, GraphHeapObservesTheLaterUserOfAnEarlierInlineAllocat
     buffers[1].users = {1};
     const std::vector<std::vector<int32_t>> fanins{{}, {}, {1}};
     uint64_t peak = 0;
-    std::vector<uint8_t> observe;
-    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, {0, 0, 0}, peak, &observe));
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, {0, 0, 0}, peak));
     EXPECT_EQ(peak, kBufferBytes);
     EXPECT_EQ(buffers[0].new_offset, buffers[1].new_offset);
-    EXPECT_EQ(observe, (std::vector<uint8_t>{0, 0, 1}));
 }
 
 TEST_F(HbgHeapPlannerTest, GraphHeapWaitsForAllReadersAcrossAncestryWords) {
@@ -481,16 +1120,12 @@ TEST_F(HbgHeapPlannerTest, GraphHeapWaitsForAllReadersAcrossAncestryWords) {
 
     const std::vector<uint8_t> ed_flags(fanins.size(), 0);
     uint64_t peak = 0;
-    std::vector<uint8_t> observe;
-    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak, &observe));
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak));
     EXPECT_EQ(peak, 2 * kBufferBytes);
-    EXPECT_TRUE(observe.empty());
 
     fanins[next_writer].push_back(next_writer - 1);
-    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak, &observe));
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak));
     EXPECT_EQ(peak, kBufferBytes);
-    ASSERT_EQ(observe.size(), fanins.size());
-    EXPECT_EQ(observe[next_writer], 1U);
 }
 
 TEST_F(HbgHeapPlannerTest, MultiMinimalUsersIntersectsCompletionAncestors) {
@@ -532,7 +1167,7 @@ TEST_F(HbgHeapPlannerTest, MultiMinimalUsersIntersectsCompletionAncestors) {
     EXPECT_NE(addr(left), addr(b));
 }
 
-TEST_F(HbgHeapPlannerTest, ObserveCacheEmptyWhenNoReuseOccurs) {
+TEST_F(HbgHeapPlannerTest, CountsNoReuseForUnorderedBuffers) {
     auto t0 = produce();
     auto t1 = produce();
     (void)t0;
@@ -540,10 +1175,9 @@ TEST_F(HbgHeapPlannerTest, ObserveCacheEmptyWhenNoReuseOccurs) {
     HeapPlanStats stats{};
     ASSERT_TRUE(plan(stats));
     EXPECT_EQ(stats.reused_buffer_count, 0u);
-    EXPECT_TRUE(stats.task_observe_cache.empty());
 }
 
-TEST_F(HbgHeapPlannerTest, ObserveCacheMarksOnlyUsersOfReusedBuffers) {
+TEST_F(HbgHeapPlannerTest, CountsReusedBuffersInATaskChain) {
     // T0 writes b0 -> T1 reads b0, writes b1 -> T2 reads b1, writes b2 (reuses b0) -> T3 reads b2.
     auto t0 = produce();
     CoreTaskArgs t1_args;
@@ -563,11 +1197,365 @@ TEST_F(HbgHeapPlannerTest, ObserveCacheMarksOnlyUsersOfReusedBuffers) {
     ASSERT_TRUE(plan(stats));
     EXPECT_EQ(stats.planned_heap_bytes, 2 * kBufferBytes);
     EXPECT_EQ(addr(t0), addr(t2, 1));
-    ASSERT_EQ(stats.task_observe_cache.size(), 4u);
-    EXPECT_EQ(stats.task_observe_cache[0], 0u);
-    EXPECT_EQ(stats.task_observe_cache[1], 0u);
-    EXPECT_EQ(stats.task_observe_cache[2], 1u);
-    EXPECT_EQ(stats.task_observe_cache[3], 1u);
+    EXPECT_EQ(stats.reused_buffer_count, 1u);
 }
 
 }  // namespace
+
+namespace {
+
+struct ConcurrentGraphImage {
+    DeviceArena arena;
+    SharedMemoryHandle *sm{nullptr};
+    std::unique_ptr<OrchestratorState> orch;
+    TaskId last_task{};
+    simpler::hbg::HeapPlanOptions options{};
+    uint64_t expected_peak{0};
+    uint64_t expected_last_addr{0};
+
+    bool init_storage() {
+        sm = SharedMemoryHandle::create_and_init_default(arena);
+        if (sm == nullptr) return false;
+        orch = std::make_unique<OrchestratorState>();
+        return true;
+    }
+};
+
+// Serial task-image builder: OrchestratorState::submit_task increments non-atomic DFX
+// global g_orch_submit_idx under default SIMPLER_DFX, so worker threads must only run
+// plan_and_rewrite_host_heap() concurrently against pre-built per-worker task images.
+bool build_concurrent_graph_image(
+    ConcurrentGraphImage &img, int independent, int dep_index, uint64_t max_conflict_checks
+) {
+    if (!img.orch->init(
+            img.sm->sm_base, reinterpret_cast<void *>(HEAP_VIRTUAL_BASE), MAX_HEAP_CAPACITY, CHIP_DEFAULT_GRAPH_TASKS
+        )) {
+        return false;
+    }
+    img.orch->begin_scope();
+    MixedKernels kernels{};
+    kernels.aiv0_kernel_id = 0;
+    uint32_t shape[] = {16};
+    TensorCreateInfo output(shape, 1, DataType::INT32);
+    CoreTaskArgs task;
+    task.add_output(output);
+    TaskId dep_task{};
+    for (int i = 0; i < independent; ++i) {
+        const TaskId tid = img.orch->submit_task(kernels, task).task_id();
+        if (!tid.is_valid()) return false;
+        if (i == dep_index) dep_task = tid;
+    }
+    task.set_dependencies(&dep_task, 1);
+    const TaskId last = img.orch->submit_task(kernels, task).task_id();
+    if (!last.is_valid()) return false;
+    img.orch->end_scope();
+    img.last_task = last;
+    img.options = simpler::hbg::HeapPlanOptions{};
+    img.options.max_conflict_checks = max_conflict_checks;
+    img.expected_peak = static_cast<uint64_t>(independent) * PACKED_OUTPUT_ALIGN;
+    img.expected_last_addr = HEAP_VIRTUAL_BASE + static_cast<uint64_t>(dep_index) * PACKED_OUTPUT_ALIGN;
+    return true;
+}
+
+uint64_t rewritten_last_addr(const ConcurrentGraphImage &img) {
+    return img.orch->sm_header->tasks.storage_at(img.last_task.local_id()).payload.tensor_data()[0].buffer.addr;
+}
+
+}  // namespace
+
+uint64_t allocate_concurrent_budget_base(uint64_t span) {
+    static uint64_t next_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 8000;
+    const uint64_t base = next_budget;
+    next_budget += span;
+    return base;
+}
+
+TEST(HbgHeapPlannerConcurrentTest, ConcurrentMultiShapeBindsAreThreadSafe) {
+    constexpr int kThreads = 4;
+    constexpr int kWarmKeys = 8;
+    constexpr int kWarmRounds = 8;
+    constexpr int kChurnKeys = 20;
+    constexpr int kChurnRounds = 24;
+    const uint64_t base_budget = allocate_concurrent_budget_base(64);
+
+    // Keys 0..3 form two same-header topology pairs (dep_index 0 vs 3 sharing budget/task-count/raw-bytes);
+    // keys 4..19 have distinct headers so the churn phase (> 16 cache slots) forces concurrent LRU eviction.
+    auto build_for_key = [base_budget](ConcurrentGraphImage &img, int key_id) -> bool {
+        const bool same_header_pair = key_id < 4;
+        const int dep_index = same_header_pair ? ((key_id % 2 == 0) ? 0 : 3) : 0;
+        const int budget_bucket = same_header_pair ? (key_id / 2) : key_id;
+        const int independent = same_header_pair ? 256 : (256 + (key_id % 5));
+        return build_concurrent_graph_image(
+            img, independent, dep_index, base_budget + static_cast<uint64_t>(budget_bucket)
+        );
+    };
+
+    std::vector<ConcurrentGraphImage> images(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        ASSERT_TRUE(images[t].init_storage());
+    }
+
+    // Pre-warm an 8-key working set (< 16 slots, including both same-header topology pairs) serially.
+    for (int k = 0; k < kWarmKeys; ++k) {
+        ASSERT_TRUE(build_for_key(images[0], k));
+        HeapPlanStats stats{};
+        ASSERT_TRUE(
+            simpler::hbg::plan_and_rewrite_host_heap(
+                *images[0].orch, images[0].orch->task_allocator.active_count(), images[0].options, &stats
+            )
+        );
+        EXPECT_FALSE(stats.placement_cache_hit) << "warm key=" << k;
+        EXPECT_FALSE(stats.fell_back_to_raw) << "warm key=" << k;
+        EXPECT_EQ(stats.planned_heap_bytes, images[0].expected_peak);
+        EXPECT_EQ(rewritten_last_addr(images[0]), images[0].expected_last_addr);
+    }
+
+    std::mutex round_mu;
+    std::condition_variable round_cv;
+    uint64_t round_gen = 0;
+    int completed_in_round = 0;
+    bool require_hit = false;
+    bool stop = false;
+    std::atomic<bool> failed{false};
+    std::atomic<size_t> warm_hits{0};
+    std::atomic<size_t> churn_hits{0};
+    std::atomic<size_t> churn_misses{0};
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    RAIIScopeGuard join_workers([&] {
+        {
+            std::lock_guard<std::mutex> lock(round_mu);
+            stop = true;
+        }
+        round_cv.notify_all();
+        for (auto &w : workers) {
+            if (w.joinable()) w.join();
+        }
+    });
+
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            uint64_t seen_gen = 0;
+            for (;;) {
+                bool must_hit = false;
+                {
+                    std::unique_lock<std::mutex> lock(round_mu);
+                    round_cv.wait(lock, [&] {
+                        return stop || round_gen > seen_gen;
+                    });
+                    if (stop) return;
+                    seen_gen = round_gen;
+                    must_hit = require_hit;
+                }
+
+                auto &img = images[static_cast<size_t>(t)];
+                HeapPlanStats stats{};
+                const bool ok = simpler::hbg::plan_and_rewrite_host_heap(
+                    *img.orch, img.orch->task_allocator.active_count(), img.options, &stats
+                );
+                if (!ok || stats.fell_back_to_raw || stats.planned_heap_bytes != img.expected_peak ||
+                    rewritten_last_addr(img) != img.expected_last_addr || (must_hit && !stats.placement_cache_hit)) {
+                    failed.store(true, std::memory_order_relaxed);
+                } else if (must_hit) {
+                    warm_hits.fetch_add(1, std::memory_order_relaxed);
+                } else if (stats.placement_cache_hit) {
+                    churn_hits.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    churn_misses.fetch_add(1, std::memory_order_relaxed);
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(round_mu);
+                    if (++completed_in_round == kThreads) round_cv.notify_all();
+                }
+            }
+        });
+    }
+
+    auto dispatch_round = [&](bool must_hit) -> bool {
+        {
+            std::lock_guard<std::mutex> lock(round_mu);
+            completed_in_round = 0;
+            require_hit = must_hit;
+            ++round_gen;
+        }
+        round_cv.notify_all();
+        std::unique_lock<std::mutex> lock(round_mu);
+        return round_cv.wait_for(lock, std::chrono::seconds(30), [&] {
+            return completed_in_round == kThreads;
+        });
+    };
+
+    // Synchronized concurrent bursts over the warm 8-key working set must achieve 100% cache hits.
+    for (int r = 0; r < kWarmRounds; ++r) {
+        for (int t = 0; t < kThreads; ++t) {
+            ASSERT_TRUE(build_for_key(images[static_cast<size_t>(t)], (r + t) % kWarmKeys));
+        }
+        ASSERT_TRUE(dispatch_round(/*must_hit=*/true)) << "warm round=" << r;
+    }
+
+    // Concurrent churn across 20 keys (> 16 slots) exercises concurrent misses, hits, and LRU eviction.
+    for (int r = 0; r < kChurnRounds; ++r) {
+        for (int t = 0; t < kThreads; ++t) {
+            ASSERT_TRUE(build_for_key(images[static_cast<size_t>(t)], (t * 7 + r) % kChurnKeys));
+        }
+        ASSERT_TRUE(dispatch_round(/*must_hit=*/false)) << "churn round=" << r;
+    }
+
+    EXPECT_FALSE(failed.load());
+    EXPECT_EQ(warm_hits.load(), static_cast<size_t>(kThreads * kWarmRounds));
+    EXPECT_GT(churn_hits.load(), 0u);
+    EXPECT_GT(churn_misses.load(), 0u);
+}
+
+TEST(HbgHeapPlannerConcurrentTest, InFlightSnapshotSurvivesFullLruEviction) {
+    constexpr int kCacheSlots = 16;
+    constexpr int kIndependent = 256;
+    constexpr int kTargetDepIndex = 3;
+    const uint64_t base_budget = allocate_concurrent_budget_base(32);
+
+    ConcurrentGraphImage main_img;
+    ConcurrentGraphImage reader_img;
+    ASSERT_TRUE(main_img.init_storage());
+    ASSERT_TRUE(reader_img.init_storage());
+
+    // Warm target key K0 on the main thread (cold miss, then confirmed cache hit).
+    {
+        ASSERT_TRUE(build_concurrent_graph_image(main_img, kIndependent, kTargetDepIndex, base_budget));
+        HeapPlanStats stats{};
+        ASSERT_TRUE(
+            simpler::hbg::plan_and_rewrite_host_heap(
+                *main_img.orch, main_img.orch->task_allocator.active_count(), main_img.options, &stats
+            )
+        );
+        EXPECT_FALSE(stats.placement_cache_hit);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        EXPECT_EQ(stats.planned_heap_bytes, main_img.expected_peak);
+        EXPECT_EQ(rewritten_last_addr(main_img), main_img.expected_last_addr);
+    }
+    {
+        ASSERT_TRUE(build_concurrent_graph_image(main_img, kIndependent, kTargetDepIndex, base_budget));
+        HeapPlanStats stats{};
+        ASSERT_TRUE(
+            simpler::hbg::plan_and_rewrite_host_heap(
+                *main_img.orch, main_img.orch->task_allocator.active_count(), main_img.options, &stats
+            )
+        );
+        EXPECT_TRUE(stats.placement_cache_hit);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        EXPECT_EQ(stats.planned_heap_bytes, main_img.expected_peak);
+        EXPECT_EQ(rewritten_last_addr(main_img), main_img.expected_last_addr);
+    }
+
+    // Build reader's task image serially before spawning the reader thread.
+    ASSERT_TRUE(build_concurrent_graph_image(reader_img, kIndependent, kTargetDepIndex, base_budget));
+
+    struct EvictionHandshake {
+        std::atomic<bool> armed{true};
+        std::mutex mu;
+        std::condition_variable cv;
+        bool reader_holding{false};
+        bool eviction_done{false};
+        bool wait_succeeded{false};
+    } handshake;
+
+    // Destruction order: release & join reader first, then clear global hook, then destroy reader outputs and
+    // handshake.
+    bool reader_planned = false;
+    HeapPlanStats reader_stats{};
+    RAIIScopeGuard clear_hook([] {
+        simpler::hbg::set_placement_cache_after_lookup_hook_for_test(nullptr, nullptr);
+    });
+    std::thread reader;
+    RAIIScopeGuard release_and_join_reader([&] {
+        {
+            std::lock_guard<std::mutex> lock(handshake.mu);
+            handshake.eviction_done = true;
+        }
+        handshake.cv.notify_all();
+        if (reader.joinable()) reader.join();
+    });
+
+    auto on_after_lookup = [](void *raw_ctx) {
+        auto *hs = static_cast<EvictionHandshake *>(raw_ctx);
+        if (!hs->armed.exchange(false, std::memory_order_acq_rel)) return;
+        std::unique_lock<std::mutex> lock(hs->mu);
+        hs->reader_holding = true;
+        hs->cv.notify_all();
+        hs->wait_succeeded = hs->cv.wait_for(lock, std::chrono::seconds(30), [hs] {
+            return hs->eviction_done;
+        });
+    };
+    simpler::hbg::set_placement_cache_after_lookup_hook_for_test(on_after_lookup, &handshake);
+
+    // Reader fetches K0's shared_ptr snapshot, exits cache mutex_, and pauses at the hook.
+    reader = std::thread([&] {
+        reader_planned = simpler::hbg::plan_and_rewrite_host_heap(
+            *reader_img.orch, reader_img.orch->task_allocator.active_count(), reader_img.options, &reader_stats
+        );
+    });
+
+    {
+        std::unique_lock<std::mutex> lock(handshake.mu);
+        const bool held = handshake.cv.wait_for(lock, std::chrono::seconds(30), [&] {
+            return handshake.reader_holding;
+        });
+        ASSERT_TRUE(held) << "reader did not reach post-lookup hook";
+    }
+
+    // While reader holds K0's in-flight snapshot, fill all 16 cache slots with K1..K16
+    // and verify every K1..K16 hits on a follow-up check (proving K0 is fully evicted).
+    for (int k = 1; k <= kCacheSlots; ++k) {
+        ASSERT_TRUE(build_concurrent_graph_image(main_img, kIndependent, 0, base_budget + static_cast<uint64_t>(k)));
+        HeapPlanStats stats{};
+        ASSERT_TRUE(
+            simpler::hbg::plan_and_rewrite_host_heap(
+                *main_img.orch, main_img.orch->task_allocator.active_count(), main_img.options, &stats
+            )
+        );
+        EXPECT_FALSE(stats.placement_cache_hit) << "cold fill k=" << k;
+        EXPECT_FALSE(stats.fell_back_to_raw) << "cold fill k=" << k;
+    }
+    for (int k = 1; k <= kCacheSlots; ++k) {
+        ASSERT_TRUE(build_concurrent_graph_image(main_img, kIndependent, 0, base_budget + static_cast<uint64_t>(k)));
+        HeapPlanStats stats{};
+        ASSERT_TRUE(
+            simpler::hbg::plan_and_rewrite_host_heap(
+                *main_img.orch, main_img.orch->task_allocator.active_count(), main_img.options, &stats
+            )
+        );
+        EXPECT_TRUE(stats.placement_cache_hit) << "resident verify k=" << k;
+        EXPECT_FALSE(stats.fell_back_to_raw) << "resident verify k=" << k;
+    }
+
+    // Release reader and verify it finishes cleanly using its retained K0 snapshot.
+    {
+        std::lock_guard<std::mutex> lock(handshake.mu);
+        handshake.eviction_done = true;
+    }
+    handshake.cv.notify_all();
+    reader.join();
+
+    ASSERT_TRUE(handshake.wait_succeeded);
+    ASSERT_TRUE(reader_planned);
+    EXPECT_TRUE(reader_stats.placement_cache_hit);
+    EXPECT_FALSE(reader_stats.fell_back_to_raw);
+    EXPECT_EQ(reader_stats.planned_heap_bytes, reader_img.expected_peak);
+    EXPECT_EQ(rewritten_last_addr(reader_img), reader_img.expected_last_addr);
+
+    // K0 must miss now, proving it was evicted and touch() on an evicted snapshot did not re-insert it.
+    {
+        ASSERT_TRUE(build_concurrent_graph_image(main_img, kIndependent, kTargetDepIndex, base_budget));
+        HeapPlanStats stats{};
+        ASSERT_TRUE(
+            simpler::hbg::plan_and_rewrite_host_heap(
+                *main_img.orch, main_img.orch->task_allocator.active_count(), main_img.options, &stats
+            )
+        );
+        EXPECT_FALSE(stats.placement_cache_hit);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        EXPECT_EQ(stats.planned_heap_bytes, main_img.expected_peak);
+        EXPECT_EQ(rewritten_last_addr(main_img), main_img.expected_last_addr);
+    }
+}

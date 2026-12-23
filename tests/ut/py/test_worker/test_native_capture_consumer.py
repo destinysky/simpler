@@ -343,15 +343,11 @@ def run_scene(scene, consumer, monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", scene.torch)
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
     monkeypatch.setattr(worker_module, "Worker", lambda **kwargs: ExistingWorker())
-    monkeypatch.setattr(
-        consumer,
-        "_helpers",
-        lambda: SimpleNamespace(
-            _load_bridge=lambda path: scene.bridge,
-            _compile=lambda *args: None,
-            _prepare_frames=lambda *args: ([scene.frame], []),
-        ),
-    )
+    helpers = consumer._helpers()
+    monkeypatch.setattr(helpers, "_load_bridge", lambda path: scene.bridge)
+    monkeypatch.setattr(helpers, "_compile", lambda *args: None)
+    monkeypatch.setattr(helpers, "_prepare_frames", lambda *args: ([scene.frame], []))
+    monkeypatch.setattr(consumer, "_helpers", lambda: helpers)
     return lambda: consumer.run("host_build_graph", 0, Path("not-loaded"))
 
 
@@ -424,7 +420,7 @@ def test_retained_capture_driver_checks_actual_replays_and_independent_release(d
         "runtime": "host_build_graph",
         "platform": platform,
         "task_queue": "0",
-        "grants": 2,
+        "initial_admission": 1,
         "models": 3,
         "record_computed": False,
         "replays": [[10, 20, 44], [212, 222, 246], [414, 424, 448]],
@@ -437,6 +433,7 @@ def test_retained_capture_driver_checks_actual_replays_and_independent_release(d
     for invalid in (
         {**report, "platform": "a5" if platform == "a2a3" else "a2a3"},
         {**report, "models": 2},
+        {**report, "initial_admission": 168},
         {**report, "record_computed": True},
         {**report, "replays": [[10, 20, 44], [212, 222, 246], [414, 424, 446]]},
         {**report, "release_order": [0, 1, 2]},

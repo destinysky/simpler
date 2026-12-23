@@ -12,8 +12,10 @@
 
 #include "aicore/aicore.h"
 
-// The mixed image shares an executor. Each initializer is linked from its own ISA object.
 #if defined(__CCE_AICORE__)
+#include "incore_registers.h"
+
+// The mixed image shares an executor. Each initializer is linked from its own ISA object.
 __aicore__ void init_aiv_incore_state();
 __aicore__ void init_aic_incore_state();
 #endif

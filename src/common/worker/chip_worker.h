@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,7 +34,7 @@
 #include "../task_interface/task_args.h"
 #include "host/chip_swimlane_runs.h"
 #include "callable_artifacts.h"
-#include "platform_comm/ccu/ccu_native_module.h"
+#include "task_interface/ccu_build_identity.h"
 #include "native_run_storage_tag.h"
 #include "run_resource_arena.h"
 #include "runtime_c_api.h"
@@ -44,19 +45,7 @@ struct RegionBanks;
 template <class Run>
 class QueuedSubmission;
 
-/** Opaque identity for one prepared native run owned by a ChipWorker. */
-struct ChipWorkerNativeRun {
-    uint32_t slot_id{0};
-    // Generation of the externally minted pipeline lease. One lease may
-    // dispatch several runs, so this is not sufficient run identity alone.
-    uint64_t generation{0};
-    // Process-unique identity for exactly one prepare attempt.
-    uint64_t run_epoch{0};
-    // Optional L3 mailbox identity. Direct L2 callers leave these as zero.
-    uint64_t run_id{0};
-    uint64_t dispatch_id{0};
-};
-
+class ChipWorkerNativeRun;
 class ChipWorker;
 class NativeSubmissionState;
 class CallArgumentSnapshot;
@@ -82,7 +71,26 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// The native borrow guard refused a free before releasing the caller allocation.
+class DeviceBufferInUse : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class CoreSwimlaneCaptureFailed : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class UnsupportedRuntimeOperation : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// Physical communication windows were reclaimed, but removing old host-side
+// handshake marker files failed. New domain admission stays closed, while
+// callers and base teardown may treat window reclamation as confirmed.
+class CommMarkerCleanupError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
@@ -115,26 +123,17 @@ public:
     /// the process-owned state before use. On sim, libcpu_sim_context.so is
     /// retained in a process-wide registry because host_runtime.so resolves PTO
     /// simulator hooks from its RTLD_GLOBAL symbol scope.
-    /// On an owned context, `prewarm_config`, when non-null, builds + caches the prebuilt
-    /// runtime-arena for its ring sizing right after the device comes up (the
-    /// sizing is fork-constant, delivered by COW into init). A no-op for
-    /// runtimes without a prebuilt arena. Borrowed init reads it for admission
-    /// without prewarming those arenas.
-    /// `enable_sdma` opts this Worker into the async-DMA (SDMA) workspace, so
-    /// kernels can use get_dma_workspace. Off by default; a Worker that does not
-    /// opt in creates no SDMA streams and its kernels read a zero address for
-    /// that engine. It names one engine rather than a set because SDMA is the
-    /// only one a caller can decline — every other supported engine is
-    /// provisioned unconditionally, and SDMA is conditional only because its
-    /// workspace is inseparable from 48 CP-process STARS streams whose
-    /// post-fault release CANN does not bound. Provisioning rides simpler_init,
-    /// so a platform/runtime without SDMA support fails init (this throws) and
-    /// no Worker reaches a run with a zero address it expected to be live.
+    /// Both owned and borrowed contexts copy `runtime_env` once. A null
+    /// pointer selects runtime defaults. Backing is admitted on demand.
+    /// Owned contexts provision the platform's Worker-global DMA workspaces at init.
     /// `sdma_warmup_path`, when non-empty, is the vector-only ELF that walks the
     /// SDMA control path once per channel once that workspace is live, moving
-    /// the cold-start cost off the first TPREFETCH_ASYNC. Read only when
-    /// `enable_sdma` is set; an empty path (or an arch that builds no such ELF)
+    /// the cold-start cost off the first TPREFETCH_ASYNC. An empty path (or an arch that builds no such ELF)
     /// only costs that first-call latency.
+    ///
+    /// A nonzero slot_directory_size lets a managed onboard runtime report
+    /// admissible sets after each prepare. The grant bounds identities only.
+    /// Without this reporting protocol the bootstrap grant bounds admission.
     ///
     /// borrowed_context_generation selects the caller-owned, already-current RTS
     /// context. It must be nonzero; absent means the existing owned-device init.
@@ -148,14 +147,16 @@ public:
     /// and simulator virtual devices do not participate in that reservation.
     /// Logical terminal close without confirmed cleanup retains the device
     /// reservation until process exit; it does not establish device recovery.
+    /// disable_pgo=true bypasses A5 HBG online Calendar PGO for temporary DFX
+    /// use. Its use is discouraged in production releases.
 
     void init(
         const std::string &host_lib_path, const std::string &aicpu_path, const std::string &aicore_path,
-        const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config = nullptr,
-        bool enable_sdma = false, const std::string &sim_context_path = "", const std::string &sdma_warmup_path = "",
+        const std::string &dispatcher_path, int device_id, const RuntimeEnv *runtime_env = nullptr,
+        const std::string &sim_context_path = "", const std::string &sdma_warmup_path = "",
         bool collect_across_runs = false, uint64_t workspace_budget_bytes = 0, bool manage_workspace = false,
-        uint32_t requested_pipeline_depth = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt,
-        bool opretry_enabled = false
+        uint32_t slot_directory_size = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt,
+        bool disable_pgo = false, uint32_t required_a5_calendar_host_contract = 0, bool opretry_enabled = false
     );
 
     /**
@@ -189,22 +190,24 @@ public:
     /**
      * Progressable native-run lifecycle.
      *
-     * prepare_native_run performs per-run Runtime construction and binding but
-     * does not launch device work. launch_native_run returns only after the
-     * backend crosses its launch fence (or terminates with an error), while
+     * prepare_native_run snapshots argument descriptors and scalars before
+     * binding. The caller can reuse the container after successful prepare
+     * and must keep the tensor buffers alive through finalization. A resource
+     * wait requires the same callable, directions, tensor addresses, shapes
+     * and scalars on retry.
+     *
+     * Preparation does not launch device work. launch_native_run returns only
+     * after the backend crosses its launch fence (or terminates with an error), while
      * poll/wait observe completion and finalize owns validation, copy-back,
      * diagnostics, and Runtime destruction. The blocking run() overloads are
      * the compatibility composition of these phases. A successful prepare
-     * transfers cleanup ownership to the caller: launch failure does not consume
-     * the token, and the caller must still finalize it. The blocking composition
-     * performs that cleanup internally on every exit.
+     * requires the caller to finalize the handle even if launch fails. Worker
+     * close drains any remaining runs, including ones with no external handle.
      *
-     * Onboard HBG may prepare one distinct-slot successor while another run
-     * owns the execution claim. Diagnostics and backends without the explicit
-     * capability remain depth-one. Lease generation gates admission; after a
-     * successful prepare, the slot plus process-unique run epoch prevents a
-     * delayed phase call from touching reused storage, including another run
-     * under the same pipeline lease or on another ChipWorker.
+     * Lease generation gates admission. Every successful prepare returns a
+     * distinct handle, including repeated calls under the same pipeline lease.
+     * Finalization invalidates all copies for operations. Diagnostic fields
+     * remain readable after the slot and storage have been reused.
      */
     ChipWorkerNativeRun prepare_native_run(
         int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
@@ -221,7 +224,9 @@ public:
      * this run's failure.
      */
     enum class NativeLaunch : int { Launched, DiagnosticCreditFull };
-    NativeLaunch launch_native_run(const ChipWorkerNativeRun &run, void *caller_stream = nullptr);
+    NativeLaunch launch_native_run(
+        const ChipWorkerNativeRun &run, void *caller_stream = nullptr, bool *observes_shared_streams = nullptr
+    );
     void validate_caller_stream(void *caller_stream);
     void validate_execution_context() const;
     /**
@@ -234,12 +239,13 @@ public:
      *
      * Returns false, having launched nothing and consumed nothing, when the
      * backend cannot order the two — an unsupported runtime, or a moment at
-     * which it cannot. The token is still prepared and the caller is expected
+     * which it cannot. The run is still prepared and the caller is expected
      * to `launch_native_run` it later. Every other failure throws, exactly as
      * `launch_native_run` does.
      */
     bool launch_native_run_joined(
-        const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, void *caller_stream = nullptr
+        const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, void *caller_stream = nullptr,
+        bool *observes_shared_streams = nullptr
     );
     bool poll_native_run(const ChipWorkerNativeRun &run);
     void bind_peer_cancel(const ChipWorkerNativeRun &run, const int32_t *request);
@@ -315,7 +321,7 @@ public:
         int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
         volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0, void *caller_stream = nullptr,
         ChipRun *prepared_out = nullptr, bool framework_owned = false,
-        std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr
+        std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr, bool defer_launch = false
     );
     // Keep out and the stream through the last execution, including when
     // submission fails after preparation. Then call out.finalize_after_last_use().
@@ -360,11 +366,9 @@ public:
     /// `aicpu_dlopen_count` for the trb path; returns 0 on device-orch variants.
     size_t host_dlopen_count() const;
 
-    /// Number of AICore run streams the bound runner has created. One AICPU +
-    /// AICore pair serves every run for the runner's lifetime. The AICPU stream
-    /// persists; the AICore stream is recreated when a new code upload makes it
-    /// stale, and destroyed when an unproven completion retires it. Platforms
-    /// using the persistent bootstrap pair report 0.
+    /// Cumulative successful AICore stream creations in the runner's pool.
+    /// Both new pairs and replacements count. Reuse and bootstrap streams
+    /// do not count. Simulation returns zero.
     size_t run_stream_set_create_count() const;
 
     /// Which device-side scheduler the most recent bind selected
@@ -404,7 +408,7 @@ public:
         uint64_t base, size_t logical_bytes, size_t physical_bytes, CallerStorageReleaseFn release_storage,
         void *storage
     );
-    bool supports_shareable_storage() const noexcept { return initialized_ && device_owner_reserved_; }
+    bool supports_shareable_storage() const noexcept;
     // Own rollback debt before acquiring storage; adoption transfers it to the allocator.
     void retain_pending_storage(CallerStorageReleaseFn release_storage, void *storage);
     void release_pending_storage(void *storage);
@@ -475,14 +479,16 @@ public:
     );
     /// Allocate a fresh per-rank window for a subset identified by `rank_ids`.
     /// Only participating ranks call this with the same `allocation_id`.
-    /// A nonempty `host_shm_name` selects Host backing. Returns
-    /// (device_ctx, local_window_base, actual_window_size).
+    /// A nonempty `host_shm_name` selects Host backing. Only retained Host domains
+    /// with all rank windows mapped and no auxiliary workspaces can join runs.
+    /// Returns (device_ctx, local_window_base, actual_window_size).
     /// ownership_flag records cleanup responsibility, including an unpublished allocation
     /// retained after failure; a set flag does not imply a usable device context.
     std::tuple<uint64_t, uint64_t, size_t> comm_alloc_domain_windows(
         uint64_t comm_handle, uint64_t allocation_id, const std::vector<uint32_t> &rank_ids, uint32_t domain_rank,
         size_t window_size, uint32_t workspace_mask = 0, uint64_t *ownership_flag = nullptr,
-        const std::string &host_shm_name = {}, const CommWorkspaceConfig *workspace_config = nullptr
+        const std::string &host_shm_name = {}, const CommWorkspaceConfig *workspace_config = nullptr,
+        bool retain_after_run = false
     );
     bool communication_cleanup_confirmed() const noexcept {
         return !comm_cleanup_unconfirmed_ && !ccu_cleanup_unconfirmed_ && unconfirmed_ccu_run_count_ == 0;
@@ -515,6 +521,7 @@ public:
     /// A2/A3 Host domains release registrations independently after the fence.
     void
     comm_release_domain_windows(uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank);
+    std::vector<uint8_t> comm_query_domain_fabric_handle(uint64_t comm_handle, uint64_t allocation_id);
     /// Locally roll back a domain the coordinating owner has never published to device users.
     void
     comm_abort_domain_windows(uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank);
@@ -536,14 +543,6 @@ public:
     int native_prepare_mode() const;
     bool supports_concurrent_native_prepare() const;
 
-    /**
-     * Let this worker's device context size its own run concurrency.
-     *
-     * @return false when the loaded module or the context cannot, in which case
-     *         the worker keeps admitting exactly what it was granted
-     */
-    bool enable_automatic_admission();
-
     /** Whether this worker's context sizes its own concurrency. */
     bool automatic_admission() const { return automatic_admission_; }
 
@@ -561,7 +560,7 @@ public:
      * the run could still have reached the device, which the caller must treat
      * as a reason not to hand its borrows back.
      */
-    int abort_run_plan(uint32_t pipeline_slot, uint64_t run_epoch);
+    int abort_run_plan(const ChipWorkerNativeRun &attempt);
     /**
      * Whether this worker may order one run's native submission behind
      * another's right now, which is both a runtime capability and a
@@ -601,13 +600,7 @@ public:
     CreditEntries credit_entries() const {
         return CreditEntries{device_ctx_, credit_generation_fn_, credit_wait_fn_, credit_cancel_fn_};
     }
-    /**
-     * Whether this worker holds a live communication session or global domain.
-     *
-     * A joined successor must not depend on either: both are released by the
-     * child before its device reset, so a run ordered behind another one cannot
-     * be allowed to still be naming them when that happens.
-     */
+    /// Includes resources that cannot participate in ordered early launch.
     bool holds_live_comm_resources() const;
     /**
      * Declare whether this worker's host side still owns exported device
@@ -620,24 +613,6 @@ public:
      */
     void set_exported_device_regions_live(bool live) { exported_device_regions_live_ = live; }
     bool exported_device_regions_live() const { return exported_device_regions_live_; }
-    /**
-     * How many runs this worker may have launched at once. One unless the
-     * caller configured a greater depth and the backend supports it, and never
-     * more than the contract's pipeline depth.
-     */
-    unsigned launch_depth() const {
-        if (!initialized_ || launch_depth_ <= pipeline_contract_.pipeline_depth) return launch_depth_;
-        return pipeline_contract_.pipeline_depth;
-    }
-    /**
-     * Ask for a launch depth, before init.
-     *
-     * Depth one is the serial path every run took before this existed: nothing
-     * is ordered behind anything, and no run constructs the boundary that would
-     * let it be. A greater depth is a request — `launch_depth()` reports what it
-     * resolved to against the backend's contract.
-     */
-    void configure_launch_depth(unsigned depth);
     void end_opretry() noexcept;
     void commit_opretry();
     void inspect_opretry_run(const ChipWorkerNativeRun &run);
@@ -648,10 +623,9 @@ public:
     void rearm_opretry(uint64_t dispatch_id, int timeout_ms);
     void prepare_opretry_comm(int timeout_ms);
 
-    /// Opaque host native-run storage address for every slot the contract
-    /// asked for. Two slots hold distinct storage; tests read this to prove
-    /// per-run state is not one buffer under two slot ids.
-    std::vector<uint64_t> runtime_buffer_addrs() const;
+    /// Diagnostic snapshot of this run's opaque host storage, or zero when
+    /// unavailable. The caller must exclude finalization while using the address.
+    uint64_t runtime_buffer_addr(const ChipWorkerNativeRun &run) const;
 
     /// Committed GM heap base of one arena bank on the bound runner, or 0 when
     /// that bank has never been committed or the platform shares one arena set.
@@ -663,9 +637,14 @@ public:
     size_t committed_device_memory() const;
     DeviceMemoryInfo device_memory_info() const;
     bool has_fixed_memory_windows() const noexcept { return initialized_ && get_fixed_memory_window_fn_ != nullptr; }
-    std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id) const;
+    std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id, int32_t device_id = -1) const;
+    std::pair<uint64_t, uint64_t>
+    import_gm_range(uint64_t token, uint32_t source_device, uint64_t offset, uint64_t bytes);
+    void release_gm_range(uint64_t token);
 
 private:
+    void require_callable_calendar_pgo_support(const ChipCallable &callable) const;
+
     struct DeviceGroup {
         std::string directory;
         std::vector<int32_t> device_ids;
@@ -692,6 +671,9 @@ private:
     using GetCommittedDeviceMemoryFn = size_t (*)(void *);
     using GetDeviceMemoryInfoFn = decltype(&device_memory_info_ctx);
     using GetFixedMemoryWindowFn = decltype(&get_fixed_memory_window_ctx);
+    using GetDomainMemoryWindowFn = decltype(&get_domain_memory_window_ctx);
+    using ImportGmRangeFn = decltype(&import_gm_range_ctx);
+    using ReleaseGmRangeFn = decltype(&release_gm_range_ctx);
     // From host_runtime.so. Single platform-side init that does (a) thread
     // attach + device-id record, (b) executor binary takeover, (c) onboard
     // CANN dlog sync, (d) async-DMA workspace provisioning. Reads the current
@@ -721,6 +703,7 @@ private:
     using GetArenaBankGmHeapBaseFn = uint64_t (*)(void *, uint32_t);
     using GetRetainedTempAddrFn = uint64_t (*)(void *, uint32_t);
     using GetPipelineContractFn = const PipelineContract *(*)();
+    using GetA5CalendarHostContractVersionFn = decltype(&simpler_a5_calendar_host_contract_version);
     using SimplerUnregisterCallableFn = int (*)(void *, int32_t);
     using GetAicpuDlopenCountFn = size_t (*)(void *);
     using FinalizeDeviceFn = int (*)(void *);
@@ -729,6 +712,7 @@ private:
     using CreateCommStreamFn = void *(*)(void *);
     using DestroyCommStreamFn = int (*)(void *, void *);
     using CommInitFn = void *(*)(int, int, void *, const char *);
+    using BindWorkerCommFn = void (*)(DeviceContextHandle, void *);
     using CommAllocWindowsFn = int (*)(void *, size_t, uint64_t *);
     using CommGetLocalWindowBaseFn = int (*)(void *, uint64_t *);
     using CommGetWindowSizeFn = int (*)(void *, size_t *);
@@ -742,6 +726,7 @@ private:
         size_t *, const CommWorkspaceConfig *
     );
     using CommReleaseDomainWindowsFn = int (*)(void *, uint64_t, size_t, uint32_t);
+    using CommQueryDomainFabricHandleFn = int (*)(void *, uint64_t, uint8_t *, size_t);
     using CommRegisterCcuCallableFn = int (*)(
         void *, uint32_t, uint64_t, const uint32_t *, size_t, uint32_t, const void *, size_t, const uint8_t *,
         const uint8_t *, uint64_t *
@@ -752,31 +737,42 @@ private:
     using CommGlobalDomainImportFn = int (*)(uint64_t, const CommGlobalDomainDescriptor *, size_t, uint64_t *);
     using CommGlobalDomainReleaseFn = int (*)(uint64_t);
     using CommBarrierFn = int (*)(void *);
+    using CommNotifyCleanupFailedFn = void (*)(void *);
     using CommDestroyFn = int (*)(void *);
-    using KernelSupportedFn = decltype(&simpler_kernel_mode_supported);
-    using KernelInitFn = decltype(&simpler_kernel_mode_init);
-    using KernelPrepareCallableFn = decltype(&simpler_kernel_mode_prepare_callable);
-    using KernelLaunchFn = decltype(&simpler_kernel_mode_launch);
 
     struct CommSession {
         void *handle = nullptr;
         void *stream = nullptr;
         bool is_base = false;
+        bool handle_consumed = false;
+        uint64_t owner_pid = 0;
         uint64_t device_ctx = 0;
         uint64_t local_window_base = 0;
         size_t window_size = 0;
+        int nranks = 0;
     };
 
     void *create_comm_stream_checked(const char *op_name);
     int destroy_comm_stream_best_effort(void *stream, int *rc);
     CommSession *find_comm_session(uint64_t comm_handle);
-    CommSession *create_comm_session(void *handle, void *stream, bool is_base);
+    CommSession *create_comm_session(void *handle, void *stream, bool is_base, int nranks = 0);
     int destroy_comm_session(CommSession &session);
+    int destroy_comm_sessions();
     void release_domain_windows(
         uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank, bool abort_initialization
     );
+    enum class CommReleaseMode { LocalAbort, Collective, CollectiveWithVote };
+    template <typename Begin, typename Vote, typename Release, typename Finish>
+    int run_comm_release(
+        void *handle, bool has_owner, CommReleaseMode mode, const char *invalid_owner, Begin begin, Vote vote,
+        Release release, Finish finish
+    );
     uint64_t create_base_comm(int rank, int nranks, const std::string &rootinfo_path);
-    void clear_comm_sessions();
+    int clear_comm_sessions();
+    bool has_recoverable_ccu_runs() const noexcept;
+    void notify_comm_session_cleanup_failed(const CommSession &session) const noexcept;
+    void notify_comm_cleanup_failed() const noexcept;
+    void notify_untracked_comm_handle_cleanup_failed(void *handle) const noexcept;
     void retain_unconfirmed_comm_cleanup() noexcept;
     void retain_unconfirmed_ccu_cleanup() noexcept;
     void retain_unconfirmed_comm_stream(void *stream);
@@ -787,6 +783,9 @@ private:
     void observe_native_ccu_producers();
     void fence_chip_run_lane_impl(bool require_peer_barrier) noexcept;
     void release_standalone_ccu_fence() noexcept;
+    bool has_irrecoverable_comm_failure() const noexcept;
+    bool has_retryable_comm_deferral() const noexcept;
+    void require_comm_reclamation_permanently_safe() const;
     void require_comm_reclamation_safe() const;
 
     bool opretry_enabled_{false};
@@ -814,6 +813,9 @@ private:
     GetCommittedDeviceMemoryFn device_committed_memory_fn_ = nullptr;
     GetDeviceMemoryInfoFn device_memory_info_fn_ = nullptr;
     GetFixedMemoryWindowFn get_fixed_memory_window_fn_ = nullptr;
+    GetDomainMemoryWindowFn get_domain_memory_window_fn_ = nullptr;
+    ImportGmRangeFn import_gm_range_fn_ = nullptr;
+    ReleaseGmRangeFn release_gm_range_fn_ = nullptr;
     SimplerInitFn simpler_init_fn_ = nullptr;
     SimplerRegisterCallableFn register_callable_fn_ = nullptr;
     using SimplerRegisterCallableV2Fn = decltype(&simpler_register_callable_v2);
@@ -830,8 +832,12 @@ private:
     using CallerStreamSubmitFn = decltype(&simpler_submit_run_on_stream);
     CallerStreamSubmitFn submit_run_on_stream_fn_ = nullptr;
     SimplerJoinedLaunchFn launch_run_joined_fn_ = nullptr;
+    decltype(&simpler_enqueue_run_held) enqueue_run_held_fn_ = nullptr;
+    decltype(&simpler_release_execution_gate) release_execution_gate_fn_ = nullptr;
+    decltype(&supports_execution_gate_ctx) supports_execution_gate_fn_ = nullptr;
     SimplerNativeRunFn poll_run_fn_ = nullptr;
     SimplerNativeRunFn query_run_completion_fn_ = nullptr;
+    SimplerNativeRunFn observes_shared_streams_fn_ = nullptr;
     decltype(&simpler_bind_peer_cancel) peer_cancel_fn_ = nullptr;
     SimplerNativeRunFn wait_run_fn_ = nullptr;
     SimplerNativeRunFn wait_run_completion_fn_ = nullptr;
@@ -861,13 +867,11 @@ private:
     // the lane order more runs than the collector can hold.
     size_t retained_epoch_limit_granted_ = simpler::dfx::runs::kMaxOpenEpochs;
     using SimplerSetWorkspaceBudgetFn = decltype(&simpler_set_workspace_budget_ctx);
-    using SimplerEnableAutomaticAdmissionFn = decltype(&simpler_enable_automatic_admission_ctx);
     using SimplerAdmissibleRunResourceSetsFn = decltype(&simpler_admissible_run_resource_sets_ctx);
     using SimplerAbortRunPlanFn = decltype(&simpler_abort_run_plan_ctx);
     using SimplerEnableWorkspaceManagementFn = decltype(&simpler_enable_workspace_management_ctx);
     using SimplerGetWorkspaceReportFn = decltype(&simpler_get_workspace_report_ctx);
     SimplerSetWorkspaceBudgetFn set_workspace_budget_fn_ = nullptr;
-    SimplerEnableAutomaticAdmissionFn enable_automatic_admission_fn_ = nullptr;
     SimplerAdmissibleRunResourceSetsFn admissible_run_resource_sets_fn_ = nullptr;
     SimplerAbortRunPlanFn abort_run_plan_fn_ = nullptr;
     bool automatic_admission_ = false;
@@ -911,6 +915,7 @@ private:
     CreateCommStreamFn create_comm_stream_fn_ = nullptr;
     DestroyCommStreamFn destroy_comm_stream_fn_ = nullptr;
     CommInitFn comm_init_fn_ = nullptr;
+    BindWorkerCommFn bind_worker_comm_fn_ = nullptr;
     CommAllocWindowsFn comm_alloc_windows_fn_ = nullptr;
     CommGetLocalWindowBaseFn comm_get_local_window_base_fn_ = nullptr;
     CommGetWindowSizeFn comm_get_window_size_fn_ = nullptr;
@@ -918,7 +923,9 @@ private:
     CommAllocDomainWindowsFn comm_alloc_domain_windows_fn_ = nullptr;
     CommAllocHostDomainWindowsFn comm_alloc_host_domain_windows_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_release_domain_windows_fn_ = nullptr;
+    CommQueryDomainFabricHandleFn comm_query_domain_fabric_handle_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_abort_domain_windows_fn_ = nullptr;
+    CommReleaseDomainWindowsFn comm_defer_domain_release_vote_fn_ = nullptr;
     using CommRegisterDomainCcuFn = int (*)(
         void *, uint64_t, uint64_t, uint32_t, const void *, size_t, const uint8_t *, const uint8_t *, uint64_t *
     );
@@ -939,30 +946,54 @@ private:
     CommGlobalDomainReleaseFn comm_global_domain_release_fn_ = nullptr;
     CommGlobalDomainReleaseFn comm_global_domain_unmap_fn_ = nullptr;
     CommBarrierFn comm_barrier_fn_ = nullptr;
+    CommNotifyCleanupFailedFn comm_notify_cleanup_failed_fn_ = nullptr;
     CommDestroyFn comm_destroy_fn_ = nullptr;
-    KernelSupportedFn kernel_supported_fn_ = nullptr;
-    KernelInitFn kernel_init_fn_ = nullptr;
-    KernelPrepareCallableFn kernel_prepare_callable_fn_ = nullptr;
-    KernelLaunchFn kernel_launch_fn_ = nullptr;
+    CommDestroyFn comm_defer_destroy_vote_fn_ = nullptr;
     void *device_ctx_ = nullptr;
     std::vector<CommSession> comm_sessions_;
+    // Empty spans retain the identity of an untracked or partially initialized allocation.
+    struct JoinedDomainAllocation {
+        size_t rank_count;
+        uint32_t domain_rank;
+        std::vector<CallerDeviceSpan> spans;
+    };
+    std::map<std::pair<uint64_t, uint64_t>, JoinedDomainAllocation> joined_domain_spans_;
+    uint64_t comm_join_generation_ = 1;
+    bool comm_join_unsupported_ = false;
+    void advance_comm_join_generation();
+    /// Zero rejects early launch. A nonzero generation identifies the complete domain snapshot.
+    uint64_t joined_comm_generation() const;
+    uint64_t append_joined_comm_spans(std::vector<CallerDeviceSpan> &spans) const;
     std::unordered_map<uint64_t, size_t> comm_session_index_;
+    std::unordered_set<uint64_t> consumed_comm_handles_;
     std::unordered_set<uint64_t> global_domain_ids_;
     std::unordered_set<uint64_t> unmapped_global_domain_ids_;
     uint64_t base_comm_handle_ = 0;
+    bool pending_session_marker_error_ = false;
     // Only matching, confirmed stream stop retires a launched CCU generation.
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> unstopped_ccu_runs_;
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> unconfirmed_ccu_runs_;
     std::atomic<size_t> unconfirmed_ccu_run_count_{0};
-    std::mutex ccu_preparation_mu_;
+    mutable std::mutex ccu_preparation_mu_;
     std::unordered_map<uint64_t, uint64_t> prepared_ccu_workspaces_;
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, uint64_t> ccu_preparation_keys_;
     std::unordered_map<int32_t, CcuCallableArtifacts> callable_artifacts_;
+    bool calendar_pgo_supported_{false};
+    bool calendar_pgo_disabled_{false};
 
     uint32_t resource_bank_for_slot(uint32_t kind, uint32_t slot_id) const;
     RegionBanks region_banks_for_slot(uint32_t slot_id) const;
 
-    enum class NativeRunPhase : uint8_t { EMPTY, PREPARING, PREPARED, LAUNCHED, REAPED, CALLER_SUBMITTED, FINALIZING };
+    enum class NativeRunPhase : uint8_t {
+        PREPARING,
+        PREPARED,
+        ENQUEUED_HELD,
+        LAUNCHED,
+        REAPED,
+        CALLER_SUBMITTED,
+        ISOLATED,  // Destruction is unproven. No operation can enter this carrier again.
+        RETIRED,   // The carrier has been detached. Only handle diagnostics remain.
+    };
     class PreparedRunIncompatible : public std::runtime_error {
     public:
         using std::runtime_error::runtime_error;
@@ -995,7 +1026,6 @@ private:
         void *data() { return data_; }
         const void *data() const { return data_; }
         size_t size() const noexcept { return size_; }
-        size_t alignment() const noexcept { return alignment_; }
 
         /**
          * Give up ownership of the block without freeing it.
@@ -1012,29 +1042,34 @@ private:
     private:
         void *data_{nullptr};
         size_t size_{0};
-        size_t alignment_{0};
         std::shared_ptr<RuntimeModule> module_;
     };
 
-    /**
-     * One live native run, owned by this worker and keyed by its own epoch.
-     *
-     * `phase` is what the run's execution established, `finalize_reserved` is which caller owns its
-     * finalization, and `pending_rc` is the error a later finalize must report; they are separate
-     * fields because one of them overwriting another is exactly what this must not permit.
-     * `ops_in_flight` is zero or one, so at most one operation is inside the runtime for one run.
-     * The entry outlives the carrier object the runtime places in that run's storage.
-     */
+    friend class ChipWorkerNativeRun;
+    // Only the immutable identity may be read without native_run_mu_. Storage
+    // can be accessed outside the lock during prepare, a lease or finalization.
     struct NativeRunEntry {
+        NativeRunEntry(
+            ChipWorker &worker, uint32_t slot, uint64_t lease_generation, uint64_t run = 0, uint64_t dispatch = 0
+        ) noexcept :
+            owner(&worker),
+            slot_id(slot),
+            generation(lease_generation),
+            run_id(run),
+            dispatch_id(dispatch) {}
+
+        ChipWorker *const owner;
+        const uint32_t slot_id;
+        const uint64_t generation;
+        const uint64_t run_id;
+        const uint64_t dispatch_id;
+        // Worker teardown can still deliver outputs after the lane and client
+        // have dropped their handles. The runtime borrows this snapshot.
+        std::shared_ptr<const ChipStorageTaskArgs> args;
         RuntimeStorage storage;
-        uint32_t slot_id{0};
-        uint64_t lease_generation{0};
-        uint64_t run_epoch{0};
-        NativeRunPhase phase{NativeRunPhase::EMPTY};
-        unsigned ops_in_flight{0};
+        NativeRunPhase phase{NativeRunPhase::PREPARING};
+        bool op_in_flight{false};
         bool finalize_reserved{false};
-        /** Teardown progress is unknown, so no further call may reach this run. */
-        bool destruction_unknown{false};
         // PREPARED can survive a partially submitted launch failure.
         bool launch_attempted{false};
         // Physical stop observed without retiring the runtime's execution owners.
@@ -1043,16 +1078,30 @@ private:
         int pending_rc{0};
         bool pending_rc_set{false};
         bool result_observed{false};
+        // A terminal lane failure forbids delivery even if a later cleanup wait succeeds.
+        bool outputs_withheld{false};
         bool permits_prepared_successor{false};
+
+        bool idle_for_teardown() const noexcept {
+            return phase != NativeRunPhase::PREPARING && !op_in_flight && !finalize_reserved;
+        }
+
+        bool blocks_slot_reuse() const noexcept {
+            return finalize_reserved || (phase != NativeRunPhase::REAPED && phase != NativeRunPhase::CALLER_SUBMITTED);
+        }
     };
     /** What the storage tag says after a finalize that reached the C entry. */
-    enum class RunStorageTag : uint8_t { Destroyed, Canonical, Noncanonical };
+    enum class RunStorageTag : uint8_t { Destroyed, Canonical, Retained, Noncanonical };
     /** Which operation a lease is being taken for; decides blocking and the admitted phases. */
     enum class NativeRunOp : uint8_t {
         Launch,
+        HeldEnqueue,
+        HeldClaimPredecessor,
+        ReleaseGate,
         BindPeerCancel,
         Poll,
         QueryCompletion,
+        InspectStorage,
         WaitCompletion,
         Wait,
         Finalize,
@@ -1061,35 +1110,33 @@ private:
         ProbeSuccessor
     };
     /** Why a lease was refused, or that the run had already completed. */
-    enum class NativeRunLease : uint8_t { Acquired, AlreadyComplete, Absent, Stale, Reserved, Busy };
+    enum class LeaseStatus : uint8_t { Acquired, AlreadyComplete, Stale, Reserved, Busy };
     ChipWorkerNativeRun prepare_native_run_on_slot(
-        int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, uint32_t slot_id,
-        uint64_t generation, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
+        int32_t callable_id, std::shared_ptr<const ChipStorageTaskArgs> args, const CallConfig &config,
+        PipelineSlotLease lease, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
         int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance,
-        SimplerPrepareRunFn prepare
-    );
-    ChipWorkerNativeRun prepare_native_run_for_lane(
-        int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
-        uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value,
-        bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare
+        SimplerPrepareRunFn prepare, ChipWorkerNativeRun *waiting_attempt = nullptr
     );
     void submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream);
+    bool supports_execution_gate() const;
+    // The predecessor supplies only the execution claim, never a device event.
+    bool
+    enqueue_native_run_held(const ChipWorkerNativeRun &run, const ChipWorkerNativeRun *predecessor, bool &credit_full);
+    void release_native_run_held(const ChipWorkerNativeRun &run);
     bool progress_native_run_observation(const ChipWorkerNativeRun &run);
     bool poll_native_run_impl(const ChipWorkerNativeRun &run, bool observation_requested);
     void wait_native_run_completion(const ChipWorkerNativeRun &run);
-    void cleanup_native_runs_noexcept() noexcept;
+    std::exception_ptr cleanup_native_runs_noexcept() noexcept;
     std::exception_ptr stop_and_cleanup_native_runs();
     void clear_runtime_binding(bool release_device_reservation = true);
     void abandon_after_failed_teardown(std::exception_ptr error) noexcept;
     /** How many runs remain tracked and not proved destroyed, including live runs. */
     size_t unproven_native_run_count() const noexcept;
+    bool has_isolated_native_run() const noexcept;
     /**
      * Detach the run storage of every run not proved destroyed.
      *
-     * Returns how many blocks were abandoned. Retaining the map entry cannot
-     * preserve anything: the entry and the storage both belong to this object,
-     * and once its destructor returns the storage is freed whatever the map
-     * said. Abandoning the block is what actually outlives the owner.
+     * Return the number of blocks retained for the rest of the process.
      */
     size_t abandon_unproven_native_run_storage() noexcept;
 
@@ -1100,23 +1147,20 @@ private:
     friend class ChipRunLane;
     friend class ChipRun;
     friend class NativeSubmissionState;
-    // One reusable idle carrier per slot, with opaque runtime size/alignment.
-    // A live call moves its carrier into NativeRunEntry until finalize; slot
-    // reuse can allocate another while an old observation remains live.
+    void configure_runtime_storage(uint32_t slots, size_t size, size_t alignment);
+    // Slots start empty and cache at most one idle host carrier each. A live
+    // run owns its carrier until finalize, even if its slot is reused earlier.
+    size_t runtime_storage_size_{0};
+    size_t runtime_storage_alignment_{0};
     std::vector<RuntimeStorage> runtime_bufs_;
-    /**
-     * Every live native run, keyed by the epoch that names it.
-     *
-     * A run's identity is its epoch, which no later run repeats; a slot is only which resource set
-     * it borrows. Values are held by pointer so an entry keeps its address across a rehash, though
-     * correctness rests on every re-entry re-looking-up by epoch rather than on that.
-     */
-    std::unordered_map<uint64_t, std::unique_ptr<NativeRunEntry>> native_runs_;
+    // The worker owns cleanup even when every caller has dropped its handle.
+    // Retirement detaches storage before the last external handle can outlive it.
+    std::unordered_set<std::shared_ptr<NativeRunEntry>> native_runs_;
     mutable std::mutex native_run_mu_;
     bool native_runs_closing_{false};
     /**
      * Retired-but-unobserved entries, and the largest count sampled so far.
-     * Counting walks the run table, so it requires `native_run_mu_` held.
+     * Counting walks the active runs, so it requires `native_run_mu_` held.
      */
     size_t count_unobserved_completed_locked() const noexcept;
     mutable size_t unobserved_completed_high_water_{0};
@@ -1124,95 +1168,52 @@ private:
     /** Signalled whenever an operation lease is released or a run entry is removed. */
     std::condition_variable native_run_ops_done_;
 
-    /**
-     * Take the exclusive operation lease for `run`, or report why not.
-     *
-     * Re-looks-up and fully revalidates after every wake: while the wait releases the mutex, a
-     * finalizer may reserve the run and another operation may remove it, so a predicate proved
-     * before the wait proves nothing after it. Never returns a pointer the caller holds across
-     * the lock — `storage_out` is the runtime storage address, whose lifetime is the slot's.
-     */
-    /**
-     * Holds one run's operation lease and releases it on every exit path.
-     *
-     * Scope-bound because the release has to survive a throw between the runtime call and the
-     * caller's own tail: an exception constructed there would otherwise leave `ops_in_flight` set
-     * and nothing could finalize that run again.
-     */
+    // Both entries are reserved together under native_run_mu_. While the
+    // lease is held, finalization must wait before touching either carrier.
     class NativeRunOpLease {
     public:
-        NativeRunOpLease() = default;
-        NativeRunOpLease(ChipWorker *owner, uint64_t run_epoch) noexcept :
-            owner_(owner),
-            run_epoch_(run_epoch) {}
+        explicit NativeRunOpLease(
+            LeaseStatus status, NativeRunEntry *entry = nullptr, NativeRunEntry *predecessor = nullptr
+        ) noexcept;
         NativeRunOpLease(const NativeRunOpLease &) = delete;
         NativeRunOpLease &operator=(const NativeRunOpLease &) = delete;
-        NativeRunOpLease(NativeRunOpLease &&other) noexcept :
-            owner_(std::exchange(other.owner_, nullptr)),
-            run_epoch_(other.run_epoch_) {}
-        NativeRunOpLease &operator=(NativeRunOpLease &&other) noexcept {
-            if (this != &other) {
-                if (owner_ != nullptr) owner_->release_native_run_op(run_epoch_);
-                owner_ = std::exchange(other.owner_, nullptr);
-                run_epoch_ = other.run_epoch_;
-            }
-            return *this;
-        }
-        ~NativeRunOpLease() {
-            if (owner_ != nullptr) owner_->release_native_run_op(run_epoch_);
-        }
+        ~NativeRunOpLease();
 
-    private:
-        ChipWorker *owner_{nullptr};
-        uint64_t run_epoch_{0};
+        const LeaseStatus status;
+        NativeRunEntry *const entry;
+        NativeRunEntry *const predecessor;
     };
-    NativeRunLease acquire_native_run_op(
-        const ChipWorkerNativeRun &run, NativeRunOp op, void **storage_out, NativeRunPhase *phase_out,
-        NativeRunOpLease *lease_out
+    bool launch_leased_run(
+        const ChipWorkerNativeRun &run, const NativeRunOpLease &lease, void *caller_stream,
+        bool *observes_shared_streams
     );
-    /** Whether a lease refused only because another operation holds it waits, or reports it now. */
     enum class LeaseWait : uint8_t { Block, Immediate };
-    /**
-     * Take both runs' leases at once, or neither.
-     *
-     * A joined launch dereferences the predecessor's carrier as well as its own, so holding only
-     * the successor's lease leaves the other free to be finalized and its object destroyed under
-     * the call. Both are taken under one hold of the mutex, lowest epoch first so two joins that
-     * name the same pair in opposite orders cannot wedge, and the whole pair is retried from
-     * scratch after any wake. `LeaseWait::Immediate` reports `Busy` instead of waiting, which is
-     * what a scheduling probe needs: it asks again next round rather than holding a thread.
-     */
-    NativeRunLease acquire_native_run_pair(
-        const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, NativeRunOp op, void **storage_out,
-        void **predecessor_storage_out, NativeRunOpLease *lease_out, NativeRunOpLease *predecessor_lease_out,
-        LeaseWait wait
+    [[nodiscard]] NativeRunOpLease acquire_native_run_op(
+        const ChipWorkerNativeRun &run, NativeRunOp op, const ChipWorkerNativeRun *predecessor = nullptr,
+        LeaseWait wait = LeaseWait::Block
     );
-    /** Release the lease taken above and wake anything waiting for it. */
-    void release_native_run_op(uint64_t run_epoch) noexcept;
     /** Classify the storage tag the runtime leaves behind, without dereferencing the object. */
     RunStorageTag read_run_storage_tag(const void *storage) const noexcept;
     /** Which run phases one operation may be taken for. */
     static bool native_run_op_admits_phase(NativeRunOp op, NativeRunPhase phase);
     /** Decide one run's lease eligibility; `native_run_mu_` is held by the caller. */
-    NativeRunLease
-    inspect_native_run_locked(const ChipWorkerNativeRun &run, NativeRunOp op, NativeRunEntry **entry_out);
+    LeaseStatus inspect_native_run_locked(const NativeRunEntry *entry, NativeRunOp op) const;
     /** Report a refused lease with the reason the caller is owed. */
     [[noreturn]] static void
-    throw_native_run_lease_error(const ChipWorkerNativeRun &run, NativeRunLease lease, const char *operation);
-    /** Record that a run's work reached the device. */
-    void note_native_run_launched(uint64_t run_epoch) noexcept;
-    /** Record that a run's device work is over, and the error it carries, if any. */
-    void note_native_run_completion(uint64_t run_epoch, int rc, bool result_observed = true) noexcept;
-    void note_native_run_result(uint64_t run_epoch, int rc) noexcept;
-    void note_native_run_wait(uint64_t run_epoch, void *storage, int rc) noexcept;
-    /** Remove an entry that never got past preparation. */
-    void drop_preparing_native_run(uint64_t run_epoch) noexcept;
+    throw_native_run_lease_error(const ChipWorkerNativeRun &run, LeaseStatus lease, const char *operation);
+    void note_native_run_launched(NativeRunEntry &entry) noexcept;
+    void note_native_run_completion(NativeRunEntry &entry, int rc, bool result_observed = true) noexcept;
+    void note_native_run_result(NativeRunEntry &entry, int rc) noexcept;
+    void withhold_native_run_outputs(const ChipWorkerNativeRun &run) noexcept;
+    void note_native_run_wait(NativeRunEntry &entry, int rc) noexcept;
+    void drop_preparing_native_run(const std::shared_ptr<NativeRunEntry> &entry) noexcept;
+    void retire_native_run_locked(const std::shared_ptr<NativeRunEntry> &entry) noexcept;
     /** Whether a finalization reports to a caller or is closing this worker down. */
     enum class FinalizeMode : uint8_t { Caller, Teardown, FrameworkTransfer };
     /** Why a finalization has something to report; the message belongs to whoever raises it. */
     enum class FinalizeFault : uint8_t {
         None,
-        /** The token names no live run, or one already finalized. */
+        /** The handle is empty, foreign or already finalized. */
         Stale,
         /** Another caller owns this run's finalization. */
         Reserved,
@@ -1243,30 +1244,17 @@ private:
         const ChipWorkerNativeRun &run, bool *no_submission_released, bool deliver_outputs = true,
         bool *context_destroyed = nullptr
     );
-    /**
-     * Finalize one run and report what it established.
-     *
-     * `noexcept` and returning the outcome rather than throwing it, so teardown can share this
-     * exact ordering instead of carrying a second implementation of it. A null `token` identifies
-     * the run by epoch alone, which is what teardown has.
-     */
-    NativeRunFinalizeOutcome finalize_native_run_epoch(
-        uint64_t run_epoch, const ChipWorkerNativeRun *token, FinalizeMode mode, bool deliver_outputs = true
+    NativeRunFinalizeOutcome finalize_native_run_entry(
+        const std::shared_ptr<NativeRunEntry> &entry, FinalizeMode mode, bool deliver_outputs = true
     ) noexcept;
-    /** Give back a finalization reservation that could not be used; never throws. */
-    void clear_finalize_reservation_noexcept(uint64_t run_epoch) noexcept;
+    void clear_finalize_reservation_noexcept(NativeRunEntry &entry) noexcept;
     PipelineSlotGenerationFilter pipeline_generations_;
     PipelineContract pipeline_contract_{PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 1, {}};
-    // How many runs may be launched at once. One is the serial path; a greater
-    // value is clamped to the contract's pipeline depth at init, because a
-    // launched run holds a slot for its whole lifetime.
-    unsigned launch_depth_ = 1;
     // Set by the host side that owns exported device regions, which this class
     // neither creates nor tracks. Plain: written and read from the one thread
     // that drives this worker's control commands and its run lane.
     bool exported_device_regions_live_ = false;
     bool comm_reclamation_unconfirmed_ = false;
-    bool worker_sdma_enabled_ = false;
     // A backend retained communication references; device reset is not a cleanup proof.
     bool comm_cleanup_unconfirmed_ = false;
     std::atomic<bool> ccu_cleanup_unconfirmed_{false};
@@ -1298,4 +1286,22 @@ private:
     std::mutex pending_storage_mu_;
     std::unordered_map<void *, CallerStorageReleaseFn> pending_storage_;
     bool finalized_ = false;
+};
+
+// Copies name a single prepare attempt. A handle cannot be reconstructed
+// from trace fields, and dropping it never performs device cleanup.
+class ChipWorkerNativeRun {
+public:
+    ChipWorkerNativeRun() = default;
+    explicit operator bool() const noexcept { return entry_ != nullptr; }
+    uint32_t slot_id() const noexcept { return entry_ ? entry_->slot_id : 0; }
+    uint64_t generation() const noexcept { return entry_ ? entry_->generation : 0; }
+    uint64_t run_id() const noexcept { return entry_ ? entry_->run_id : 0; }
+    uint64_t dispatch_id() const noexcept { return entry_ ? entry_->dispatch_id : 0; }
+
+private:
+    friend class ChipWorker;
+    explicit ChipWorkerNativeRun(std::shared_ptr<ChipWorker::NativeRunEntry> entry) noexcept :
+        entry_(std::move(entry)) {}
+    std::shared_ptr<ChipWorker::NativeRunEntry> entry_;
 };

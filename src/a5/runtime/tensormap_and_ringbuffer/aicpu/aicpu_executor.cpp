@@ -32,12 +32,13 @@
 #include "callable_protocol.h"
 #include "common/kernel_args.h"
 #include "common/native_invocation_evidence.h"
+#include "common/l0_profiling.h"
 #include "dispatch_payload.h"
 #include "runtime.h"
 #include "tensormap_and_ringbuffer/launch_entry_admission.h"
 #include "spin_hint.h"
 
-// Runtime headers (full struct definition for create/destroy + SIMPLER_SCOPE)
+// Runtime headers for instance access and SIMPLER_SCOPE
 #include "runtime_core.h"
 #include "runtime_types.h"
 #include "shared_memory.h"
@@ -50,7 +51,7 @@
 #include "common/chip_swimlane_profiling.h"
 #include "common/run_terminal_accumulator.h"
 #include "common/unified_log.h"
-#include "platform_comm/ccu/ccu_ready.h"
+#include "comm/ccu/ccu_ready.h"
 #include "utils/thread_completion_gate.h"
 
 // Register-based communication
@@ -165,13 +166,6 @@ struct AicpuExecutor {
     RunTerminalAccumulator terminal_;
     std::atomic<int32_t> normal_path_claims_{0};
     RunTerminalPublisher terminal_publisher_;
-
-    // Per-Worker arena attaching to the pooled prebuilt runtime image. Host
-    // populates the layout + data on its own arena, rtMemcpys into a pooled
-    // device buffer owned by DeviceRunner, and the AICPU attach()es to that
-    // buffer on each boot — no AICPU-side commit, no per-boot rtMalloc.
-    // Default-constructed: libc-backed backend, no ctx.
-    DeviceArena runtime_arena_;
 
     // Entry-arg ChipTaskArgs built (via create_from_entry_storage) from get_orch_args()
     // before scheduler init; consumed by the (*p_func)(orch_args_cached_) below.
@@ -564,8 +558,8 @@ int32_t AicpuExecutor::load_orch_so(
 
 /**
  * Build this run's graph on the orchestrator thread: resolve the registered
- * orchestration SO for the active callable, (re)create the run's shared-memory
- * and runtime context over the prebuilt arena, call the entry, and hand the
+ * orchestration SO for the active callable, reset shared memory and execution
+ * state in the selected instance, call the entry, and hand the
  * submitted task count to the scheduler.
  *
  * Returns 0, or -1 after publishing `runtime_init_ready_` so the scheduler
@@ -577,7 +571,7 @@ int32_t AicpuExecutor::load_orch_so(
  * is what retires this thread's cores and arrives at the completion gate, and
  * the gate expects every participant: a thread that left run() early would keep
  * it one arrival short forever, so no thread would snapshot the terminal record,
- * destroy the runtime or run deinit(), and on the serial and single-thread
+ * release bindings or run deinit(), and on the serial and single-thread
  * partitions — the ones where this thread owns a core slice — its workers would
  * stay blocked on return gates no one opens until the op-execute timeout reaped
  * them, reporting 507018 in place of the failure.
@@ -622,7 +616,6 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
         DeviceOrchestrationFunc *p_func = nullptr;
         DeviceOrchestrationBindRuntimeFunc *p_bind = nullptr;
         void *sm_ptr = nullptr;
-        uint64_t sm_size = 0;
         {
             AicpuPhaseScope config_validate(AicpuPhase::ConfigValidate);
             OrchSoEntry &entry = orch_so_table_[callable_id];
@@ -638,8 +631,7 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             const bool launch_entry = entry_view.source == static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch);
             const bool args_admitted = launch_entry ?
                                            simpler::tmr::admit_launch_entry(
-                                               *runtime, entry_view, entry.entry_identity,
-                                               get_platform_run_result_epoch(), &launch_entry_storage_
+                                               *runtime, entry_view, entry.entry_identity, &launch_entry_storage_
                                            ) :
                                            entry_view.source == static_cast<uint32_t>(EntryArgsSource::Descriptor) &&
                                                runtime->get_entry_args_source() == EntryArgsSource::Descriptor;
@@ -698,65 +690,26 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
                 }
             }
 
-            // sm_handle / rt are bound to *this* run's memory and must be
-            // (re)created every run, regardless of whether the SO itself was
-            // reused above.
             sm_ptr = runtime->get_gm_sm_ptr();
         }
 
-        // Prebuilt-arena fast path. Host uploads the runtime arena image
-        // on cache miss; cache hits reuse the resident device arena. AICPU
-        // re-wires arena-internal pointers to device addresses below.
-        {
-            AicpuPhaseScope arena_wire(AicpuPhase::ArenaWire);
-            void *prebuilt_arena = runtime->get_prebuilt_arena_base();
-            size_t off_runtime = runtime->get_prebuilt_runtime_offset();
-            if (prebuilt_arena == nullptr) {
-                LOG_ERROR("Thread %d: prebuilt_arena_base is null", thread_idx);
-                runtime_init_ready_.store(true, std::memory_order_release);
-                return -1;
-            }
-            runtime_arena_.attach(prebuilt_arena, DeviceArena::kDefaultBaseAlign);
-            rt = reinterpret_cast<RuntimeContext *>(static_cast<char *>(prebuilt_arena) + off_runtime);
-
-            // Wire every arena-internal pointer field (host wrote host-mirror
-            // addresses; we overwrite them with device addresses).
-            runtime_wire_arena_pointers(runtime_arena_, rt->prebuilt_layout, rt);
-            sm_size = SharedMemoryHandle::calculate_size_per_ring(rt->prebuilt_layout.sizing.task_window_sizes);
-        }
-
-        // Reset SM state. setup_pointers + init_header_per_ring restore
-        // ring flow-control counters, layout metadata, and error flags.
         {
             AicpuPhaseScope sm_reset(AicpuPhase::SmReset);
-            memset(rt->sm_handle, 0, sizeof(*rt->sm_handle));
-            if (!rt->sm_handle->init_per_ring(
-                    sm_ptr, sm_size, rt->prebuilt_layout.sizing.task_window_sizes, rt->prebuilt_layout.sizing.heap_sizes
-                )) {
-                LOG_ERROR("Thread %d: sm_handle->init_per_ring failed", thread_idx);
-                rt = nullptr;
+            void *const base = runtime->get_prebuilt_arena_base();
+            const size_t offset = runtime->get_prebuilt_runtime_offset();
+            if (base == nullptr || reinterpret_cast<uintptr_t>(base) % DeviceArena::kDefaultBaseAlign != 0 ||
+                offset < sizeof(SharedMemoryHandle) || offset % CHIP_ALIGN_SIZE != 0) {
+                LOG_ERROR("Thread %d: invalid runtime arena descriptor", thread_idx);
                 runtime_init_ready_.store(true, std::memory_order_release);
                 return -1;
             }
-            if (!runtime_reset_for_reuse(runtime_arena_, rt->prebuilt_layout, rt)) {
+            rt = reinterpret_cast<RuntimeContext *>(static_cast<char *>(base) + offset);
+            if (!runtime_reset_for_reuse(rt, sm_ptr)) {
                 LOG_ERROR("Thread %d: runtime_reset_for_reuse failed", thread_idx);
                 rt = nullptr;
                 runtime_init_ready_.store(true, std::memory_order_release);
                 return -1;
             }
-
-            // AICore completion mailbox lives in the pooled arena, so its
-            // head/tail/seq survive across runs and stay monotonic. We do
-            // NOT zero entries[] (256 KB): try_pop only reads a slot whose
-            // seq matches the exact current ticket, and a producer writes
-            // all payload before release-storing seq, so a prior run's stale
-            // seq can never false-match a fresh ticket. The only per-boot
-            // need is to discard any messages an error-aborted prior run
-            // left undrained (head > tail) so the new consumer starts empty;
-            // single-threaded here (no producers yet), tail := head does it.
-            rt->aicore_mailbox->tail.store(
-                rt->aicore_mailbox->head.load(std::memory_order_acquire), std::memory_order_release
-            );
 
             // Fill ops / core counts (host can't resolve s_runtime_ops's
             // device address nor know the SchedulerContext's core fan-out).
@@ -764,7 +717,7 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             // count: cores_total_num_/3 on the fixed 1:2 blocked layout, or
             // the core-type-classified count post_handshake_init produces on
             // the serial path.
-            runtime_finalize_after_wire(rt, sched_ctx_.aic_count(), sched_ctx_.aiv_count());
+            runtime_bind_execution(rt, sched_ctx_.aic_count(), sched_ctx_.aiv_count());
 
 #if SIMPLER_DFX
             rt->orchestrator.chip_swimlane_level = get_chip_swimlane_level();
@@ -780,7 +733,7 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             }
 #endif
 
-            // Wire scheduler context to the newly created RuntimeContext before
+            // Bind the scheduler to this instance before
             // releasing scheduler threads from runtime_init_ready_.
             const auto entry = get_platform_entry_args(platform_aicpu_affinity_thread_idx());
             const auto *args = static_cast<const KernelArgs *>(entry.args_base);
@@ -788,7 +741,6 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             rt->opretry_control = args != nullptr && args->opretry_enabled ?
                                       args->run_result_data_base + offsetof(NativeInvocationResultStorage, opretry) :
                                       0;
-            rt->opretry_epoch = get_platform_run_result_epoch();
             sched_ctx_.bind_runtime(rt);
         }
 
@@ -1068,14 +1020,16 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         // the run's final state can be read. Deciding the record here and
         // committing it after teardown is what keeps a teardown fault from
         // landing behind an already-published success.
+        // A failed core retirement prohibits sampler register reads even if
+        // execution failed first.
+        if (is_l0_swimlane_enabled() && !sched_ctx_.snapshot_retired_l0_cores(*runtime)) {
+            terminal_.record(-1, DeviceRunCodeSource::ShutdownRc);
+            if (run_rc == 0) run_rc = -1;
+        }
         snapshot_run_terminal(runtime);
         aicpu_publish_task_timing_tail_usage(aicpu_thread_num_);
-        // Destroy the runtime context. sm_handle / rt are recreated every run so we
-        // always tear them down here, but we keep the per-cid orch SO entries
-        // alive — they are loaded once by register_callable and consumed by
-        // every subsequent run.
+        // Release execution-local bindings. The instance lives with its arena.
         if (rt != nullptr) {
-            // Clear g_current_runtime in this DSO and in the orchestration SO before destroying rt.
             const int32_t callable_id = runtime->get_active_callable_id();
             framework_bind_runtime(nullptr);
             if (callable_id >= 0 && callable_id < MAX_REGISTERED_CALLABLE_IDS) {
@@ -1084,7 +1038,6 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
                     bind(nullptr);
                 }
             }
-            runtime_destroy(rt, runtime_arena_);
             rt = nullptr;
         }
     });
@@ -1151,7 +1104,6 @@ void AicpuExecutor::deinit(Runtime * /*runtime*/) {
     // are loaded once by register_callable and consumed by every subsequent
     // run. The destructor releases them at process teardown.
 
-    // Clear file-scope RuntimeContext pointer (freed by orchestrator thread before deinit)
     rt = nullptr;
 
     // Clear dep_gen file-local bookkeeping. No-op when dep_gen is disabled.
@@ -1164,6 +1116,15 @@ void AicpuExecutor::deinit(Runtime * /*runtime*/) {
 }
 
 // ===== Public Entry Point =====
+
+// Each invocation owns a new allocation. Construction can overlap other
+// instances and never borrows the active executor's per-run state.
+extern "C" __attribute__((visibility("default"))) int simpler_aicpu_init_instance(void *arg) {
+    if (arg == nullptr) return -1;
+    RuntimeInstanceArgs args;
+    std::memcpy(&args, arg, sizeof(args));
+    return runtime_create_instance(args);
+}
 
 // Device orchestration SO registration entry. Exported directly by the runtime
 // (not via a platform forwarding shell): registration is a TMARB-only ability,
@@ -1247,8 +1208,8 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
     // read_runtime_status is two atomic loads every thread needs, so it stays
     // outside the scope.
     int32_t runtime_rc = read_runtime_status(runtime);
-    // The finalizer publishes cleanup eligibility only after runtime
-    // destruction, so exactly one thread reaches teardown and it observes
+    // The finalizer publishes cleanup eligibility only after unbinding.
+    // Exactly one thread reaches teardown and it observes
     // everything the finalizer wrote — including the terminal record it then
     // commits. Committing after the phase scope closes keeps the record behind
     // the last work of this run that the host can still be told about.

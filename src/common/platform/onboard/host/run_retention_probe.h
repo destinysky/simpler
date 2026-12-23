@@ -21,40 +21,23 @@
  * been read but not finalized, while its successor executes on the same
  * streams.
  *
- * That state is what removing the drain's whole-stream synchronize depends on,
- * and production refuses to produce it — measured on a2a3, in three separate
- * places. Preparing both runs before launching either is refused by the lane
- * ("requires an active predecessor before staging a successor"); the
- * successor's launch is then refused because the execution claim, taken at
- * launch and released only by `simpler_finalize_run`, is still the
- * predecessor's; and a2a3's `RunStreamPair::ensure()` independently refuses
- * while an unretired run still owns the pair.
+ * The normal lane protects each run's observation lifetime. In particular,
+ * a joinable Program can retain an exclusive stream pair through observation.
+ * The probe needs both runs to use the very same pair to distinguish a read
+ * of the predecessor's result from a wait for all work on its streams.
  *
- * So the fixture reaches it by replacing exactly three decisions, each of which
- * is one node E changes:
- *
- *   1. the predecessor's wait becomes its own two boundary events, with no
- *      `sync_stream_pair` on any shape — `wait_run_fence` reaches that call on
- *      every shape but a normal success;
- *   2. the predecessor's stream-pair ownership is retired on that boundary
- *      evidence alone, without the drain that normally accompanies it;
- *   3. the successor's launch permit is minted rather than claimed.
- *
- * Everything else — preparation, the predecessor's launch, both drains,
- * finalize — is the production path unchanged. Nothing in the product calls
- * any of this, and no production decision is altered by its presence.
+ * The probe waits for both predecessor boundaries, retires submission
+ * ownership, then lets the successor share the retained pair when it would
+ * otherwise acquire its own at launch. It mints the successor's permit while
+ * the predecessor still holds its execution claim. Preparation, submission,
+ * both drains and finalization use the ordinary runtime operations.
  */
 class RunRetentionProbePeer {
 public:
     using PreparedExecution = DeviceRunnerBase::PreparedExecution;
     using ActiveExecution = DeviceRunnerBase::ActiveExecution;
 
-    /**
-     * A permit for a run that holds no execution claim.
-     *
-     * This is the fixture's whole admission difference, isolated to one call so
-     * a reader can see that the launch transaction itself is untouched.
-     */
+    /// Mint the permit here so the launch transaction remains unchanged.
     static LaunchPermit mint_permit(const NativeRunIdentity &identity) { return LaunchPermit(identity); }
 
     /** This slot's completion fence, which is per slot and keyed on run identity. */
@@ -71,19 +54,13 @@ public:
         return runner.timeout_config_.stream_sync_timeout_ms;
     }
 
-    static RunRecordRead
-    result_read_status(const DeviceRunnerBase &runner, uint32_t pipeline_slot, uint64_t run_epoch) {
-        return runner.device_run_result_read_status(pipeline_slot, run_epoch);
-    }
-
     /**
      * Release whatever this arch makes a successor's launch wait for, using
      * `prepared`'s already-proven boundary completion.
      *
      * a2a3 retires the run's stream-pair ownership as Complete, which keeps the
-     * AICore stream and lets `ensure()` accept the successor. a5 has no pair
-     * and nothing to retire, so this is where the two arches genuinely differ
-     * rather than where one is a special case of the other.
+     * AICore stream and lets `ensure()` accept the successor. A5 records
+     * completion on the prepared execution and has no pair owner table to retire.
      *
      * Retires ownership only. The run keeps its pipeline slot, its result
      * region, its fence arming, its runtime and its argument views — which is
@@ -94,13 +71,9 @@ public:
     /**
      * Make `prepared` the run this arch's ordinary drain will accept.
      *
-     * Both arches key poll and drain on the submitting run's own identity — a5
-     * on the run epoch its resource set records, a2a3 on the run's pointer — so
-     * a successor's launch takes nothing a predecessor needs and neither arch
-     * has anything to restore. The hook is kept because it is an arch question,
-     * not a settled property: an arch whose drain accepted only one run at a
-     * time would need it, and a fixture that stopped asking would silently
-     * depend on today's answer.
+     * A5 keeps progress on the prepared execution. A2/A3 tracks the run's
+     * pointer in the stream pair. Both retain the predecessor's drain state
+     * across a successor launch, so neither arch needs to restore ownership.
      */
     static void adopt_drain_ownership(DeviceRunnerBase &runner, const PreparedExecution &prepared);
 };

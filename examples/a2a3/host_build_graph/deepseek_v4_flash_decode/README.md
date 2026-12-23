@@ -16,7 +16,7 @@ device can execute what the host built. It is deliberately not a numerics test.
 ## What differs from the TMR case
 
 The shared driver explicitly configures a 2 GiB HBG heap per device context
-through `CallConfig.runtime_env.ring_heap`. HBG uses entry 0 of this setting.
+at `Worker.init(runtime_env=RuntimeEnv(ring_heap=2 << 30))`. HBG reads entry 0.
 The allocation has a fixed capacity and base; the task image and scheduler
 storage consume additional memory. A graph exceeding this capacity is rejected
 before device submission rather than growing the heap. This case-specific
@@ -188,15 +188,10 @@ shared driver (`--rounds`, `--compile-only`, the diagnostic switches) works here
 too; see the
 [TMR README](../../tensormap_and_ringbuffer/deepseek_v4_flash_decode/README.md#running).
 
-To exercise only the host side without launching the device body, set
-`SIMPLER_SKIP_DEVICE_RUN=1`. `simpler_launch_run` then completes the run before
-any execution claim — orchestration, graph recording, image relocation and the
-SM H2D all ran during prepare, the kernel launch and its completion wait do not
-happen — and `simpler_finalize_run` still releases the run's resources. The
-check sits at the launch entry because the multi-chip subprocess drives a run
-through the split `prepare/launch/wait/finalize` entry points and never calls
-`simpler_run`. No outputs are produced, so a run under this variable is a timing
-harness, not a test.
+Set `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1` to time host orchestration, graph
+packing and image staging during a device run. Omit `--skip-golden` to load
+valid input data. For a measurement without kernel submission, follow the
+[native prepare-only procedure](../../../../docs/dfx/hbg-bind-phases.md#measure-onboard-bind-without-submitting-the-kernel).
 
 To collect scheduler diagnostics for a regression, raise the device log level —
 the per-task dump is `LOG_INFO` and the default threshold does not open CANN's

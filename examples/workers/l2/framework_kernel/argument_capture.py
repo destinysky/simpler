@@ -25,6 +25,8 @@ import threading
 import weakref
 from pathlib import Path
 
+from simpler_setup.tools.dfx_output import single_execution_directory
+
 HERE = Path(__file__).resolve().parent
 SHAPE = (128, 128)
 COUNT = 128 * 128
@@ -84,10 +86,7 @@ def _dump_files(folder):
         for path in folder.rglob("*")
         if path.is_file()
         and path.suffix in (".json", ".bin")
-        and (
-            any(part.startswith("args_dump") for part in path.relative_to(folder).parts)
-            or path.name.startswith("args.e")
-        )
+        and ("args_dump" in path.relative_to(folder).parts or path.name in ("args_dump.json", "args.bin"))
     )
 
 
@@ -96,7 +95,8 @@ def _check_dump(folder, invocation, level):
     if level == 0:
         assert not artifacts, artifacts
         return None
-    dump = folder / "args_dump"
+    execution = single_execution_directory(folder)
+    dump = execution / "args_dump"
     manifest = dump / "args_dump.json"
     data = json.loads(manifest.read_text())
     assert data["run_dir"] == "args_dump"
@@ -123,8 +123,10 @@ def _check_dump(folder, invocation, level):
     assert artifacts == sorted([manifest, binary]), artifacts
     records = data["args"]
     assert len(records) == 6
-    epochs = {record["run_epoch"] for record in records}
-    assert len(epochs) == 1 and all(type(epoch) is int and epoch > 0 for epoch in epochs)
+    sequence = data["execution_sequence"]
+    assert type(sequence) is int and sequence > 0 and data["execution_status"] == 0
+    assert execution.name == f"execution_{sequence}"
+    assert all("run_epoch" not in record for record in records)
     tasks = {}
     for record in records:
         assert record["kind"] == "tensor" and record["dtype"] == "FLOAT32"
@@ -171,7 +173,7 @@ def _check_dump(folder, invocation, level):
     ordered = sorted(intervals)
     assert ordered[0][0] == 0 and ordered[-1][1] == len(payload)
     assert all(left[1] == right[0] for left, right in zip(ordered, ordered[1:]))
-    return next(iter(epochs))
+    return sequence
 
 
 def _task_args(worker, backing, a, b, out):
@@ -221,21 +223,21 @@ def _check_outputs(frames, torch):
 
 
 def _check_dump_contract(root):
-    epochs = [_check_dump(root / str(index), index, level) for index, level in enumerate(LEVELS)]
-    assert len({epoch for epoch in epochs if epoch is not None}) == 2
-    return epochs
+    sequences = [_check_dump(root / str(index), index, level) for index, level in enumerate(LEVELS)]
+    assert sequences[1] < sequences[2], sequences
+    return sequences
 
 
 def run(runtime, device, bridge_path, root, *, platform="a2a3"):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401 -- registers the framework backend
-    from simpler.task_interface import CallConfig  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     root.mkdir(parents=True, exist_ok=False)
     poison = root / "poison"
     poison.mkdir()
-    bridge = _helpers()._load_bridge(bridge_path)
+    helpers = _helpers()
+    bridge = helpers._load_bridge(bridge_path)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
     worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
@@ -257,7 +259,7 @@ def run(runtime, device, bridge_path, root, *, platform="a2a3"):
                     references.append(weakref.ref(tensor))
                 folder = root / str(index)
                 folder.mkdir()
-                config = CallConfig()
+                config = helpers._default_call_config()
                 config.enable_dump_args, config.output_prefix = level, str(folder)
                 frames.append(
                     dict(
@@ -299,7 +301,7 @@ def run(runtime, device, bridge_path, root, *, platform="a2a3"):
         for frame in frames:
             for buffer in frame["buffers"]:
                 buffer.close()
-        epochs = _check_dump_contract(root)
+        sequences = _check_dump_contract(root)
         assert not _dump_files(poison)
         assert all(reference() is not None for reference in references)
         summary = dict(
@@ -312,7 +314,7 @@ def run(runtime, device, bridge_path, root, *, platform="a2a3"):
             refusals=[],
             levels=list(LEVELS),
             shape=list(SHAPE),
-            run_epochs=epochs,
+            execution_sequences=sequences,
             payload_counts=[0, 6, 3, 0],
             records_per_enabled_call=6,
             scheduler_modes=[frame.get("scheduler_mode") for frame in frames],

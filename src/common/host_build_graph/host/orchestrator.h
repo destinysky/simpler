@@ -33,6 +33,7 @@
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "host_build_graph/host/task_allocator.h"
 #include "host_build_graph/host/ready_queue_sizing.h"
@@ -72,6 +73,7 @@ struct OrchestratorState final {
     std::unique_ptr<uint32_t[]> fanin_seen_epoch;
     size_t fanin_seen_capacity{0};
     uint32_t fanin_seen_current_epoch{1};
+    bool any_early_resolve{false};
 
     // === TENSOR MAP (Private) ===
     ChipTensorMap tensor_map;  // Producer lookup
@@ -113,6 +115,7 @@ struct OrchestratorState final {
 
     // Host-only, like everything else here.
     GraphHostState *graph_host_state{nullptr};
+    std::vector<int32_t> phase_anchors;
 
     // === ARGUMENT POOLS (host-only) ===
     // The mirror's three argument pools and the next free element in each. A submit
@@ -201,11 +204,13 @@ struct OrchestrationScratch {
     ChipTensorMap tensor_map;
     std::unique_ptr<uint32_t[]> fanin_seen_epoch;
     size_t fanin_seen_capacity{0};
+    uint32_t fanin_seen_current_epoch{0};
 
     void swap_storage(OrchestratorState &orch) noexcept {
         std::swap(tensor_map, orch.tensor_map);
         std::swap(fanin_seen_epoch, orch.fanin_seen_epoch);
         std::swap(fanin_seen_capacity, orch.fanin_seen_capacity);
+        std::swap(fanin_seen_current_epoch, orch.fanin_seen_current_epoch);
     }
 };
 

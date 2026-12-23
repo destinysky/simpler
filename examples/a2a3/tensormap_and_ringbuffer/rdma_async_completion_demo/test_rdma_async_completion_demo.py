@@ -7,167 +7,153 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Direct SDK: repeated IN_DIE PUT/GET with one retained two-device domain."""
-
-from __future__ import annotations
-
-import argparse
-import os
-from dataclasses import dataclass, field
-from functools import partial
+"""Two-rank A3 IN_DIE RDMA PUT and GET."""
 
 import pytest
-from simpler.task_interface import ArgDirection, CallConfig, ChipCallable, CommBufferSpec, CoreCallable, TaskArgs
-from simpler.worker import Worker
-from simpler.workspace_config import RdmaConfig
+import torch
+from simpler import Worker
+from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 
-from simpler_setup.elf_parser import extract_text_section
-from simpler_setup.kernel_compiler import KernelCompiler
-from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup import Scalar, SceneTestCase, SceneTestLevel, TaskArgsBuilder, TensorArg, scene_level, scene_test
+from simpler_setup.scene_test import _rehosted_buffer_for
 
-RDMA_WORKSPACE_REQUIRED = "requires SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON"
-
-pytestmark = [
-    pytest.mark.coverage_runtime("tensormap_and_ringbuffer"),
-    pytest.mark.coverage_skip(reason=RDMA_WORKSPACE_REQUIRED, platforms=["a2a3"]),
-]
-
-WINDOW_BYTES = 1024
+COUNT = 64
+SLOTS = ("put_src", "put_dst", "get_src", "get_dst")
+DOMAIN = "rdma_put_get"
+SIGNATURE = [D.IN, D.IN, D.IN, D.OUT, D.IN, D.IN, D.IN]
 
 
-def _build_rdma_callable(operation: str) -> ChipCallable:
-    """Compile the packaged templates using the ordinary SDK; parameters remain dynamic."""
-    compiler = KernelCompiler("a2a3")
-    runtime = "tensormap_and_ringbuffer"
-    source = compiler.project_root / "src/a2a3/runtime/tensormap_and_ringbuffer/builtins/rdma"
-    signature = [ArgDirection.IN] * 6
-    binary = compiler.compile_incore(
-        str(source / f"rdma_{operation}.cpp"),
-        "aiv",
-        ensure_pto_isa_root(),
-        extra_include_dirs=compiler.get_orchestration_include_dirs(runtime),
-    )
-    core = CoreCallable.build(signature=signature, binary=extract_text_section(binary))
-    orchestration = compiler.compile_orchestration(runtime, str(source / "rdma_orchestration.cpp"))
-    return ChipCallable.build(
-        signature=signature,
-        binary=orchestration,
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        children=[(0, core)],
-    )
-
-
-@dataclass
-class Transfer:
-    callable_handle: object
-    operation: str
-    iteration: int
-    nbytes: int
-    qp_index: int
-    local_offset: int
-    remote_offset: int
-    roce_ips: tuple[str, ...] = ()
-    identity: object = None
-    contexts: list[int] = field(default_factory=list)
-    received: list[bytes] = field(default_factory=list)
-
-    def pattern(self, rank: int) -> bytes:
-        return bytes((rank * 71 + self.iteration * 19 + i) % 256 for i in range(self.nbytes))
-
-
-def rdma_host_orchestration(orch, _args, config, *, request: Transfer) -> None:
-    """Reuse one domain, stage both sources, then submit one scalar-only task per rank."""
+def rdma_host_orchestration(orch, callables, task_args, config):
+    buffers = [CommBufferSpec(name=name, dtype="float32", count=COUNT, nbytes=COUNT * 4) for name in SLOTS]
     domain = orch.get_or_allocate_domain(
-        name="rdma-repeated",
+        name=DOMAIN,
         members=[0, 1],
-        window_size=WINDOW_BYTES,
-        buffers=[CommBufferSpec(name="window", dtype="uint8", count=WINDOW_BYTES, nbytes=WINDOW_BYTES)],
+        workspace_engines=("rdma",),
+        window_size=sum(buffer.nbytes for buffer in buffers),
+        buffers=buffers,
         retain_after_run=True,
-        workspace_engines={"rdma": RdmaConfig(qp_num=2, roce_ips=request.roce_ips)},
     )
-    request.identity = domain.ref
-    request.contexts = [domain.device_context(rank, workspace_engines=("rdma",)) for rank in range(2)]
-    source_offset = request.local_offset if request.operation == "put" else request.remote_offset
-    # Complete Host staging on both devices before either device may read its peer.
+    # Both ranks' sources and zeroed destinations must be staged before either NIC can write.
     for rank in range(2):
-        orch.copy_to_domain(domain, rank, bytes(WINDOW_BYTES))
-        orch.copy_to_domain(domain, rank, request.pattern(rank), offset=source_offset)
+        for slot in SLOTS:
+            value = getattr(task_args, f"{slot}_{rank}")
+            orch.copy_to(domain[rank].buffers[slot], _rehosted_buffer_for(task_args, value))
+
     for rank in range(2):
         args = TaskArgs()
-        for scalar in (
-            request.contexts[rank],
-            1 - rank,
-            request.local_offset,
-            request.remote_offset,
-            request.nbytes,
-            request.qp_index,
-        ):
-            args.add_scalar(scalar)
-        orch.submit_next_level(request.callable_handle, args, config, worker=rank)
+        for slot in SLOTS:
+            view = domain[rank].buffers[slot].tensor((COUNT,), DataType.FLOAT32)
+            # The local put_dst and get_src views identify the matching slots in the peer MR.
+            access = TensorArgType.OUTPUT_EXISTING if slot == "get_dst" else TensorArgType.INPUT
+            args.add_tensor(view, access)
+        # Validate the workspace here and let the target resolve its own context.
+        domain.device_context(rank, workspace_engines=("rdma",))
+        args.add_domain_context(domain, rank)
+        args.add_scalar(1 - rank)
+        args.add_scalar(task_args.reuse_session)
+        orch.submit_next_level(callables.rdma, args, config, worker=rank)
 
 
-def _readback(orch, _args, _config, *, request: Transfer) -> None:
-    domain = orch.get_domain("rdma-repeated")
-    destination = request.remote_offset if request.operation == "put" else request.local_offset
-    request.received = [orch.copy_from_domain(domain, rank, request.nbytes, offset=destination) for rank in range(2)]
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestRdmaAsyncCompletionDemo(SceneTestCase):
+    CALLABLE = {
+        "orchestration": rdma_host_orchestration,
+        "callables": [
+            {
+                "name": "rdma",
+                "orchestration": {
+                    "source": "kernels/orchestration/rdma_async_completion_orch.cpp",
+                    "function_name": "aicpu_orchestration_entry",
+                    "signature": SIGNATURE,
+                },
+                "incores": [
+                    {
+                        "func_id": 0,
+                        "source": "kernels/aiv/rdma_transfer.cpp",
+                        "core_type": "aiv",
+                        "signature": SIGNATURE,
+                    }
+                ],
+            }
+        ],
+    }
+    CASES = [
+        {
+            "name": "put_get_256b_reuse" if reuse else "put_get_256b",
+            "platforms": ["a2a3"],
+            "manual": ["a2a3"],
+            "config": {"device_count": 2, "num_sub_workers": 0},
+            "params": {"reuse_session": reuse},
+        }
+        for reuse in (False, True)
+    ]
+    RTOL = ATOL = 0
 
-
-def run(device_ids: list[int], *, build: bool = False, roce_ips: tuple[str, ...] = ()) -> None:
-    if len(device_ids) != 2 or len(set(device_ids)) != 2:
-        raise ValueError("two distinct A3 device IDs are required")
-    worker = Worker(
-        level=3,
-        platform="a2a3",
-        runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
-        build=build,
-    )
-    handles = {op: worker.register(_build_rdma_callable(op)) for op in ("put", "get")}
-    first_identity = None
-    first_contexts = None
-    try:
-        worker.init()
-        for iteration, operation in enumerate(("put", "get", "put", "get")):
-            request = Transfer(
-                handles[operation],
-                operation,
-                iteration,
-                64 + iteration * 64,
-                iteration % 2,
-                64 + iteration * 64,
-                512 + iteration * 64,
-                roce_ips,
+    def generate_args(self, params):
+        tensors = []
+        for rank in range(2):
+            source = torch.arange(1, COUNT + 1, dtype=torch.float32) + rank * COUNT
+            tensors.extend(
+                (
+                    TensorArg(f"put_src_{rank}", source),
+                    TensorArg(f"put_dst_{rank}", torch.zeros_like(source)),
+                    TensorArg(f"get_src_{rank}", -source),
+                    TensorArg(f"get_dst_{rank}", torch.zeros_like(source)),
+                )
             )
-            # run() joins FIN and the RDMA completion, not just kernel submission.
-            worker.run(partial(rdma_host_orchestration, request=request), config=CallConfig())
-            if first_identity is None:
-                first_identity, first_contexts = request.identity, request.contexts
-            assert request.identity == first_identity and request.contexts == first_contexts
-            # A second callback reads only after the previous run's distributed fence.
-            worker.run(partial(_readback, request=request), config=CallConfig())
-            for rank, received in enumerate(request.received):
-                assert received == request.pattern(1 - rank), (operation, iteration, rank)
-    finally:
-        worker.close()
+        return TaskArgsBuilder(*tensors, Scalar("reuse_session", int(params["reuse_session"])))
+
+    def compute_golden(self, args, params):
+        for rank in range(2):
+            for op in ("put", "get"):
+                getattr(args, f"{op}_dst_{rank}").copy_(getattr(args, f"{op}_src_{1 - rank}"))
+
+    def _run_and_validate_l3(self, worker, *args, **kwargs):
+        self._rdma_worker = worker
+        try:
+            super()._run_and_validate_l3(worker, *args, **kwargs)
+        finally:
+            domain = worker.live_domains.get(DOMAIN)
+            if domain is not None:
+                domain.release()
+            del self._rdma_worker
+
+    def compare_outputs(self, actual, golden, output_names, params):
+        # Worker.run() has fenced the deferred transfers on both ranks.
+        worker = self._rdma_worker
+        domain = worker.live_domains[DOMAIN]
+        destinations = []
+        for rank in range(2):
+            for slot in ("put_dst", "get_dst"):
+                name = f"{slot}_{rank}"
+                worker.copy_from(_rehosted_buffer_for(actual, getattr(actual, name)), domain[rank].buffers[slot])
+                destinations.append(name)
+        super().compare_outputs(actual, golden, destinations, params)
 
 
-@pytest.mark.requires_hardware
+@scene_level(SceneTestLevel.NODE)
 @pytest.mark.platforms(["a2a3"])
+@pytest.mark.manual(["a2a3"])
+@pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
-def test_rdma_async_completion_demo(st_platform, st_device_ids) -> None:
-    if os.environ.get("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", "").strip().upper() not in {"1", "ON", "TRUE", "YES", "Y"}:
-        pytest.skip(RDMA_WORKSPACE_REQUIRED)
-    if st_platform != "a2a3":
-        pytest.skip("IN_DIE requires A3 hardware")
-    run([int(device) for device in st_device_ids[:2]])
+@pytest.mark.direct_mpi
+def test_mpi_rdma(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    scene = TestRdmaAsyncCompletionDemo()
+    with Worker(
+        level=3,
+        platform=st_platform,
+        runtime="tensormap_and_ringbuffer",
+        device_ids=list(st_device_ids[:2]),
+        l2_transport="mpi",
+    ) as worker:
+        entries = scene._compile_l3_callables(st_platform)  # noqa: SLF001
+        entries["rdma"] = worker.register(entries["rdma"])
+        worker.init()
+        scene._run_and_validate_l3(worker, entries, {}, scene.CASES[0], rounds=2)  # noqa: SLF001
+        assert not worker.live_domains
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--devices", nargs=2, type=int, default=[0, 1])
-    parser.add_argument("--roce-ips", nargs=2, default=())
-    parser.add_argument("--build", action="store_true")
-    options = parser.parse_args()
-    run(options.devices, build=options.build, roce_ips=tuple(options.roce_ips))
+    SceneTestCase.run_module(__name__)

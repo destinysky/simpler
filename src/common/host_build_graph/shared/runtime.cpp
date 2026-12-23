@@ -17,6 +17,7 @@
 
 #include "host_build_graph/runtime.h"
 
+#include <atomic>
 #include <cstring>
 
 // =============================================================================
@@ -24,6 +25,7 @@
 // =============================================================================
 
 Runtime::Runtime() {
+    static std::atomic<uint64_t> next_shared_state_generation{1};
     // Initialize the device-copied descriptor (`dev`).
     std::memset(host_shared_state_.workers, 0, sizeof(host_shared_state_.workers));
     dev.shared_state_addr = reinterpret_cast<uint64_t>(&host_shared_state_);
@@ -32,6 +34,8 @@ Runtime::Runtime() {
     dev.scheduler_bootstrap.worker_context_base = 0;
     dev.scheduler_bootstrap.lifecycle_notify_address = 0;
     dev.scheduler_bootstrap.rejected_exit_address = 0;
+    dev.scheduler_bootstrap.shared_state_generation =
+        next_shared_state_generation.fetch_add(1, std::memory_order_relaxed);
     dev.worker_count = 0;
     dev.chip_swimlane_level = 0;
     dev.pmu_event_type = 0;
@@ -46,6 +50,9 @@ Runtime::Runtime() {
     dev.graph_section_bytes = 0;
     dev.graph_section_offset = 0;
     dev.image_section = {};
+    dev.calendar_start_gate_local = 0;
+    dev.calendar_start_gate_config = 0;
+    dev.calendar_start_gate_epoch = 0;
     dev.graph_section_source = static_cast<uint32_t>(GraphSectionSource::None);
     dev.sm_image_bytes = 0;
     dev.gm_sm_ptr_ = nullptr;
@@ -55,7 +62,6 @@ Runtime::Runtime() {
     dev.callable_table_addr_ = 0;
     dev.callable_table_len_ = 0;
 
-    host_.orch_args_storage_.clear();
     host_.active_callable_id_ = -1;
     host_.pending_publication_ = {};
     host_.callable_table_host_ = nullptr;
@@ -67,19 +73,10 @@ Runtime::Runtime() {
 // =============================================================================
 
 void *Runtime::get_gm_sm_ptr() const { return dev.gm_sm_ptr_; }
-const simpler::hbg::EntryArgsStorage &Runtime::get_orch_args() const { return host_.orch_args_storage_; }
+const simpler::hbg::EntryArgsStorage &Runtime::get_orch_args() const { return *host_.orch_args_storage_; }
 void Runtime::set_gm_sm_ptr(void *p) { dev.gm_sm_ptr_ = p; }
-// The one place a boundary ChipTensor becomes this runtime's Tensor. Called from
-// the host, before any orchestration runs, so nothing inside the runtime — on the
-// host or on the AICPU — ever holds the boundary form.
 void Runtime::set_orch_args(const ChipStorageTaskArgs &args) {
-    host_.orch_args_storage_.clear();
-    for (int32_t i = 0; i < args.tensor_count(); ++i) {
-        host_.orch_args_storage_.add_tensor(simpler::hbg::Tensor::from_boundary(args.tensor(i)));
-    }
-    for (int32_t i = 0; i < args.scalar_count(); ++i) {
-        host_.orch_args_storage_.add_scalar(args.scalar(i));
-    }
+    host_.orch_args_storage_ = std::make_unique<simpler::hbg::EntryArgsStorage>(args);
 }
 
 void Runtime::set_prebuilt_arena(void *arena_base, size_t runtime_off) {
@@ -92,7 +89,8 @@ size_t Runtime::get_prebuilt_runtime_offset() const { return dev.prebuilt_runtim
 // The callable this runtime is stamped with. The orchestration .so and its entry
 // symbols stay in the platform's `CallableArtifacts`, because host_build_graph
 // resolves and runs them on the host.
-void Runtime::set_active_callable_id(int32_t callable_id) {
+void Runtime::set_active_callable_id(int32_t callable_id, uint64_t content_hash) {
+    host_.callable_content_hash_ = content_hash;
     if (host_.active_callable_id_ != callable_id) host_.callable_input_cache_proofs_ = nullptr;
     host_.active_callable_id_ = callable_id;
 }

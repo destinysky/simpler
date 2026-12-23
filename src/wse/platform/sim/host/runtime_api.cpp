@@ -85,15 +85,14 @@ extern "C" int dep_gen_host_graph_emit(const char *deps_json_path);
  * thread, which is the whole reason this call site exists, but the file is
  * written off the submit path. The synchronous branch below is unchanged.
  */
-static void
-emit_host_dep_gen_graph(WseHostRunner *runner, const CallConfig &config, uint64_t run_epoch, const char *trace_attrs) {
+static void emit_host_dep_gen_graph(WseHostRunner *runner, const CallConfig &config, const char *trace_attrs) {
     if (config.enable_dep_gen == 0 || !dep_gen_host_graph_active()) return;
     if (runner->host_graph_retains_runs()) {
         // The graph moves out of this thread's capture into storage the
         // exporter owns, and the file is published off this path. A failure is
         // the exporter's sticky error, which `flush_diagnostics` and `close`
         // report; this run's result is unchanged either way.
-        if (!runner->seal_host_dep_gen_graph(DfxRunConfig::from(config), run_epoch)) {
+        if (!runner->seal_host_dep_gen_graph(DfxRunConfig::from(config))) {
             LOG_ERROR("dep_gen host graph was not handed to the background writer (%s)", trace_attrs);
         }
         return;
@@ -251,9 +250,10 @@ acquire_retained_temp(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, vo
 }
 
 static int acquire_scheduler_state_storage(
-    void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out
+    void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
+    SchedulerStorageKind kind
 ) {
-    if (runner_ctx == nullptr) return -1;
+    if (runner_ctx == nullptr || kind == SchedulerStorageKind::Profiling) return -1;
     return guarded_runner_call<&WseHostRunner::acquire_scheduler_state_storage>(
         runner_ctx, -1, pipeline_slot, bytes, alignment, device_out, host_out
     );
@@ -329,30 +329,9 @@ static uint64_t upload_chip_callable_buffer_wrapper(void *runner_ctx, const void
     );
 }
 
-static const void *
-get_run_result_wrapper(void *runner_ctx, uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out) {
-    if (runner_ctx == nullptr) {
-        if (bytes_out != nullptr) *bytes_out = 0;
-        return nullptr;
-    }
-    try {
-        return static_cast<WseHostRunner *>(runner_ctx)->device_run_result(pipeline_slot, run_epoch, bytes_out);
-    } catch (...) {
-        if (bytes_out != nullptr) *bytes_out = 0;
-        return nullptr;
-    }
-}
-
 static int get_pmu_enabled(void *runner_ctx) {
     if (runner_ctx == nullptr) return 0;
     return static_cast<WseHostRunner *>(runner_ctx)->pmu_enabled() ? 1 : 0;
-}
-
-static bool publish_chip_swimlane_extension(
-    void *runner_ctx, uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
-) {
-    return runner_ctx != nullptr && static_cast<WseHostRunner *>(runner_ctx)
-                                        ->publish_chip_swimlane_extension(run_epoch, section, json_value, json_size);
 }
 
 static void *host_phase_pool_arm(void *runner_ctx, uint32_t pipeline_slot, int producer_wants_records) {
@@ -391,24 +370,8 @@ static void *acquire_pooled_runtime_arena_wrapper(void *runner_ctx, uint32_t are
     return guarded_runner_call<&WseHostRunner::acquire_pooled_runtime_arena>(runner_ctx, nullptr, arena_bank);
 }
 
-// HBG materializes each run; the TMR prebuilt-image cache is not used by WSE.
-static bool lookup_prebuilt_runtime_arena_cache_wrapper(
-    void *, uint32_t, uint64_t, const void *, size_t, void **, void **, void **, size_t *, const void **, size_t *
-) {
-    return false;
-}
-
-static void mark_prebuilt_runtime_arena_cached_wrapper(
-    void *, uint32_t, uint64_t, const void *, size_t, void *, void *, void *, size_t, const void *, size_t
-) {}
-
 // One immutable function table is shared by all runners. Each HostApi value
 // binds it to a specific runner and immutable per-run slot/bank selection.
-
-// WSE HBG sizes arenas during bind, so prewarm is a no-op.
-extern "C" int prewarm_config_impl(
-    const HostApi *api, const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool
-);
 
 static int
 declare_caller_device_writes(void *runner_ctx, uint64_t run_id, const CallerBufferSpan *spans, uint32_t count) {
@@ -477,20 +440,13 @@ static const HostApiOps g_host_api_ops = {
     .acquire_pooled_gm_heap = acquire_pooled_gm_heap_wrapper,
     .acquire_pooled_gm_sm = acquire_pooled_gm_sm_wrapper,
     .acquire_pooled_runtime_arena = acquire_pooled_runtime_arena_wrapper,
-    .lookup_prebuilt_runtime_arena_cache = lookup_prebuilt_runtime_arena_cache_wrapper,
-    .mark_prebuilt_runtime_arena_cached = mark_prebuilt_runtime_arena_cached_wrapper,
+    .initialize_runtime_arena = nullptr,
     .upload_chip_callable_buffer = upload_chip_callable_buffer_wrapper,
     .get_chip_swimlane_level = nullptr,
     .get_pmu_enabled = get_pmu_enabled,
     .host_phase_pool_arm = host_phase_pool_arm,
     .host_phase_pool_finish = host_phase_pool_finish,
-    .publish_chip_swimlane_extension = publish_chip_swimlane_extension,
-    // The simulated AICPU runs in this process and shares the runtime's
-    // address space, so the region is host memory its device side writes
-    // directly rather than an allocation a transfer has to cross. The channel
-    // is still the run-owned one: a run publishes its own record before its
-    // kernel returns, and the epoch decides whose record a reader gets.
-    .get_run_result = get_run_result_wrapper,
+    .publish_chip_swimlane_extension = nullptr,
     .declare_caller_device_writes = declare_caller_device_writes,
     .caller_device_span_written_by_other_run = caller_device_span_written_by_other_run,
     .get_orchestration_scratch = get_orchestration_scratch,
@@ -506,10 +462,6 @@ void destroy_device_context(DeviceContextHandle ctx) {
     if (runner != nullptr && (runner->native_runs_outstanding() || runner->caller_buffer_borrow_count() ||
                               runner->caller_buffer_retained_count())) {
         LOG_ERROR("destroy_device_context: refusing to destroy a context with live run or buffer references");
-        return;
-    }
-    if (runner != nullptr && runner->terminal_backing_retained()) {
-        LOG_ERROR("destroy_device_context: terminal backing requires close retry; leaving context alive");
         return;
     }
     delete runner;
@@ -574,15 +526,14 @@ int finalize_device(DeviceContextHandle ctx) {
             LOG_ERROR("finalize_device: outstanding runs or borrowed fixed memory");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        runner->set_program_initialized(false);
+        runner->clear_program_initialized();
         // An unclaimed runner owns no simulated binding. The caller thread
         // may still be bound to another worker's live device.
         if (runner->device_id() < 0) return 0;
-        // Publish what is still retained before any collector storage is
-        // released. A no-op on a collector that retains no run.
+        // Publish pending Host dependency graphs before closing the runner.
         runner->finish_retained_runs();
         int rc = runner->finalize();
-        if (rc != 0 || runner->terminal_backing_retained()) return rc;
+        if (rc != 0) return rc;
         int dev = pto_cpu_sim_get_bound_device();
         if (dev >= 0) {
             pto_cpu_sim_release_device(dev);
@@ -600,7 +551,7 @@ const char *simpler_get_init_error_ctx(DeviceContextHandle ctx) {
 int simpler_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const CallConfig *prewarm_config, int enable_sdma, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
+    const RuntimeEnv *runtime_env, const void *sdma_warmup_binary, uint64_t sdma_warmup_size
 ) {
     // WSE has no AICPU dispatcher. Accept
     // the parameters for ABI parity with the onboard implementation and ignore
@@ -614,22 +565,20 @@ int simpler_init(
     (void)sdma_warmup_size;
 
     if (ctx == NULL) return PTO_RUNTIME_ERR_INTERNAL;
+    const RuntimeEnv env = runtime_env != nullptr ? *runtime_env : RuntimeEnv{};
+    if (const int status = validate_program_init_capacity(env); status != 0) return status;
 
     WseHostRunner *runner = static_cast<WseHostRunner *>(ctx);
 
-    runner->set_initialization_error("");
-
-    // Latching the identity is the first thing this entry does, so a context
-    // that already belongs to kernel mode is refused before any process- or
-    // runner-state mutation below. Latching PROGRAM is idempotent, which is
-    // what lets an init -> finalize -> init sequence on the same device run
-    // again.
+    // Reject a kernel context before mutating runner or process state.
     const int latch_rc = runner->execution_mode_latch().latch(SIMPLER_MODE_PROGRAM);
     if (latch_rc != 0) {
         LOG_ERROR("simpler_init: refused — this context already belongs to kernel mode");
         return latch_rc;
     }
 
+    if (runner->program_initialized()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    runner->set_initialization_error("");
     try {
         runner->bind_group_memory(device_id);
     } catch (const std::exception &error) {
@@ -637,23 +586,9 @@ int simpler_init(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    runner->set_program_initialized(false);
-    runner->set_dma_workspace_request(enable_sdma != 0);
-
     int rc;
     try {
         rc = runner->attach_current_thread(device_id);
-    } catch (...) {
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    if (rc != 0) return rc;
-
-    // Provisioning follows the attach because the release path depends on it:
-    // finalize() returns early on a runner that never attached, and its
-    // dma_workspace_release() sits past that guard, so a block acquired before
-    // the attach would outlive the runner.
-    try {
-        rc = runner->ensure_dma_workspace_provisioned();
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -675,21 +610,6 @@ int simpler_init(
     // No CANN dlog on sim. ChipWorker bound this module's logger to the
     // process-owned state before calling simpler_init.
 
-    // Prebuilt runtime-arena prewarm for the fork-constant ring sizing, now that
-    // the runner is attached. trb links a strong prewarm_config_impl; other
-    // runtimes link the weak no-op. Only the ring sizing is read.
-    if (prewarm_config != NULL) {
-        try {
-            const HostApi prewarm_api(runner, 0, 0, 0, &g_host_api_ops);
-            rc = prewarm_config_impl(
-                &prewarm_api, prewarm_config->runtime_env.ring_task_window, prewarm_config->runtime_env.ring_heap,
-                prewarm_config->runtime_env.ring_dep_pool
-            );
-        } catch (...) {
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        if (rc != 0) return rc;
-    }
     try {
         runner->initialize_fixed_memory();
     } catch (const std::exception &error) {
@@ -697,7 +617,7 @@ int simpler_init(
         LOG_ERROR("WSE fixed memory initialization failed: %s", error.what());
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    runner->set_program_initialized(true);
+    runner->complete_program_init(env);
     return 0;
 }
 
@@ -709,6 +629,8 @@ int simpler_init(
 static int
 register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const void *callable, const char *entry) {
     if (ctx == NULL || callable == NULL) return PTO_RUNTIME_ERR_INTERNAL;
+    const auto *chip_callable = static_cast<const ChipCallable *>(callable);
+    if (chip_callable->calendar_pgo_disabled()) return PTO_RUNTIME_ERR_UNSUPPORTED;
     WseHostRunner *runner = static_cast<WseHostRunner *>(ctx);
     if (runner->native_run_active()) {
         LOG_ERROR("%s: native run must be finalized before mutating the callable registry", entry);
@@ -726,8 +648,8 @@ register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const voi
                 runner->release_chip_callable_buffer(artifacts.chip_buffer_hash);
             }
         });
-        const HostApi host_api(runner, 0, 0, 0, &g_host_api_ops);
-        int rc = register_callable_impl(reinterpret_cast<const ChipCallable *>(callable), &host_api, &artifacts);
+        const HostApi host_api(runner, 0, 0, &g_host_api_ops);
+        int rc = register_callable_impl(chip_callable, &host_api, &artifacts);
         if (rc != 0) {
             return rc;
         }
@@ -833,7 +755,6 @@ static void emit_device_phase_markers(WseHostRunner *runner) {
         {AicpuPhase::SoLoad, "chip.run.runner_run.device_wall.so_load"},
         {AicpuPhase::GraphBuild, "chip.run.runner_run.device_wall.graph_build"},
         {AicpuPhase::ConfigValidate, "chip.run.runner_run.device_wall.config_validate"},
-        {AicpuPhase::ArenaWire, "chip.run.runner_run.device_wall.arena_wire"},
         {AicpuPhase::SmReset, "chip.run.runner_run.device_wall.sm_reset"},
         {AicpuPhase::PostOrch, "chip.run.runner_run.device_wall.post_orch"},
         {AicpuPhase::OrchWindow, "chip.run.runner_run.device_wall.orch"},
@@ -911,7 +832,7 @@ static void emit_native_run_runner_wall(SimNativeRunContext *state) {
 }
 
 static int cleanup_failed_prepare(SimNativeRunContext *state, int execution_rc) {
-    const uint64_t run_epoch = state->descriptor.run_epoch;
+    auto *const runner = state->runner;
     const uint64_t trace_inv = state->trace_inv;
     const uint64_t trace_hid = state->trace_hid;
     const long long trace_start_ns = state->trace_start_ns;
@@ -934,7 +855,7 @@ static int cleanup_failed_prepare(SimNativeRunContext *state, int execution_rc) 
     destroy_native_run_context(state);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns);
     if (validation_rc != 0) return validation_rc;
-    publish_released_preparation(state, run_epoch);
+    publish_released_preparation(state, runner);
     return execution_rc;
 }
 
@@ -950,8 +871,15 @@ int simpler_prepare_run(
     const auto prepare_scope = RAIIScopeGuard([&]() {
         preparing.restore(false);
     });
-    if (ctx == nullptr || runtime == nullptr || config == nullptr || descriptor == nullptr)
+    if (reinterpret_cast<uintptr_t>(runtime) % alignof(SimNativeRunContext) != 0) {
+        LOG_ERROR("simpler_prepare_run: runtime storage does not satisfy get_runtime_alignment()");
         return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    if (!reset_native_run_storage(runtime, sizeof(SimNativeRunContext))) {
+        LOG_ERROR("simpler_prepare_run: expected empty storage or a released preparation");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    if (ctx == nullptr || config == nullptr || descriptor == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     // Against the grant this context was given, not a compile-time width: a set
     // exists because this context was granted it, so a slot past the grant names
     // no resource here rather than one that happens to be laid out.
@@ -963,40 +891,22 @@ int simpler_prepare_run(
         );
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (reinterpret_cast<uintptr_t>(runtime) % alignof(SimNativeRunContext) != 0) {
-        LOG_ERROR("simpler_prepare_run: runtime storage does not satisfy get_runtime_alignment()");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
     WseHostRunner *runner = static_cast<WseHostRunner *>(ctx);
-    if (!runner->has_callable(callable_id)) {
-        LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    if (!runner->can_accept_run()) {
-        LOG_ERROR("simpler_prepare_run: runner is poisoned by an uncertain partial launch");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    uint64_t magic = 0;
-    std::memcpy(&magic, runtime, sizeof(magic));
-    if (magic == SimNativeRunContext::kMagic) {
-        LOG_ERROR("simpler_prepare_run: runtime already contains a prepared run; finalize it before reuse");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    if (magic != 0 && magic != kNativeRunPrepareReleasedMagic) {
-        LOG_ERROR("simpler_prepare_run: runtime storage was not zero-initialized before its first use");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-
-    // Placement construction starts with an empty tag even after a failed
-    // preparation whose release result has not been consumed by a raw caller.
-    if (magic == kNativeRunPrepareReleasedMagic) std::memset(runtime, 0, kNativeRunPrepareReleaseBytes);
-
     std::optional<HostDependencyCaptureScope> capture_scope;
     SimNativeRunContext *state = nullptr;
     const uint64_t trace_hid = static_cast<uint64_t>(callable_id);
     const uint64_t trace_inv = STRACE_ALLOC_INV();
     const long long trace_start_ns = STRACE_NOW_NS();
     try {
+        auto admission = runner->begin_submission(*descriptor);
+        if (!runner->has_callable(callable_id)) {
+            LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if (!runner->can_accept_run()) {
+            LOG_ERROR("simpler_prepare_run: runner is poisoned by an uncertain partial launch");
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
         capture_scope.emplace(config->enable_dep_gen != 0);
         const PipelineContract *contract = get_pipeline_contract();
         const RegionBanks banks = contract != nullptr ?
@@ -1015,7 +925,7 @@ int simpler_prepare_run(
 
         // Refuse before bind or diagnostic allocation, but only after this
         // attempt owns a validated carrier. Successful cleanup supplies the
-        // exact-epoch release proof the worker needs to keep its lane usable.
+        // release marker the worker needs to keep its lane usable.
         if (config->enable_dump_args != 0 && args_dump_capture_supported_impl() == 0) {
             LOG_ERROR(
                 "simpler_prepare_run: this runtime has no per-task argument capture, so the requested argument dump "
@@ -1039,9 +949,10 @@ int simpler_prepare_run(
 
         {
             STRACE("chip.run.bind");
+            const RuntimeEnv &env = runner->runtime_env();
             rc = runner->bind_callable_to_runtime(
-                *state->runtime, callable_id, &state->host_api, args, state->config.runtime_env.ring_task_window,
-                state->config.runtime_env.ring_heap, state->config.runtime_env.ring_dep_pool
+                *state->runtime, callable_id, &state->host_api, args, env.ring_task_window, env.ring_heap,
+                env.ring_dep_pool
             );
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
@@ -1058,7 +969,7 @@ int simpler_prepare_run(
             LOG_ERROR("simpler_prepare_run: publishing this run's image failed: %d (%s)", rc, state->trace_attrs);
             return cleanup_failed_prepare(state, rc);
         }
-        emit_host_dep_gen_graph(runner, state->config, state->descriptor.run_epoch, state->trace_attrs);
+        emit_host_dep_gen_graph(runner, state->config, state->trace_attrs);
         // This run's own input bytes, into the buffers its bind just named.
         {
             STRACE("chip.run.stage_inputs");
@@ -1071,22 +982,28 @@ int simpler_prepare_run(
         {
             STRACE("chip.run.prepare_execution");
             rc = runner->prepare_execution(
-                *state->runtime, state->config, state->descriptor.pipeline_slot, state->identity(),
+                *state->runtime, state->config, state->identity(), state->descriptor, std::move(admission),
                 &state->prepared_execution
             );
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
-        // The run's own identity, by value, from the descriptor it was prepared
-        // with: `prepare_execution` receives only a `NativeRunIdentity`, which
-        // carries no `run_id`, so an artifact could not otherwise name the
-        // submission that produced it.
-        state->prepared_execution->artifact_identity = state->artifact_identity();
         return 0;
     } catch (...) {
         if (state != nullptr) return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_INTERNAL);
-        publish_released_preparation(runtime, descriptor->run_epoch);
+        publish_released_preparation(runtime, ctx);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+int simpler_bind_peer_cancel(DeviceContextHandle ctx, RuntimeHandle runtime, const int32_t *request) {
+    auto *state = native_run_context(ctx, runtime, "simpler_bind_peer_cancel");
+    if (!state || !request || state->phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared ||
+        !state->prepared_execution)
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    auto &bound = state->prepared_execution->peer_cancel_request;
+    if (bound && bound != request) return PTO_RUNTIME_ERR_INVALID_STATE;
+    bound = request;
+    return 0;
 }
 
 int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
@@ -1176,6 +1093,8 @@ int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runt
             return 0;
         }
         if (state->active_execution == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const int cancel_rc = state->poll_peer_cancel();
+        if (cancel_rc != 0) return cancel_rc;
         if (!state->physical_complete) {
             const int rc = state->runner->poll_execution(*state->active_execution);
             if (rc == SIMPLER_NATIVE_RUN_POLL_NOT_READY) return 0;
@@ -1201,32 +1120,16 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
         if (attach_rc != 0) return attach_rc;
         if (state->active_execution == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         if (!state->physical_complete) {
-            const DrainOutcome drain = state->runner->drain_execution(*state->active_execution);
+            const DrainOutcome drain = state->drain_with_peer_cancel();
             if (state->completion_rc == 0) state->completion_rc = drain.combined();
             if (!drain.physical_complete) return drain.device_rc != 0 ? drain.device_rc : PTO_RUNTIME_ERR_INTERNAL;
-            // The backend consumes its active run during drain. Preserve that proof
-            // before allocating the host result owner, so retirement can retry.
+            // A retry after a diagnostic or binding failure must not drain the PE threads twice.
             state->physical_complete = true;
         }
-        try {
-            state->runner->retain_run_result(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
-        } catch (const std::bad_alloc &) {
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        // Fallible diagnostics precede staging ownership transfer.
-        // A retry keeps the returned physical proof and retained result, but
-        // must still own the original slot staging and execution claim.
         STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
         emit_native_run_runner_wall(state);
         emit_device_phase_markers(state->runner);
-        const bool pending_outputs =
-            state->runtime != nullptr && std::any_of(
-                                             state->runtime->tensor_leases().begin(),
-                                             state->runtime->tensor_leases().end(), [](const TensorLease &lease) {
-                                                 return lease.dev_ptr != nullptr && lease.host_ptr != nullptr &&
-                                                        lease.size != 0 && lease.needs_copy_back;
-                                             }
-                                         );
+        const bool pending_outputs = state->runtime != nullptr && state->runtime->has_pending_outputs();
         if (pending_outputs) {
             size_t bytes = 0;
             state->runner->get_retained_temp_buffer(
@@ -1257,10 +1160,7 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
     if (phase == NativeRunPhase::Prepared) return PTO_RUNTIME_ERR_INTERNAL;
     if (phase == NativeRunPhase::Complete) return state->completion_rc;
-    if (state->physical_complete) {
-        state->result_observed = true;
-        return state->completion_rc;
-    }
+    if (state->physical_complete) return state->completion_rc;
     // Bind the calling thread to this runner's simulated device before the
     // drain, so sim's lifecycle entry points carry the same contract as
     // onboard's. attach_current_thread() is idempotent for a thread already
@@ -1279,7 +1179,7 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     DrainOutcome drain{};
     try {
         if (state->active_execution != nullptr) {
-            drain = state->runner->drain_execution(*state->active_execution);
+            drain = state->drain_with_peer_cancel();
         }
     } catch (...) {
         drain = DrainOutcome{};
@@ -1289,7 +1189,6 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     // result: a device error first, and a diagnostics ownership failure still
     // reaching the caller behind it.
     if (state->completion_rc == 0) state->completion_rc = drain.combined();
-    state->result_observed = true;
     state->physical_complete = drain.physical_complete;
     if (state->physical_complete) state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
     emit_native_run_runner_wall(state);
@@ -1303,7 +1202,6 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
     const uint64_t trace_inv = state->trace_inv;
     const uint64_t trace_hid = state->trace_hid;
     const long long trace_start_ns = state->trace_start_ns;
-    const uint64_t run_epoch = state->descriptor.run_epoch;
     const bool no_submission = state->launch_not_started_proven;
 
     STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
@@ -1336,7 +1234,7 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         if (attach_rc == 0) {
             drain.device_rc = PTO_RUNTIME_ERR_INTERNAL;
             try {
-                drain = state->runner->drain_execution(*state->active_execution);
+                drain = state->drain_with_peer_cancel();
             } catch (...) {
                 drain = DrainOutcome{};
                 LOG_ERROR("simpler_finalize_run: drain_execution threw (%s)", state->trace_attrs);
@@ -1357,12 +1255,6 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         if (attach_rc == 0) {
             {
                 STRACE("chip.run.validate");
-                const DeviceRunTerminal terminal =
-                    state->runner->device_run_terminal(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
-                if (execution_rc != 0)
-                    state->host_api.set_observed_run_status(
-                        terminal.state == DeviceRunTerminalState::Failed ? terminal.code : 0
-                    );
                 validation_rc =
                     (deliver_outputs || execution_rc != 0) && (state->runtime != nullptr || execution_rc != 0) ?
                         copy_back_run_outputs_impl(
@@ -1393,11 +1285,10 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         state->runner_claimed = false;
     }
     if (state->retired_host_staging != nullptr) state->runner->free_tensor(state->retired_host_staging);
-    state->runner->release_run_result(state->descriptor.run_epoch);
     destroy_native_run_context(state);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns);
     if (validation_rc != 0) return validation_rc;
-    if (no_submission && !launched) publish_released_preparation(state, run_epoch);
+    if (no_submission && !launched) publish_released_preparation(state, ctx);
     return launched ? execution_rc : 0;
 } catch (...) {
     return PTO_RUNTIME_ERR_INTERNAL;
@@ -1441,6 +1332,10 @@ int supports_joined_native_launch_ctx(DeviceContextHandle) { return 0; }
 // Simulation orders nothing behind anything, so the diagnostic variant
 // answers the same refusal its non-diagnostic sibling does.
 int supports_joined_diagnostic_launch_ctx(DeviceContextHandle, RuntimeHandle, RuntimeHandle) { return 0; }
+
+int supports_execution_gate_ctx(DeviceContextHandle) { return 0; }
+int simpler_enqueue_run_held(DeviceContextHandle, RuntimeHandle, RuntimeHandle) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
+int simpler_release_execution_gate(DeviceContextHandle, RuntimeHandle, uint32_t) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 
 int simpler_launch_run_joined(DeviceContextHandle, RuntimeHandle, RuntimeHandle) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 
@@ -1629,16 +1524,16 @@ int simpler_kernel_mode_supported(DeviceContextHandle) { return 0; }
 int simpler_kernel_mode_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
     const uint8_t *aicore_binary, size_t aicore_size, const uint8_t *dispatcher_binary, size_t dispatcher_size,
-    const CallConfig *config, uint64_t context_generation
+    const RuntimeEnv *runtime_env, uint64_t context_generation
 ) {
     const int rc = validate_kernel_init_args(
         ctx, device_id, aicpu_binary, aicpu_size, aicore_binary, aicore_size, dispatcher_binary, dispatcher_size,
-        config, context_generation
+        runtime_env, context_generation
     );
     if (rc != 0) return rc;
     try {
         PipelineContract contract{};
-        const int contract_rc = build_kernel_pipeline_contract_impl(config, &contract);
+        const int contract_rc = build_kernel_pipeline_contract_impl(runtime_env, &contract);
         if (contract_rc != 0 && contract_rc != PTO_RUNTIME_ERR_UNSUPPORTED) return contract_rc;
         if (contract_rc == 0 &&
             (!is_valid_pipeline_contract(&contract, SIMPLER_MODE_KERNEL) || !has_serviceable_arena_topology(contract) ||

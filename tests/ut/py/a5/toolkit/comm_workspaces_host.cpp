@@ -89,6 +89,7 @@ int fail_host_register_call = 0;
 int fail_host_pointer_call = 0;
 bool throw_host_register = false;
 std::vector<void *> host_registration_addresses;
+std::vector<uint32_t> host_registered_tags;
 std::unordered_map<void *, int> registered_hosts;
 enum class PeerFailure { NONE, IMPORT, RESERVE, MAP };
 PeerFailure peer_failure = PeerFailure::NONE;
@@ -123,6 +124,7 @@ extern "C" aclError aclrtHostRegisterV2(void *host, uint64_t bytes, uint32_t fla
     assert(flags == ACL_HOST_REG_MAPPED);
     ++host_register_calls;
     host_registration_addresses.push_back(host);
+    host_registered_tags.push_back(static_cast<const uint32_t *>(host)[0]);
     if (host_register_calls == fail_host_register_call && throw_host_register)
         throw std::runtime_error("injected Host registration failure");
     if (fail_host_register || host_register_calls == fail_host_register_call) return ACL_ERROR_FAILURE;
@@ -151,11 +153,9 @@ extern "C" aclError aclrtHostMemMapCapabilities(uint32_t, aclrtHacType engine, a
     *capability = unsupported_host_udma ? ACL_RT_HOST_MEM_MAP_NOT_SUPPORTED : ACL_RT_HOST_MEM_MAP_SUPPORTED;
     return ACL_SUCCESS;
 }
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
 // The fixture supplies its RoCE IP via PTO_ROCE_LOCAL_IP. Model an absent
 // virtual topology without loading the host management driver.
 extern "C" int GetRoceIpFromXml(int, char *, size_t) { return -1; }
-#endif
 
 extern "C" aclError aclrtGetDevice(int32_t *id) {
     *id = 0;
@@ -314,6 +314,9 @@ static void assert_urma_workspace_allocation(const CommContext &ctx) {
     assert(workspace.addr != ctx.windowsIn[ctx.rankId]);
     const auto capacity = mappings.at(reinterpret_cast<void *>(workspace.addr));
     assert(capacity == workspace.size);
+    const auto *info = reinterpret_cast<const pto::comm::urma::UrmaInfo *>(workspace.addr);
+    const auto *cq = reinterpret_cast<const pto::comm::urma::UrmaCqCtx *>(info->scqPtr);
+    assert(cq->cqConsumer == pto::comm::urma::UrmaCqConsumer::ExternalPoller);
 }
 
 // A failed initializer keeps admission closed until its owner is aborted.
@@ -372,6 +375,11 @@ static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
             marker << "1";
             assert(marker.good());
         }
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(id, "release_vote_0"), 1), "R"
+            )
+        );
         uint64_t base = 0;
         size_t size = 0;
         const int rc = comm_alloc_domain_windows(h, id, ranks, 2, 0, 4096, mask, &ctx, &base, &size);
@@ -422,9 +430,20 @@ static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
         assert(imported_handles.size() == held_imports && peer_mappings.size() == held_peers);
     }
     assert(comm_release_domain_windows(h, held_id, 2, 0) == 0);
-    assert(mappings.size() == 1 && mappings.count(h->sdma_workspace.addr) == 1);
+    assert(mappings.size() == 1 && mappings.count(reinterpret_cast<void *>(h->sdma_workspace.addr)) == 1);
     assert(physical_handles == 0 && imported_handles.empty() && peer_mappings.empty());
     h->nranks = old_nranks;
+}
+
+static void *provision_worker_sdma(CommHandle h) {
+    void *owner = nullptr;
+    uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
+    assert(dma_workspace_provision(dma_workspace_supported_mask(), addresses, DMA_WORKSPACE_KIND_COUNT, &owner) == 0);
+    assert(owner && addresses[DMA_WORKSPACE_SDMA]);
+    comm_bind_sdma_workspace(h, owner);
+    assert(h->sdma_workspace.addr == addresses[DMA_WORKSPACE_SDMA]);
+    assert(h->sdma_workspace.size == pto::comm::sdma::kSdmaWorkspaceBytes);
+    return owner;
 }
 
 static void test_cleanup_failure(const std::string &scenario) {
@@ -444,10 +463,22 @@ static void test_cleanup_failure(const std::string &scenario) {
     const uint32_t ranks[] = {0};
     uint64_t ctx = 0, base = 0;
     size_t size = 0;
+    void *sdma_owner = engine == 0 ? provision_worker_sdma(h) : nullptr;
     assert(comm_alloc_domain_windows(h, 1, ranks, 1, 0, 4096, 1U << engine, &ctx, &base, &size) == 0);
     void *workspace = reinterpret_cast<void *>(reinterpret_cast<CommContext *>(ctx)->workspaces[engine].addr);
     assert(workspace != nullptr && mappings.count(workspace) == 1);
-    const bool destroy = scenario == "sdma_destroy" || scenario == "urma_destroy" || scenario == "destroy_exception";
+    if (scenario == "sdma_destroy") {
+        assert(comm_release_domain_windows(h, 1, 1, 0) == 0);
+        assert(comm_destroy(h) == 0 && live[0] == 1);
+        fail_free_once = workspace;
+        assert(dma_workspace_release(sdma_owner) == COMM_RECLAMATION_UNCONFIRMED);
+        assert(fail_free_once == nullptr && live[0] == 0 && mappings.count(workspace) == 1);
+        assert(dma_workspace_release(sdma_owner) == COMM_RECLAMATION_UNCONFIRMED);
+        assert(mappings.count(workspace) == 1);
+        std::filesystem::remove_all(folder);
+        return;
+    }
+    const bool destroy = scenario == "urma_destroy" || scenario == "destroy_exception";
     if (engine == 0) assert(comm_release_domain_windows(h, 1, 1, 0) == 0);
     const bool exception = scenario == "destroy_exception";
     throw_hccl_destroy = exception;
@@ -460,14 +491,11 @@ static void test_cleanup_failure(const std::string &scenario) {
         assert(mappings.size() == held_mappings && live[0] == 1);
     } else {
         assert(live[engine] == 0);
-        if (engine == 0) assert(h->sdma_workspace_addr == workspace);
-        else {
+        {
             const auto &alloc = *h->domain_allocations.at(1);
             assert(alloc.cleanup_failed);
             if (engine == 1) assert(alloc.urma_workspace_addr == workspace);
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
             else assert(alloc.rdma_workspace_addr == workspace);
-#endif
         }
     }
     const auto retained_mappings = mappings.size();
@@ -492,6 +520,21 @@ static void test_init_rollback_failure(const std::string &scenario) {
                                                                     2;
     if (scenario.find("throw") != std::string::npos) throw_engine = engine;
     else fail_engine = engine;
+    if (engine == 0) {
+        uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
+        void *owner = nullptr;
+        assert(
+            dma_workspace_provision(dma_workspace_supported_mask(), addresses, DMA_WORKSPACE_KIND_COUNT, &owner) ==
+            COMM_RECLAMATION_UNCONFIRMED
+        );
+        assert(!addresses[DMA_WORKSPACE_SDMA] && owner && live[0] == 1);
+        comm_bind_sdma_workspace(h, owner);
+        assert(!h->sdma_workspace.addr && !h->sdma_workspace.size);
+        assert(dma_workspace_release(owner) == COMM_RECLAMATION_UNCONFIRMED);
+        assert(comm_destroy(h) == 0 && mappings.count(last_workspace[0]) == 1 && live[0] == 1);
+        std::filesystem::remove_all(folder);
+        return;
+    }
     fail_rollback_free = true;
     const uint32_t ranks[] = {0};
     uint64_t ctx = 0, base = 0;
@@ -501,20 +544,16 @@ static void test_init_rollback_failure(const std::string &scenario) {
         COMM_INITIALIZATION_ABORT_REQUIRED
     );
     assert(ctx == 0 && base == 0 && size == 0);
-    // URMA and RDMA retain the manager with the domain until the coordinated
-    // abort; SDMA destroys it during its own rollback.
-    assert(live[engine] == (engine == 0 ? 0 : 1));
+    // URMA and RDMA retain the manager with the domain until the coordinated abort.
+    assert(live[engine] == 1);
     assert(comm_abort_domain_windows(h, 1, 1, 0) == COMM_RECLAMATION_UNCONFIRMED);
     assert(h->cleanup_failed && rollback_free_attempts == 1);
     void *workspace = last_workspace[engine];
     assert(workspace != nullptr && mappings.count(workspace) == 1 && live[engine] == 0);
-    if (engine == 0) assert(h->sdma_workspace_addr == workspace);
-    else {
+    {
         const auto &allocation = *h->domain_allocations.at(1);
         if (engine == 1) assert(allocation.urma_workspace_addr == workspace);
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
         else assert(allocation.rdma_workspace_addr == workspace);
-#endif
     }
     assert(comm_abort_domain_windows(h, 1, 1, 0) == COMM_RECLAMATION_UNCONFIRMED);
     assert(comm_destroy(h) == COMM_RECLAMATION_UNCONFIRMED);
@@ -538,7 +577,6 @@ static void test_init_partial_failure(const std::string &scenario) {
     size_t size = 0;
 
     if (scenario == "init_rdma_dbcos_fail") {
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
         // Init succeeds; the dbCos device-to-host read fails.
         fail_dbcos_read = true;
         fail_rollback_free = true;
@@ -554,9 +592,6 @@ static void test_init_partial_failure(const std::string &scenario) {
         assert(comm_abort_domain_windows(h, 1, 1, 0) == COMM_RECLAMATION_UNCONFIRMED);
         assert(live[2] == 0 && rollback_free_attempts == 1);
         assert(mappings.count(allocation.rdma_workspace_addr) == 1);
-#else
-        assert(false);
-#endif
     } else {
         assert(scenario == "init_urma_alloc_fail");
         // Device allocation succeeds; the host manager allocation fails.
@@ -678,6 +713,12 @@ static void test_host_domain(const std::string &scenario) {
         assert(subcomm_creates == 1 && ctx != 0 && base != 0);
         const auto release = domain_barrier_tag(2, "release");
         assert(file_marker_handshake::publish_marker(barrier_marker_path(h->rootinfo_path, h->run_token, release, 0)));
+        const auto release_vote = domain_barrier_tag(2, "release_vote_0");
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, release_vote, 0), "R"
+            )
+        );
         assert(comm_release_domain_windows(peer.get(), 2, 2, 1) == 0);
         assert(peer->domain_allocations.empty() && mappings.empty() && registered_hosts.empty());
         std::filesystem::remove_all(folder);
@@ -690,6 +731,11 @@ static void test_host_domain(const std::string &scenario) {
             std::ofstream marker(barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(0, phase), 1));
             marker << "1";
         }
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(0, "release_vote_0"), 1), "R"
+            )
+        );
         assert(comm_alloc_domain_windows(h.get(), 0, ranks, 2, 0, 4096, 2, &device_context, &base, &size) == 0);
         base = size = 0;
         assert(live[1] == 1);
@@ -782,6 +828,21 @@ static void test_host_domain(const std::string &scenario) {
     assert(rc == 0 && ctx != 0 && base != 0 && size >= 64);
     assert(physical_handles == (device_context != 0 ? 1 : 0));
     assert(peer_import_calls == 0);
+    const auto &timings = h->domain_allocations.at(1)->host_alloc_timings;
+    assert(timings.local_prep_ms >= 0.0 && timings.local_reg_ms >= 0.0 && timings.upload_ms >= 0.0);
+    if (rank_count == 1) {
+        // Single-rank Host domains skip peer import and barrier; upload_context must not bleed into peer timings.
+        assert(timings.peer_wait_ms == 0.0 && timings.peer_reg_ms == 0.0 && timings.peer_import_ms == 0.0);
+        assert(timings.barrier_ms == 0.0 && timings.urma_init_ms == 0.0);
+        assert(timings.total_ms + 1e-6 >= timings.local_ms() + timings.upload_ms);
+    } else if (mask != 0) {
+        assert(timings.peer_wait_ms == 0.0 && timings.peer_reg_ms == 0.0 && timings.peer_import_ms == 0.0);
+        assert(timings.barrier_ms >= 0.0 && timings.urma_init_ms >= 0.0);
+        assert(
+            timings.total_ms + 1e-6 >=
+            timings.local_ms() + timings.barrier_ms + timings.urma_init_ms + timings.upload_ms
+        );
+    }
     const auto *context = reinterpret_cast<const CommContext *>(ctx);
     assert(context->windowsIn[0] == base && context->windowsOut[0] == base);
     if (mask != 0) {
@@ -813,6 +874,11 @@ static void test_host_domain(const std::string &scenario) {
         std::ofstream marker(barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, phase), 1));
         marker << "1";
     }
+    assert(
+        file_marker_handshake::publish_marker(
+            barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, "release_vote_0"), 1), "R"
+        )
+    );
     if (fail_host_unregister) {
         assert(file_marker_handshake::publish_failure(file_marker_handshake::failure_path(h->rootinfo_path, 1)));
         if (destroy) {
@@ -821,6 +887,11 @@ static void test_host_domain(const std::string &scenario) {
                     file_marker_handshake::publish_marker(barrier_marker_path(h->rootinfo_path, h->run_token, tag, 1))
                 );
             }
+            assert(
+                file_marker_handshake::publish_marker(
+                    barrier_marker_path(h->rootinfo_path, h->run_token, "destroy_vote_0", 1), "R"
+                )
+            );
         }
         const int cleanup_rc = destroy ? comm_destroy(h.get()) :
                                abort   ? comm_abort_domain_windows(h.get(), 1, 2, 0) :
@@ -904,6 +975,11 @@ static void test_host_mte_domain(const std::string &scenario) {
                     barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(id, phase), 1)
                 )
             );
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(id, "release_vote_0"), 1), "R"
+            )
+        );
     };
     auto allocate = [&](uint64_t id, uint64_t &context) {
         prepare_peer(id);
@@ -990,6 +1066,176 @@ static void test_host_mte_domain(const std::string &scenario) {
     std::filesystem::remove_all(folder);
 }
 
+static void test_host_mte_ring_domain(const std::string &scenario) {
+    using namespace workspace_fixture;
+    const char *tmp_dir = std::getenv("TMPDIR");
+    std::string tmpl =
+        std::string(tmp_dir != nullptr && tmp_dir[0] != '\0' ? tmp_dir : "/tmp") + "/simpler-host-mte-ring-XXXXXX";
+    std::vector<char> folder_buf(tmpl.begin(), tmpl.end());
+    folder_buf.push_back('\0');
+    assert(mkdtemp(folder_buf.data()) != nullptr);
+    const std::string folder(folder_buf.data());
+
+    // 4-rank reordered subset with non-zero domain_rank = 2 (base rank = ranks[2] = 3).
+    // Expected ring-staggered peer order: (2+1)%4=3, (2+2)%4=0, (2+3)%4=1 (distinct from 0, 1, 3).
+    auto h = std::make_unique<CommHandle_>();
+    h->rank = 3;
+    h->nranks = 5;
+    h->rootinfo_path = folder + "/root";
+    h->run_token = 11;
+    h->hccl_comm = reinterpret_cast<HcclComm>(1);
+    const uint32_t ranks[4] = {4, 1, 3, 0};
+    constexpr uint32_t kDomainRank = 2;
+    constexpr size_t kRankCount = 4;
+    constexpr uint32_t kPeerTagBase = 0x50454552U;
+    const size_t size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const std::string prefix = "mte_ring_" + std::to_string(getpid());
+    unsupported_host_udma = true;
+    h->host_nohugepage_min_bytes_for_test = size;
+
+    struct AdviseRecord {
+        uint32_t tag;
+        size_t len;
+        int advice;
+    };
+    std::vector<AdviseRecord> advise_records;
+    const bool fail_nohugepage = scenario == "host_mte_ring_nohugepage_fail";
+    if (fail_nohugepage) {
+        h->host_madvise_for_test = [&](void *addr, size_t len, int advice) {
+            advise_records.push_back({static_cast<const uint32_t *>(addr)[0], len, advice});
+            errno = EINVAL;
+            return -1;
+        };
+    }
+
+    struct PeerBacking {
+        uint32_t domain_rank;
+        std::string name;
+        void *cpu;
+    };
+    std::vector<PeerBacking> peers;
+    std::unordered_map<uint32_t, void *> peer_cpu;
+    for (uint32_t peer = 0; peer < kRankCount; ++peer) {
+        if (peer == kDomainRank) continue;
+        const auto name = prefix + "_peer_" + std::to_string(peer);
+        const int fd = shm_open(("/" + name).c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        assert(fd >= 0 && ftruncate(fd, static_cast<off_t>(size)) == 0);
+        void *cpu = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        assert(cpu != MAP_FAILED);
+        auto *words = static_cast<uint32_t *>(cpu);
+        words[0] = kPeerTagBase + peer;
+        words[32] = 0x1000U + peer;
+        peers.push_back({peer, name, cpu});
+        peer_cpu.emplace(peer, cpu);
+
+        const auto announce =
+            barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, "host_window"), peer);
+        const auto payload = std::to_string(ranks[peer]) + " " + std::to_string(size) + " " + name;
+        assert(file_marker_handshake::publish_marker(announce, payload.c_str()));
+        for (const auto *phase : {"host_mapped", "release", "release_consumed"}) {
+            assert(
+                file_marker_handshake::publish_marker(
+                    barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, phase), peer)
+                )
+            );
+        }
+        assert(
+            file_marker_handshake::publish_marker(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, "release_vote_0"), peer), "R"
+            )
+        );
+    }
+
+    const bool mid_fail = scenario == "host_mte_ring_midfail";
+    // Call 1: local, call 2: peer 3 (step 1), call 3: peer 0 (step 2 -> injected failure), peer 1 skipped.
+    fail_host_register_call = mid_fail ? 3 : 0;
+    const auto local_name = prefix + "_local";
+    uint64_t context = 0;
+    uint64_t base = 0;
+    size_t actual_size = 0;
+    const int rc = comm_alloc_host_domain_windows(
+        h.get(), 1, ranks, kRankCount, kDomainRank, 256, 0, local_name.c_str(), &context, &base, &actual_size
+    );
+    assert(started[0] == 0 && started[1] == 0 && started[2] == 0 && subcomm_creates == 0);
+
+    if (mid_fail) {
+        assert(rc == COMM_INITIALIZATION_ABORT_REQUIRED);
+        assert(context == 0 && base == 0 && actual_size == 0);
+        const std::vector<uint32_t> expected_partial = {0U, kPeerTagBase + 3, kPeerTagBase + 0};
+        assert(host_registered_tags == expected_partial);
+        assert(registered_hosts.size() == 2);
+        assert(h->domain_allocations.count(1) == 1);
+        assert(
+            std::filesystem::exists(
+                barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(1, "host_failed"), 0)
+            )
+        );
+        assert(comm_abort_domain_windows(h.get(), 1, kRankCount, kDomainRank) == 0);
+        assert(registered_hosts.empty() && mappings.empty() && h->domain_allocations.empty());
+        assert(shm_open(("/" + local_name).c_str(), O_RDWR, 0) < 0 && errno == ENOENT);
+    } else {
+        assert(rc == 0 && context != 0 && base != 0 && actual_size == size);
+        const std::vector<uint32_t> expected_order = {0U, kPeerTagBase + 3, kPeerTagBase + 0, kPeerTagBase + 1};
+        assert(host_registered_tags == expected_order);
+        assert(registered_hosts.size() == kRankCount);
+#if defined(MADV_NOHUGEPAGE)
+        if (fail_nohugepage) {
+            assert(advise_records.size() == kRankCount);
+            for (size_t i = 0; i < kRankCount; ++i) {
+                assert(advise_records[i].tag == expected_order[i]);
+                assert(advise_records[i].len == size);
+                assert(advise_records[i].advice == MADV_NOHUGEPAGE);
+            }
+        }
+#endif
+        assert_domain_allocation_views(h.get(), 1, context, base, actual_size);
+        const auto &ctx = *reinterpret_cast<const CommContext *>(context);
+        assert(ctx.rankId == kDomainRank && ctx.rankNum == kRankCount && ctx.winSize == size);
+        assert(ctx.windowsIn[kDomainRank] == base && ctx.windowsOut[kDomainRank] == base);
+        std::unordered_set<uint64_t> unique_windows{ctx.windowsIn[kDomainRank]};
+        for (uint32_t peer = 0; peer < kRankCount; ++peer) {
+            if (peer == kDomainRank) continue;
+            assert(ctx.windowsIn[peer] != 0 && ctx.windowsOut[peer] == 0);
+            assert(unique_windows.insert(ctx.windowsIn[peer]).second);
+            auto *mapped = reinterpret_cast<const uint32_t *>(ctx.windowsIn[peer]);
+            assert(registered_hosts.count(reinterpret_cast<void *>(ctx.windowsIn[peer])) == 1);
+            assert(reinterpret_cast<void *>(ctx.windowsIn[peer]) != peer_cpu.at(peer));
+            assert(mapped[0] == kPeerTagBase + peer);
+            assert(mapped[32] == 0x1000U + peer);
+            static_cast<uint32_t *>(peer_cpu.at(peer))[33] = 0x2000U + peer;
+            assert(mapped[33] == 0x2000U + peer);
+        }
+        const auto &timings = h->domain_allocations.at(1)->host_alloc_timings;
+        assert(timings.urma_init_ms == 0.0);
+        assert(timings.local_prep_ms >= 0.0 && timings.local_reg_ms >= 0.0);
+        assert(timings.peer_wait_ms >= 0.0 && timings.peer_reg_ms >= 0.0);
+        assert(timings.peer_import_ms + 1e-6 >= timings.peer_wait_ms + timings.peer_reg_ms);
+        assert(timings.barrier_ms >= 0.0 && timings.upload_ms >= 0.0);
+        assert(
+            timings.total_ms + 1e-6 >=
+            timings.local_ms() + timings.peer_import_ms + timings.barrier_ms + timings.upload_ms
+        );
+
+        assert(comm_release_domain_windows(h.get(), 1, kRankCount, kDomainRank) == 0);
+        assert(registered_hosts.empty() && mappings.empty() && h->domain_allocations.empty());
+        assert(shm_open(("/" + local_name).c_str(), O_RDWR, 0) < 0 && errno == ENOENT);
+    }
+
+    for (void *address : host_registration_addresses) {
+        unsigned char residency = 0;
+        assert(mincore(address, size, &residency) < 0 && errno == ENOMEM);
+    }
+    for (const auto &peer : peers) {
+        const int fd = shm_open(("/" + peer.name).c_str(), O_RDWR, 0);
+        assert(fd >= 0);
+        close(fd);
+        assert(static_cast<const uint32_t *>(peer.cpu)[0] == kPeerTagBase + peer.domain_rank);
+        assert(munmap(peer.cpu, size) == 0 && shm_unlink(("/" + peer.name).c_str()) == 0);
+    }
+    std::filesystem::remove_all(folder);
+}
+
 static void test_basic_window() {
     char folder[] = "/tmp/simpler-basic-window-XXXXXX";
     assert(mkdtemp(folder));
@@ -1062,10 +1308,8 @@ static void test_barrier_completion(const std::string &scenario) {
 }
 
 int main(int argc, char **argv) {
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     setenv("PTO_ROCE_ROOTINFO", "/dev/null", 1);
     assert(dlsym(RTLD_DEFAULT, "GetRoceIpFromXml") == reinterpret_cast<void *>(&GetRoceIpFromXml));
-#endif
 #ifdef SIMPLER_TEST_CCU_BACKEND
     assert(argc == 3);
     if (std::string(argv[2]).find("retry_") == 0) {
@@ -1082,6 +1326,10 @@ int main(int argc, char **argv) {
     if (argc == 2) {
         if (std::string(argv[1]).find("barrier_") == 0) {
             test_barrier_completion(argv[1]);
+            return 0;
+        }
+        if (std::string(argv[1]).find("host_mte_ring") == 0) {
+            test_host_mte_ring_domain(argv[1]);
             return 0;
         }
         if (std::string(argv[1]).find("host_mte") == 0) {
@@ -1133,6 +1381,12 @@ int main(int argc, char **argv) {
                 marker << "1";
                 assert(marker.good());
             }
+            assert(
+                file_marker_handshake::publish_marker(
+                    barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(id, "release_vote_0"), 1),
+                    "R"
+                )
+            );
         }
         uint64_t base = 0;
         size_t size = 0;
@@ -1297,7 +1551,10 @@ int main(int argc, char **argv) {
         fail_context_upload = false;
         release(second);
     }
-    if ((compiled_comm_workspaces() & 4) != 0) {
+    assert(allocate(1, first, first_ctx) == COMM_DOMAIN_WORKSPACE_UNSUPPORTED);
+    void *sdma_owner = provision_worker_sdma(h);
+    const int sdma_starts = started[0];
+    {
         uint64_t second = 0, second_ctx = 0;
         assert(allocate(4, first, first_ctx) == 0);
         assert(allocate(1, second, second_ctx) == 0);
@@ -1334,8 +1591,15 @@ int main(int argc, char **argv) {
         release(first);
     }
     assert(allocate(1, first, first_ctx) == 0);
+    uint64_t other = 0, other_ctx = 0;
+    assert(allocate(1, other, other_ctx) == 0);
+    for (const auto ctx : {first_ctx, other_ctx}) {
+        const auto &view = comm_workspace<CommWorkspaceKind::SDMA>(*reinterpret_cast<const CommContext *>(ctx));
+        assert(view.addr == h->sdma_workspace.addr && view.size == h->sdma_workspace.size);
+    }
     release(first);
-    const int sdma_starts = started[0];
+    assert(live[0] == 1 && started[0] == sdma_starts);
+    release(other);
     assert(allocate(0, first, first_ctx) == 0);
     assert(started[0] == sdma_starts);
     auto *sync_ctx = reinterpret_cast<CommContext *>(first_ctx);
@@ -1347,7 +1611,7 @@ int main(int argc, char **argv) {
     release(first);
     assert(allocate(7, first, first_ctx) != 0);
     assert(allocate(16, first, first_ctx) != 0);
-    assert(mappings.size() == 1 && mappings.count(h->sdma_workspace.addr) == 1);
+    assert(mappings.size() == 1 && mappings.count(reinterpret_cast<void *>(h->sdma_workspace.addr)) == 1);
     assert(physical_handles == 0);
     test_peer_import_rollback(h, next_id);
     // Finalization must also reclaim domains whose caller skipped explicit release.
@@ -1356,7 +1620,7 @@ int main(int argc, char **argv) {
         uint64_t held = 0, held_ctx = 0;
         assert(allocate(2, held, held_ctx) == 0);
     }
-    if ((compiled_comm_workspaces() & 4) != 0) {
+    {
         uint64_t held = 0, held_ctx = 0;
         assert(allocate(4, held, held_ctx) == 0);
     }
@@ -1367,37 +1631,38 @@ int main(int argc, char **argv) {
             )
         );
     }
+    assert(
+        file_marker_handshake::publish_marker(
+            file_marker_handshake::marker_path(h->rootinfo_path, h->run_token, "destroy_vote_0", 1), "R"
+        )
+    );
     assert(comm_destroy(h) == 0);
-    assert(live[0] == 0 && live[1] == 0 && live[2] == 0);
-    assert(mappings.empty() && physical_handles == 0);
+    assert(live[0] == 1 && live[1] == 0 && live[2] == 0);
+    assert(started[0] == sdma_starts);
+    // Replacing the communicator on the same Worker must reuse its allocation.
     h = new CommHandle_{};
     h->rank = 0;
     h->nranks = 1;
     h->rootinfo_path = std::string(folder) + "/second";
     h->hccl_comm = reinterpret_cast<HcclComm>(1);
-    zero_size_engine = 0;
-    const int starts = started[0];
-    assert(allocate(1, first, first_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
-    assert(comm_abort_domain_windows(h, first, 1, 0) == 0);
-    assert(started[0] == starts && h->sdma_workspace.impl == nullptr && mappings.empty() && physical_handles == 0);
-    zero_size_engine = -1;
-    throw_engine = 0;
-    assert(allocate(1, first, first_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
-    assert(comm_abort_domain_windows(h, first, 1, 0) == 0);
-    assert(h->sdma_workspace.impl == nullptr && mappings.empty() && physical_handles == 0 && live[0] == 0);
-    throw_engine = -1;
-    fail_engine = 0;
-    assert(allocate(1, first, first_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
-    assert(comm_abort_domain_windows(h, first, 1, 0) == 0);
-    assert(h->sdma_workspace.impl == nullptr && mappings.empty() && physical_handles == 0);
-    assert(allocate(0, first, first_ctx) == 0);
-    assert(!comm_workspace<CommWorkspaceKind::SDMA>(*reinterpret_cast<CommContext *>(first_ctx)).addr);
-    release(first);
-    fail_engine = -1;
+    comm_bind_sdma_workspace(h, sdma_owner);
     assert(allocate(1, first, first_ctx) == 0);
+    assert(
+        comm_workspace<CommWorkspaceKind::SDMA>(*reinterpret_cast<CommContext *>(first_ctx)).addr ==
+        reinterpret_cast<uint64_t>(last_workspace[0])
+    );
     release(first);
-    assert(comm_destroy(h) == 0);
+    assert(comm_destroy(h) == 0 && live[0] == 1 && started[0] == sdma_starts);
+    assert(dma_workspace_release(sdma_owner) == 0);
     assert(live[0] == 0 && mappings.empty() && physical_handles == 0);
+    zero_size_engine = 0;
+    uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
+    void *failed_owner = nullptr;
+    assert(
+        dma_workspace_provision(dma_workspace_supported_mask(), addresses, DMA_WORKSPACE_KIND_COUNT, &failed_owner) != 0
+    );
+    assert(!failed_owner && !addresses[DMA_WORKSPACE_SDMA] && started[0] == sdma_starts);
+    zero_size_engine = -1;
     // Every local and imported window relies on MapMem's owner grant; an
     // explicit access grant fails this fixture.
     assert(explicit_access_calls == 0);

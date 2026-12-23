@@ -107,21 +107,22 @@ layer to go looking in, which is what these columns are for.
 | 102 | ASYNC_WAIT_OVERFLOW | kernel (async) |
 | 103 | ASYNC_REGISTRATION_FAILED | runtime-internal |
 | 104 | READY_QUEUE_OVERFLOW | host bind / runtime-internal / config |
-| 105 | KERNEL_INVALID_OUTPUT | kernel output validation (A2/A3 T&R) |
-| 106 | KERNEL_INDEX_OUT_OF_RANGE | kernel index validation / input data (A2/A3 T&R) |
-| 107 | KERNEL_NON_FINITE_VALUE | kernel numerical validation / input data (A2/A3 T&R) |
+| 105 | KERNEL_INVALID_OUTPUT | kernel output validation (A2/A3 TMR, A5 HBG) |
+| 106 | KERNEL_INDEX_OUT_OF_RANGE | kernel index validation / input data (A2/A3 TMR, A5 HBG) |
+| 107 | KERNEL_NON_FINITE_VALUE | kernel numerical validation / input data (A2/A3 TMR, A5 HBG) |
 
-Codes 105–107 come from explicit checks in ordinary AIC/AIV kernels. The
-`Kernel failure:` line carries the task/function/block/core identity from the scheduler;
-start with that diagnostic and the reporting kernel.
-See [kernel validation reporting](../aicore-kernel-programming.md#reporting-invalid-kernel-data-a2a3-tmr)
+Codes 105–107 come from explicit checks in AIC/AIV kernels.
+Start with the task, function and block in the `Kernel validation:` diagnostic.
+If the kernel supplied argument details, check the reported value against
+the half-open range. An A2/A3 TMR device log also reports the failing core.
+See [kernel validation reporting](../aicore-kernel-programming.md#reporting-invalid-kernel-data)
 for the API and supported exit contract.
 
 ### READY_QUEUE_OVERFLOW origins
 
 Code 104 can be reported before or after device execution starts:
 
-- **Host bind:** one ready queue has more than 32768 reachable tasks. This is
+- **Host bind:** one ready queue has more than 131072 reachable tasks. This is
   the supported single-queue population ceiling; larger graphs are rejected
   during bind and never reach the device. Split the graph or reduce the number
   of tasks routed to that queue.

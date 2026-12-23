@@ -55,7 +55,7 @@ def compile_error_case(platform):
 @pytest.mark.manual
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime("host_build_graph")
-@pytest.mark.sdma(worker_workspace=False)
+@pytest.mark.sdma
 @pytest.mark.parametrize(
     "ranks",
     [pytest.param(2, marks=pytest.mark.device_count(2)), pytest.param(4, marks=pytest.mark.device_count(4))],
@@ -113,7 +113,9 @@ def test_sdma_error_keeps_domain_unreclaimed(st_platform, st_device_ids, ranks, 
                     args.add_scalar(int(inject))
                     orch.submit_next_level(handle, args, config, worker=rank)
 
-            return worker.submit(orchestrate, config=CallConfig())
+            chip_config = CallConfig()
+            chip_config.outer_calendar_hash = 0
+            return worker.submit(orchestrate, config=chip_config)
 
         submit(False).wait(timeout=30)
         domain = domains[0]

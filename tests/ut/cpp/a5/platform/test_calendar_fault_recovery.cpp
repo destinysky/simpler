@@ -10,13 +10,15 @@
  */
 
 #include "calendar_fault_recovery.h"
-#include "host/run_progress_slots.h"
+#include "host/run_progress.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <future>
+#include <thread>
 
 namespace {
 using Outcome = CalendarFaultRecovery::Outcome;
@@ -27,8 +29,23 @@ CalendarFaultRecovery::Run watched(DeviceFaultMonitor &monitor, DeviceFaultNotic
     DeviceTaskFaultWatch watch;
     watch.start(monitor);
     watch.bind(notice);
-    return {identity, nullptr, watch};
+    return {identity, nullptr, nullptr, watch};
 }
+
+struct BlockingReadback {
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::atomic<bool> complete{false};
+    NativeRunIdentity observed{};
+
+    Outcome operator()(const CalendarFaultRecovery::Run &run, int) {
+        entered.set_value();
+        release.get_future().wait();
+        observed = run.identity;
+        complete = true;
+        return Outcome::Retired;
+    }
+};
 }  // namespace
 
 TEST(CalendarFaultRecoveryTest, ObservingRetiredPredecessorDoesNotPreventSuccessorAbort) {
@@ -38,23 +55,20 @@ TEST(CalendarFaultRecoveryTest, ObservingRetiredPredecessorDoesNotPreventSuccess
     auto aborted = stream_aborted.get_future();
     std::mutex lane;
     CalendarFaultRecovery recovery;
-    const NativeRunIdentity first{1, 1, 1, 0};
-    const NativeRunIdentity second{2, 1, 2, 1};
-    RunProgressSlots progress;
-    progress.commit(RunProgressSlots::build(2));
-    progress.claim(first);
-    progress.claim(second);
-    ASSERT_TRUE(progress.publish(first, RunProgressState::DeviceComplete));
-    ASSERT_TRUE(progress.publish(second, RunProgressState::Submitted));
+    const NativeRunIdentity first{1, 1, 0};
+    const NativeRunIdentity second{1, 2, 1};
+    RunProgress predecessor, successor;
+    predecessor.publish(RunProgressState::DeviceComplete);
+    successor.publish(RunProgressState::Submitted);
     auto recover = [&](const CalendarFaultRecovery::Run &run, int failure) {
-        EXPECT_EQ(run.identity.run_epoch, 2u);
+        EXPECT_EQ(run.identity, second);
         EXPECT_EQ(failure, kSecond.error_code);
         stream_aborted.set_value();
         return Outcome::Aborted;
     };
-    recovery.arm(watched(monitor, kFirst, first), monitor, recover);
-    recovery.arm(watched(monitor, kSecond, second), monitor, recover);
-    ASSERT_TRUE(recovery.retire(1, false));
+    const auto first_watch = recovery.arm(watched(monitor, kFirst, first), monitor, recover);
+    const auto second_watch = recovery.arm(watched(monitor, kSecond, second), monitor, recover);
+    ASSERT_TRUE(recovery.retire(first_watch, false));
     constexpr int predecessor_sdk_rc = 507046;
     auto result = std::async(std::launch::async, [&] {
         std::lock_guard<std::mutex> lock(lane);
@@ -62,8 +76,8 @@ TEST(CalendarFaultRecoveryTest, ObservingRetiredPredecessorDoesNotPreventSuccess
         aborted.wait();
         // Observation still has A's own query proof while SDK status can
         // refer to B on their shared streams.
-        EXPECT_EQ(progress.state_of(first), RunProgressState::DeviceComplete);
-        EXPECT_EQ(progress.state_of(second), RunProgressState::Submitted);
+        EXPECT_EQ(predecessor.state(), RunProgressState::DeviceComplete);
+        EXPECT_EQ(successor.state(), RunProgressState::Submitted);
         return predecessor_sdk_rc;
     });
     observation_entered.get_future().wait();
@@ -71,51 +85,46 @@ TEST(CalendarFaultRecoveryTest, ObservingRetiredPredecessorDoesNotPreventSuccess
     // B's exception lands only after A is inside its blocked stream wait.
     monitor.report(kSecond);
     EXPECT_EQ(result.get(), predecessor_sdk_rc);
-    recovery.wait(2);
+    recovery.wait(second_watch);
 }
 
 TEST(CalendarFaultRecoveryTest, ReadbackRunsOutsidePollAndRetainsBackingUntilSettled) {
     DeviceFaultMonitor monitor({});
-    std::promise<void> readback_entered;
-    std::promise<void> release_readback;
-    auto release = release_readback.get_future();
-    // Recovery owns the backing until the delayed device read returns.
+    BlockingReadback readback;
     CalendarFaultRecovery recovery;
-    recovery.arm(watched(monitor, kSecond, {2, 1, 2, 1}), monitor, [&](const auto &, int) {
-        readback_entered.set_value();
-        release.wait();
-        return Outcome::Retired;
-    });
+    const auto watch = recovery.arm(watched(monitor, kSecond, {1, 2, 1}), monitor, std::ref(readback));
     monitor.report(kSecond);
-    readback_entered.get_future().wait();
-    EXPECT_TRUE(recovery.pending(2));
-    EXPECT_FALSE(recovery.retire(2, false));
+    readback.entered.get_future().wait();
+    EXPECT_TRUE(recovery.pending(watch));
+    EXPECT_FALSE(recovery.retire(watch, false));
 
-    // A different execution can arm and retire during the stalled SDK call.
-    recovery.arm(watched(monitor, kFirst, {3, 1, 3, 0}), monitor, {});
-    EXPECT_TRUE(recovery.retire(3, false));
-    release_readback.set_value();
-    recovery.wait(2);
-    EXPECT_TRUE(recovery.retire(2, false));
+    // Independent watches can share the same result metadata during the stalled SDK call.
+    const auto other = recovery.arm(watched(monitor, kFirst, {1, 2, 1}), monitor, {});
+    EXPECT_FALSE(recovery.pending(other));
+    EXPECT_TRUE(recovery.retire(other, false));
+    EXPECT_FALSE(recovery.retire(watch, false));
+    readback.release.set_value();
+    recovery.wait(watch);
+    EXPECT_TRUE(recovery.retire(watch, false));
 }
 
 TEST(CalendarFaultRecoveryTest, MatchedNoticeSurvivesUndecidedSnapshotAfterSdkError) {
     DeviceFaultMonitor monitor({});
     std::atomic<int> reads{0};
     CalendarFaultRecovery recovery;
-    recovery.arm(watched(monitor, kSecond, {2, 1, 2, 1}), monitor, [&](const auto &run, int) {
-        EXPECT_EQ(run.identity.run_epoch, 2u);
+    const auto watch = recovery.arm(watched(monitor, kSecond, {1, 2, 1}), monitor, [&](const auto &run, int) {
+        EXPECT_EQ(run.identity, (NativeRunIdentity{1, 2, 1}));
         if (++reads == 1) return Outcome::Retry;
         return Outcome::Aborted;
     });
 
     // The error observer arrives first, and the callback is delivered once.
-    EXPECT_TRUE(recovery.pending(2, true));
+    EXPECT_TRUE(recovery.pending(watch, true));
     monitor.report(kSecond);
-    recovery.wait(2);
+    recovery.wait(watch);
     EXPECT_EQ(reads.load(), 2);
-    EXPECT_FALSE(recovery.pending(2, true));
-    EXPECT_TRUE(recovery.retire(2, false));
+    EXPECT_FALSE(recovery.pending(watch, true));
+    EXPECT_TRUE(recovery.retire(watch, false));
 }
 
 TEST(CalendarFaultRecoveryTest, FirstMatchAfterNoticeDeadlineStillGetsReadbackBudget) {
@@ -131,8 +140,9 @@ TEST(CalendarFaultRecoveryTest, FirstMatchAfterNoticeDeadlineStillGetsReadbackBu
     CalendarFaultRecovery recovery([&] {
         return Clock::time_point(Ms(now_ms.load()));
     });
-    recovery.arm(watched(monitor, kFirst, {1, 1, 1, 0}), monitor, [&](const auto &run, int failure) {
-        if (run.identity.run_epoch == 1) {
+    const NativeRunIdentity first{1, 1, 0};
+    const auto busy = recovery.arm(watched(monitor, kFirst, first), monitor, [&](const auto &run, int failure) {
+        if (run.identity == first) {
             first_readback_entered.set_value();
             release.wait();
             return Outcome::Retired;
@@ -149,16 +159,17 @@ TEST(CalendarFaultRecoveryTest, FirstMatchAfterNoticeDeadlineStillGetsReadbackBu
 
     // Keep the observer busy until after B's notification wait expires.
     // B's callback is already readable when the observer resumes.
-    recovery.arm(watched(monitor, kSecond, {2, 1, 2, 1}), monitor, {});
-    EXPECT_TRUE(recovery.pending(2, true));
+    const auto watch = recovery.arm(watched(monitor, kSecond, {1, 2, 1}), monitor, {});
+    EXPECT_TRUE(recovery.pending(watch, true));
     now_ms.store(249);
     monitor.report(kSecond);
     now_ms.store(251);
     release_first_readback.set_value();
-    recovery.wait(2);
+    recovery.wait(watch);
 
+    EXPECT_TRUE(recovery.retire(busy, false));
     EXPECT_EQ(second_reads, 2);
-    EXPECT_FALSE(recovery.pending(2, true));
+    EXPECT_FALSE(recovery.pending(watch, true));
 }
 
 TEST(CalendarFaultRecoveryTest, MissingNoticeSettlesWithoutDeviceReadback) {
@@ -169,14 +180,168 @@ TEST(CalendarFaultRecoveryTest, MissingNoticeSettlesWithoutDeviceReadback) {
     CalendarFaultRecovery recovery([&] {
         return Clock::time_point(Ms(now_ms.load()));
     });
-    recovery.arm(watched(monitor, kSecond, {2, 1, 2, 1}), monitor, [&](const auto &, int) {
+    const auto watch = recovery.arm(watched(monitor, kSecond, {1, 2, 1}), monitor, [&](const auto &, int) {
         ADD_FAILURE() << "A device readback requires a notice matched to this run";
         return Outcome::Retired;
     });
 
-    EXPECT_TRUE(recovery.pending(2, true));
+    EXPECT_TRUE(recovery.pending(watch, true));
     monitor.report(kFirst);
     now_ms.store(250);
-    recovery.wait(2);
-    EXPECT_FALSE(recovery.pending(2, true));
+    recovery.wait(watch);
+    EXPECT_FALSE(recovery.pending(watch, true));
+}
+
+TEST(CalendarFaultRecoveryTest, BlockingRetirementAndObservationSurviveOtherWatchRemoval) {
+    DeviceFaultMonitor monitor({});
+    CalendarFaultRecovery recovery;
+    const NativeRunIdentity identity{1, 1, 0};
+    BlockingReadback readback;
+    const auto watch = recovery.arm(watched(monitor, kFirst, identity), monitor, std::ref(readback));
+    monitor.report(kFirst);
+    readback.entered.get_future().wait();
+
+    std::promise<void> retiring;
+    auto retirement = std::async(std::launch::async, [&] {
+        retiring.set_value();
+        EXPECT_TRUE(recovery.retire(watch, true));
+        EXPECT_TRUE(readback.complete.load());
+    });
+    auto observer = std::async(std::launch::async, [&] {
+        recovery.wait(watch);
+        EXPECT_TRUE(readback.complete.load());
+    });
+    retiring.get_future().wait();
+    const auto other = recovery.arm(watched(monitor, kSecond, identity), monitor, {});
+    EXPECT_TRUE(recovery.retire(other, true));
+    EXPECT_FALSE(recovery.retire(watch, false));
+    readback.release.set_value();
+    retirement.get();
+    observer.get();
+    EXPECT_EQ(readback.observed, identity);
+    EXPECT_TRUE(recovery.retire(watch, false));
+    EXPECT_FALSE(recovery.pending(watch, true));
+}
+
+TEST(CalendarFaultRecoveryTest, LateStreamErrorKeepsOtherPairListeningAfterNoticeDeadline) {
+    using Clock = std::chrono::steady_clock;
+    const auto observer = std::this_thread::get_id();
+    DeviceFaultMonitor monitor({});
+    std::promise<NativeRunIdentity> recovered;
+    auto result = recovered.get_future();
+    CalendarFaultRecovery recovery([&] {
+        // The recovery worker polls after the observer's entire notice budget.
+        return Clock::time_point{} + std::chrono::milliseconds(std::this_thread::get_id() == observer ? 0 : 251);
+    });
+    const NativeRunIdentity second{1, 2, 1};
+    auto recover = [&](const CalendarFaultRecovery::Run &run, int failure) {
+        EXPECT_EQ(failure, kSecond.error_code);
+        recovered.set_value(run.identity);
+        return Outcome::Aborted;
+    };
+    int cpu_a, core_a, cpu_b, core_b;
+    constexpr DeviceFaultNotice other_pair{2, 41, 6, 507018, 0};
+    auto a = watched(monitor, kFirst, {1, 1, 0});
+    auto b = watched(monitor, other_pair, second);
+    a.aicpu_stream = &cpu_a;
+    a.aicore_stream = &core_a;
+    b.aicpu_stream = &cpu_b;
+    b.aicore_stream = &core_b;
+    const auto first_watch = recovery.arm(a, monitor, recover);
+    const auto second_watch = recovery.arm(b, monitor, recover);
+    ASSERT_TRUE(recovery.retire(first_watch, true));
+    recovery.wait_after_stream_error(&cpu_a, &core_a, true);
+
+    monitor.report(other_pair);
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(result.get(), second);
+    EXPECT_TRUE(recovery.retire(second_watch, true));
+}
+
+TEST(CalendarFaultRecoveryTest, ErrorObserverDoesNotWaitForReadbackOnAnotherPair) {
+    DeviceFaultMonitor monitor({});
+    BlockingReadback readback;
+    CalendarFaultRecovery recovery;
+    int cpu_a, core_a, cpu_b, core_b;
+    auto b = watched(monitor, kSecond, {1, 2, 1});
+    b.aicpu_stream = &cpu_b;
+    b.aicore_stream = &core_b;
+    const auto watch = recovery.arm(b, monitor, std::ref(readback));
+    monitor.report(kSecond);
+    readback.entered.get_future().wait();
+    auto observer = std::async(std::launch::async, [&] {
+        recovery.wait_after_stream_error(&cpu_a, &core_a, false);
+    });
+    EXPECT_EQ(observer.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_TRUE(recovery.pending(watch));
+    readback.release.set_value();
+    observer.get();
+    EXPECT_TRUE(recovery.retire(watch, true));
+}
+
+TEST(CalendarFaultRecoveryTest, StreamErrorWaitCoversOnlyLiveWatches) {
+    DeviceFaultMonitor monitor({});
+    const auto observer = std::this_thread::get_id();
+    std::promise<void> stream_error;
+    CalendarFaultRecovery recovery([&] {
+        if (std::this_thread::get_id() == observer) stream_error.set_value();
+        return std::chrono::steady_clock::time_point{};
+    });
+    const NativeRunIdentity identity{1, 1, 0};
+    const auto retired = recovery.arm(watched(monitor, kFirst, identity), monitor, {});
+    EXPECT_TRUE(recovery.retire(retired, false));
+    int cpu, core;
+    const auto on_pair = [&](DeviceFaultNotice notice, NativeRunIdentity id) {
+        auto run = watched(monitor, notice, id);
+        run.aicpu_stream = &cpu;
+        run.aicore_stream = &core;
+        return recovery.arm(run, monitor, {});
+    };
+    const auto a = on_pair(kFirst, identity);
+    const auto b = on_pair(kSecond, {1, 2, 1});
+    auto retire = std::async(std::launch::async, [&] {
+        stream_error.get_future().wait();
+        EXPECT_FALSE(recovery.pending(retired, true));
+        EXPECT_TRUE(recovery.pending(a));
+        EXPECT_TRUE(recovery.pending(b));
+        EXPECT_TRUE(recovery.retire(a, false));
+        EXPECT_TRUE(recovery.pending(b));
+        EXPECT_TRUE(recovery.retire(b, false));
+    });
+    recovery.wait_after_stream_error(&cpu, &core, true);
+    retire.get();
+}
+
+TEST(CalendarFaultRecoveryTest, StopDrainsActiveReadbackAndSettlesOldWatchesBeforeRestart) {
+    DeviceFaultMonitor monitor({});
+    CalendarFaultRecovery recovery([] {
+        return std::chrono::steady_clock::time_point{};
+    });
+    const NativeRunIdentity identity{1, 1, 0};
+    BlockingReadback readback;
+    const auto busy = recovery.arm(watched(monitor, kFirst, identity), monitor, std::ref(readback));
+    const auto pending = recovery.arm(watched(monitor, kSecond, identity), monitor, {});
+    EXPECT_TRUE(recovery.pending(pending, true));
+    monitor.report(kFirst);
+    readback.entered.get_future().wait();
+
+    auto listener = std::async(std::launch::async, [&] {
+        recovery.wait(pending);
+    });
+    auto stopping = std::async(std::launch::async, [&] {
+        recovery.stop();
+        EXPECT_TRUE(readback.complete.load());
+    });
+    EXPECT_FALSE(recovery.retire(busy, false));
+    readback.release.set_value();
+    stopping.get();
+    listener.get();
+
+    const auto next = recovery.arm(watched(monitor, kSecond, identity), monitor, {});
+    EXPECT_TRUE(recovery.pending(next, true));
+    EXPECT_FALSE(recovery.pending(pending, true));
+    EXPECT_TRUE(recovery.retire(pending, true));
+    EXPECT_TRUE(recovery.pending(next));
+    EXPECT_TRUE(recovery.retire(next, false));
+    recovery.stop();
 }

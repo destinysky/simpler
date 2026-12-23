@@ -120,12 +120,20 @@ public:
     // hand back. launch_run() readies the pair under the execution claim.
     void mark_run_streams_stale() override { run_streams_.mark_stale(); }
 
-    // A Program successor takes its own pair. A shared/caller successor must
-    // still wait for a stale shared Core stream to be replaceable.
+    // Kernel uses its context-owned hidden streams. Program successors use
+    // their pool and wait for a stale shared Core stream to be replaceable.
     bool ready_to_join_launch() const override {
+        if (execution_mode_latch().is_kernel()) return borrowed_run_streams().ready();
         const auto &shared = run_streams_.shared_pair();
-        return (!execution_mode_latch().is_kernel() && shared.live_owner_count() == 0) ||
-               !shared.aicore_replacement_pending();
+        return shared.live_owner_count() == 0 || !shared.aicore_replacement_pending();
+    }
+
+    bool supports_execution_gate() const override { return !execution_mode_latch().is_kernel(); }
+    int bind_execution_gate(PreparedExecution &prepared) override {
+        prepared.kernel_args.args.execution_gate_address = prepared.execution_gate->device_address();
+        prepared.kernel_args.args.execution_gate_identity = prepared.identity.dispatch_id;
+        prepared.kernel_args.args.execution_gate_generation = prepared.identity.generation;
+        return 0;
     }
 
     // Boundary markers may have been recorded on any owned pair. All pairs must
@@ -152,14 +160,14 @@ public:
     void configure_dep_gen_retention(bool enabled, std::size_t budget_bytes) override;
     bool dep_gen_retains_runs() const override;
     int admit_dep_gen_run(
-        const DfxRunConfig &dfx, uint64_t run_epoch, simpler::dfx::runs::AdmissionRefusal *why = nullptr
+        const DfxRunConfig &dfx, uint64_t recording_key, simpler::dfx::runs::AdmissionRefusal *why = nullptr
     ) override;
-    bool dep_gen_can_admit_joined_run(uint64_t run_epoch) const override;
-    uint64_t dep_gen_run_terminal_bank(uint64_t run_epoch) const override;
+    bool dep_gen_can_admit_joined_run(uint64_t recording_key) const override;
+    uint64_t dep_gen_run_terminal_bank(uint64_t recording_key) const override;
     int open_dep_gen_run_terminal_banks(const DfxRunConfig &dfx) override;
     void install_dep_gen_credit_release_notifier(const std::function<void()> &notify) override;
     bool dep_gen_retained_runs_outstanding() const override;
-    void withdraw_dep_gen_run(uint64_t run_epoch) noexcept override;
+    void withdraw_dep_gen_run(uint64_t recording_key) noexcept override;
     bool dep_gen_flush_retained(int timeout_ms, std::string *error) override;
     void dep_gen_finish_retained() override;
 
@@ -270,6 +278,7 @@ private:
     // Early Program enqueue has an exclusive stream lease through semantic
     // observation; the device event edge still orders each whole operator.
     RunStreamPairPool run_streams_{
+        run_stream_ids_,
         [this](void **out) {
             return create_run_stream(out);
         },
@@ -349,10 +358,9 @@ private:
     // step that touches the stream, and its failure grades the run Partial.
     int queue_own_boundary_wait(PreparedExecution &prepared, rtStream_t aicpu_stream, void *core_done);
 
-    // Order this run behind the whole-operator boundary of the predecessor its
-    // join names, on its own AICore stream, and record the event that proves the
-    // wait consumed. Its AICPU side needs no edge: the pair's AICPU stream
-    // already holds the predecessor's kernel and boundary ahead of this run's.
+    // The successor's AICPU stream (caller stream when supplied) waits on the
+    // predecessor's whole-operator boundary and records proof of consumption
+    // before the entry fork. The two runs may use different streams.
     int queue_cross_run_wait(PreparedExecution &prepared, rtStream_t waiter_stream, LaunchProgressSink &sink);
 
     // Emit the device-orchestration dep_gen graph, on both the success and the
@@ -368,7 +376,8 @@ private:
      * reached at all.
      */
     void emit_device_dep_gen_graph(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped,
+        const DfxExecutionEndRecord *end = nullptr
     );
 
     // Quarantine needs no current device; recovery may drain an owned device.

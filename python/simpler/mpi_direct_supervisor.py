@@ -25,6 +25,7 @@ import tempfile
 import time
 from collections.abc import Mapping
 from itertools import groupby
+from pathlib import Path
 from typing import Any
 
 from .mpi_direct_bootstrap import encode_startup, send_startup
@@ -35,9 +36,10 @@ from .mpi_direct_cleanup import (
     _print_cleanup_reports,
 )
 from .mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV, _gate_recv, _gate_send
-from .mpi_direct_topology import MpiDirectTopology
+from .mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology
 
 _EXPORTED_ENV_VARS = (
+    "SIMPLER_MPI_L2_TRACE",
     "PATH",
     "LD_LIBRARY_PATH",
     "LD_PRELOAD",
@@ -48,6 +50,11 @@ _EXPORTED_ENV_VARS = (
     "ASCEND_HOME_PATH",
     "ASCEND_OPP_PATH",
     MPI_DIRECT_STARTUP_TOKEN_ENV,
+)
+_A2A3_TIMEOUT_ENV_VARS = (
+    "SIMPLER_OP_EXECUTE_TIMEOUT_US",
+    "SIMPLER_STREAM_SYNC_TIMEOUT_MS",
+    "SIMPLER_SCHEDULER_TIMEOUT_MS",
 )
 
 
@@ -144,11 +151,13 @@ def _launcher_hostfile(topology: MpiDirectTopology, launcher_family: str, first_
 def _family_launcher_args(
     topology: MpiDirectTopology, launcher_family: str, hostfile_path: str | None, first_rank: int = 0
 ) -> list[str]:
+    # Use the same timeout profile for the supervisor's budget and remote device ranks.
+    exported = _EXPORTED_ENV_VARS + (_A2A3_TIMEOUT_ENV_VARS if topology.has_a2a3_devices else ())
     if launcher_family == "mpich":
         if not hostfile_path:
             raise ValueError("MPICH/Hydra launch requires a local hostfile")
         args = ["-f", hostfile_path]
-        for name in _EXPORTED_ENV_VARS:
+        for name in exported:
             if name == MPI_DIRECT_STARTUP_TOKEN_ENV or name in os.environ:
                 if name == MPI_DIRECT_STARTUP_TOKEN_ENV:
                     args.extend(("-genvlist", name))
@@ -160,7 +169,7 @@ def _family_launcher_args(
         args = ["--host", host_spec, "--map-by", "slot", "--bind-to", "none"]
         if os.geteuid() == 0:
             args.append("--allow-run-as-root")
-        for name in _EXPORTED_ENV_VARS:
+        for name in exported:
             if name == MPI_DIRECT_STARTUP_TOKEN_ENV or name in os.environ:
                 args.extend(("-x", name))
         return args
@@ -181,7 +190,13 @@ def _build_command(  # noqa: PLR0913 -- launcher construction mirrors the comple
 ) -> list[str]:
     # Hydra changes directories before executing the rank wrapper. Its explicit
     # wrapper selects the actual working directory on each host.
-    rank_directory = ["-wdir", "/"] if first_rank and python_executable is not None else []
+    use_common_directory = (
+        launcher_family == "mpich" and python_executable is not None and (first_rank or len(set(topology.hosts)) > 1)
+    )
+    rank_directory = ["-wdir", "/"] if use_common_directory else []
+    if use_common_directory and controller and Path(controller).is_file():
+        # A controller script is relative to the directory that invoked the launcher.
+        controller = str(Path(controller).absolute())
     return [
         mpirun_path,
         *_family_launcher_args(topology, launcher_family, hostfile_path, first_rank),
@@ -279,7 +294,7 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
                 raise RuntimeError(f"MPI job exited before startup gate completed (status {proc.returncode})")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                if topology.controller_level != 3:
+                if not topology.uses_native_progress:
                     raise TimeoutError("MPI startup gate timed out waiting for all ranks")
                 missing = sorted(set(range(first_rank, topology.world_size)).difference(peers))
                 failure = TimeoutError(
@@ -343,12 +358,12 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
             _gate_send(peers[rank], response)
         if external is not None:
             if _gate_recv(external[0], deadline).get("state") != "joined":
-                raise RuntimeError("L3 did not confirm its MPI communicator")
+                raise RuntimeError("the application did not confirm its MPI communicator")
             for rank in sorted(peers):
                 try:
                     _gate_send(peers[rank], {"token": token, "state": "initialize_l2"})
                 except OSError as exc:
-                    raise _DeviceAdmissionFailure(f"could not admit MPI L2 rank {rank}") from exc
+                    raise _DeviceAdmissionFailure(f"could not admit MPI Worker rank {rank}") from exc
     except BaseException as exc:
         if failure is None:
             for peer in peers.values():
@@ -385,13 +400,14 @@ def _wait_for_runtime_failure(
     ledger: MpiDirectCleanupLedger,
     timeout_s: float,
     control: socket.socket | None = None,
+    failure_timeout_s: float | None = None,
 ) -> int:
     while proc.poll() is None:
         if control is not None and select.select([control], [], [], 0)[0]:
             receiver.request_failure("L3 application disconnected")
         if not receiver.wait_for_failure(0.1):
             continue
-        deadline = time.monotonic() + timeout_s
+        deadline = time.monotonic() + (failure_timeout_s if failure_timeout_s is not None else timeout_s)
         while proc.poll() is None and any(report.sequence < 2 for report in ledger.snapshot().values()):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -429,6 +445,17 @@ def _job_termination_handlers():
             signal.signal(signum, handler)
 
 
+def _load_launch_topology(path: str, expand_l2: bool) -> tuple[MpiDirectTopology, dict[int, int] | None]:
+    with Path(path).open("r", encoding="utf-8") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict):
+        raise ValueError("MPI direct topology root must be an object")
+    if expand_l2:
+        expanded, rank_map = expand_l4_mpi_topology(data)
+        return MpiDirectTopology.from_dict(expanded), rank_map
+    return MpiDirectTopology.from_dict(data), None
+
+
 def run_supervisor(
     topology_path: str,
     controller: str,
@@ -439,6 +466,7 @@ def run_supervisor(
     cleanup_reports: dict[int, MpiDirectCleanupReport] | None = None,
     startup_by_rank: Mapping[int, dict] | None = None,
     external_controller: tuple[socket.socket, int] | None = None,
+    expand_l2: bool = True,
 ) -> int:
     """Own a static MPI job and optionally bootstrap each rank before MPI init.
 
@@ -446,17 +474,24 @@ def run_supervisor(
     inner_l3_worker and remote_task_dispatcher registry entries, a startup_hook
     manifest, and controller parameters. Each encoded record is limited to
     256 MiB and travels over the authenticated startup socket, never argv.
+
+    Compact L4 topologies expand card placements by default. Startup records
+    for compact entries follow their original L3 ranks through the expansion.
     """
-    topology = MpiDirectTopology.load(topology_path)
-    if external_controller is not None and (topology.controller_level != 3 or startup_by_rank is not None):
-        raise ValueError("external MPI controllers require an independent L3 topology")
+    topology, rank_map = _load_launch_topology(topology_path, expand_l2)
+    if external_controller is not None and (not topology.uses_native_progress or startup_by_rank is not None):
+        raise ValueError("external MPI controllers require a native Direct MPI topology without rank bootstrap records")
     control, external_session_id = external_controller or (None, 0)
     first_rank = int(control is not None)
     startup_payloads = None
     if startup_by_rank is not None:
-        if any(type(rank) is not int or not 0 <= rank < topology.world_size for rank in startup_by_rank):
+        input_ranks = range(topology.world_size) if rank_map is None else rank_map
+        if any(type(rank) is not int or rank not in input_ranks for rank in startup_by_rank):
             raise ValueError("startup_by_rank contains a rank outside the static topology")
-        startup_payloads = {rank: encode_startup(record) for rank, record in startup_by_rank.items()}
+        startup_payloads = {
+            rank if rank_map is None else rank_map[rank]: encode_startup(record)
+            for rank, record in startup_by_rank.items()
+        }
     if launcher_family == "auto":
         launcher_family = _detect_launcher_family(mpirun_path)
     mpi4py_family, mpi4py_vendor = _detect_mpi4py_family(python_executable)
@@ -471,7 +506,7 @@ def run_supervisor(
     job_id = secrets.token_hex(16)
     ledger = MpiDirectCleanupLedger(topology, job_id, session_id)
     try:
-        coordinate_failure = topology.controller_level == 3
+        coordinate_failure = topology.uses_native_progress
         with (
             _job_termination_handlers(),
             _CleanupReceiver(topology.controller_host, gate_token, ledger, coordinate_failure) as receiver,
@@ -481,8 +516,10 @@ def run_supervisor(
                 manifest["external_controller"] = True
             manifest["bootstrap"] = startup_payloads is not None
             manifest["cleanup_report"] = {"job_id": job_id, "port": receiver.port}
+            failure_timeout_s = topology.failure_cleanup_timeout_s
             if coordinate_failure:
                 manifest["cleanup_report"]["coordinate_failure"] = True
+                manifest["cleanup_report"]["failure_timeout_s"] = failure_timeout_s
             manifest_json = base64.urlsafe_b64encode(
                 json.dumps(manifest, separators=(",", ":")).encode("utf-8")
             ).decode("ascii")
@@ -505,21 +542,27 @@ def run_supervisor(
                         startup_port=gate_port,
                         first_rank=first_rank,
                     )
-                    proc = subprocess.Popen(
-                        command, start_new_session=True, env={**os.environ, MPI_DIRECT_STARTUP_TOKEN_ENV: gate_token}
-                    )
-                    external = (
-                        (control, {"job_id": job_id, "token": gate_token, "cleanup_port": receiver.port})
-                        if control is not None
-                        else None
-                    )
+                    # Hydra -genvlist can omit the last environment entry on remote proxies.
+                    launcher_env = {MPI_DIRECT_STARTUP_TOKEN_ENV: gate_token}
+                    for name, value in os.environ.items():
+                        launcher_env.setdefault(name, value)
+                    proc = subprocess.Popen(command, start_new_session=True, env=launcher_env)
+                    identity = {
+                        "job_id": job_id,
+                        "token": gate_token,
+                        "cleanup_port": receiver.port,
+                        "failure_timeout_s": failure_timeout_s,
+                    }
+                    external = (control, identity) if control is not None else None
                     gate_options = {"external": external} if external is not None else {}
                     try:
                         _startup_gate(topology, gate_token, listener, proc, startup_payloads, **gate_options)
                     except _DeviceAdmissionFailure as exc:
                         receiver.request_failure(str(exc))
                     if coordinate_failure:
-                        return _wait_for_runtime_failure(proc, receiver, ledger, topology.session_timeout_s, control)
+                        return _wait_for_runtime_failure(
+                            proc, receiver, ledger, topology.session_timeout_s, control, failure_timeout_s
+                        )
                     return int(proc.wait())
             except BaseException:
                 with contextlib.suppress(OSError):
@@ -540,6 +583,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mpirun", default="mpirun")
     parser.add_argument("--launcher-family", choices=("auto", "openmpi", "mpich"), default="auto")
     parser.add_argument("--python", dest="python_executable", help="Python executable available on every MPI host")
+    parser.add_argument("--keep-local-l2", action="store_true", help="Keep L2 workers inside compact L4 executor nodes")
     ns = parser.parse_args(argv)
     return run_supervisor(
         ns.topology,
@@ -547,6 +591,7 @@ def main(argv: list[str] | None = None) -> int:
         mpirun_path=ns.mpirun,
         launcher_family=ns.launcher_family,
         python_executable=ns.python_executable,
+        expand_l2=not ns.keep_local_l2,
     )
 
 

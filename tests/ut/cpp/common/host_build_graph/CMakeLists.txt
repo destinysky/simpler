@@ -60,8 +60,9 @@ endmacro()
 
 hbg_case(test_hbg_scope_mode.cpp)
 
-# Fault injection uses the ELF linker's pthread wrappers.
+# Fault injection uses ELF linker wrappers.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    hbg_case(test_hbg_heap_cache_allocation.cpp ORCH LINK_OPTIONS -Wl,--wrap=_Znwm)
     hbg_case(test_hbg_host_phase_failure.cpp
         SOURCES
             ${HBG_HOST_DIR}/host_phase_trace.cpp
@@ -70,6 +71,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         LINK_OPTIONS -Wl,--wrap=pthread_key_create -Wl,--wrap=pthread_setspecific
         TIMEOUT 30)
 else()
+    simpler_ut_exclude_case(test_hbg_heap_cache_allocation.cpp)
     simpler_ut_exclude_case(test_hbg_host_phase_failure.cpp)
 endif()
 
@@ -184,8 +186,12 @@ hbg_case(test_hbg_bind_ledger.cpp
 
 if(TARGET test_a5_hbg_bind_ledger)
     target_link_libraries(test_a5_hbg_bind_ledger PRIVATE ${CMAKE_DL_LIBS})
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(test_a5_hbg_bind_ledger PRIVATE -Wl,--wrap=pthread_mutex_unlock)
+    endif()
     target_sources(test_a5_hbg_bind_ledger PRIVATE
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/profiling.cpp)
+        ${A5_HBG_CALENDAR_SOURCES}
+        ${A5_HBG_DIR}/host/profiling.cpp)
 endif()
 
 # Which maker states the caller device buffers a run produces. a2a3's does; a5's makes no such
@@ -254,6 +260,17 @@ hbg_cases(
     ARCHS a2a3 ORCH
     SOURCES ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp)
 
+# WSE shares the mandatory GraphSubmitOptions orchestration surface with A5.
+simpler_ut_includes(wse host_build_graph host _wse_hbg_orch_includes)
+simpler_ut_add_target(NAME test_wse_hbg_graph_submit_contract
+    ARCH wse RUNTIME host_build_graph TIER host
+    SOURCES
+        ${CMAKE_SOURCE_DIR}/a5/runtime/host_build_graph/test_hbg_graph_submit_contract.cpp
+        ${SIMPLER_SRC}/common/host_build_graph/host/orchestration/orch_binding.cpp
+        ${CMAKE_SOURCE_DIR}/support/assert_stubs.cpp
+    INCLUDES ${_wse_hbg_orch_includes}
+    SCOPE wse LABEL no_hardware)
+
 # WSE consumes the same recorded Graph flags through its Host parser.
 simpler_ut_add_target(NAME test_wse_hbg_graph_image_flags
     ARCH wse RUNTIME host_build_graph TIER host
@@ -264,6 +281,21 @@ simpler_ut_add_target(NAME test_wse_hbg_graph_image_flags
         ${SIMPLER_SRC}/common/host_build_graph
         ${CMAKE_SOURCE_DIR}
     SCOPE common LABEL no_hardware)
+
+# Process-shared WSE rendezvous lifetime and failure handling.
+simpler_ut_add_target(NAME test_wse_group_service
+    ARCH wse RUNTIME host_build_graph TIER host
+    SOURCES test_wse_group_service.cpp
+        ${SIMPLER_SRC}/wse/platform/sim/host/group_service.cpp
+    INCLUDES ${SIMPLER_SRC}/wse/platform/sim/host ${SIMPLER_SRC}/common/worker
+    SCOPE wse LABEL no_hardware TIMEOUT 40)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_wse_group_service PRIVATE
+        -Wl,--wrap=pthread_cond_timedwait -Wl,--wrap=pthread_mutex_lock)
+endif()
+
+hbg_case(test_hbg_urma_shutdown.cpp ARCHS a5 ORCH
+    INCLUDES ${SIMPLER_SRC}/a5/runtime/host_build_graph)
 
 # Everything else here is a case of this runtime with nothing beyond the
 # directory's own contract, built for both arches. Declaring one above takes it

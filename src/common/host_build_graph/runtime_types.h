@@ -30,6 +30,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <type_traits>
 
 #include "assert_compat.h"
@@ -82,21 +83,17 @@
 // TaskId::GLOBAL_TASK_MAX_NUM, which is the width of the parent field a
 // sub-task's id carries its modular task's local id in.
 //
-// This is the default; `CallConfig.runtime_env.ring_task_window` overrides it per
-// task. The host mirror is allocated at whatever size is in effect and committed
+// Worker initialization can override this default via runtime_env.ring_task_window[0].
+// The host mirror is allocated at the configured size and committed
 // by first touch, so a run pays only for the slots and argument-pool bytes it
 // actually writes. Raising it costs virtual address space, bounded by the int32
 // reach of a payload's self-relative region deltas (checked in
 // SharedMemoryHandle::init).
 #define CHIP_DEFAULT_GRAPH_TASKS 16384
 
-// host_build_graph carries no per-scope-depth task partition: host-orch builds
-// the whole graph on the host and the device runs it once without reclaim. tmr's
-// multi-ring design existed only to let inner scopes reclaim independently under
-// small rings; with no reclaim and a whole-graph-resident task table, per-depth
-// isolation is moot. The RuntimeEnv ABI still carries RUNTIME_ENV_RING_COUNT
-// slots because it is shared with tmr; this runtime reads none of them and warns
-// when one is set (see bind_callable_to_runtime_impl).
+// HBG builds a whole graph on the host and executes it without reclaiming
+// inner scopes. It uses slot 0 for task capacity and, on A2/A3 and A5, heap
+// capacity. WSE sizes its heap after orchestration. HBG has no dependency pool.
 
 // Memory pools (total = value)
 #define CHIP_TENSORMAP_POOL_SIZE (65536)  // TensorMap entry pool
@@ -145,7 +142,9 @@ inline constexpr uint64_t GRAPH_RECORD_BASE = PACKED_OUTPUT_ALIGN;
 
 // Per-queue arena reservation ceiling. Bind configures each queue to the next
 // power of two covering the tasks that can reach it and rejects a larger graph.
-inline constexpr uint64_t READY_QUEUE_CAPACITY_LIMIT = 32768;
+// Whole-model predicated graphs may route tens of thousands of compute tasks
+// through the dummy queue. Actual reservations still follow each population.
+inline constexpr uint64_t READY_QUEUE_CAPACITY_LIMIT = 131072;
 
 // Cross-thread early-dispatch work queue (power of two)
 #define CHIP_EARLY_DISPATCH_QUEUE_SIZE 64
@@ -493,8 +492,9 @@ struct TaskPayload {
      * @param args                Task arguments (tensors + scalars)
      * @param result  Materialized output tensors (from TensorCreateInfo path)
      */
-    void
-    init(const CoreTaskArgs &args, TaskOutputTensors &result, TaskAllocResult &alloc_result, OutputLayout &layout) {
+    void init(
+        const CoreTaskArgs &args, TaskOutputTensors &result, TaskAllocResult &alloc_result, const OutputLayout &layout
+    ) {
         tensor_count = args.tensor_count();
         scalar_count = args.scalar_count();
 
@@ -527,8 +527,8 @@ struct TaskPayload {
         // runs over, so an unset predicate reads back as whatever the slot last held —
         // and compact_live_image translates predicate.addr as a graph-heap address
         // for every submitted slot. An ordinary task overwrites this right
-        // after init(); a hidden-alloc task has nothing following it, so this is
-        // the only value its predicate ever gets.
+        // after init(); alloc_tensors() initializes its hidden-alloc payload
+        // directly without calling init().
         predicate = DispatchPredicate{};
         dump_metadata = {};
 #if SIMPLER_DFX
@@ -719,8 +719,7 @@ struct alignas(64) ChipTaskSlotState {
     // Preserves external readiness until M publishes the shell. The two RMWs
     // hand off through this latch so either P sees the shell or M sees readiness.
     std::atomic<bool> graph_ready_latch{false};
-    // Keeps the record at one cache line.
-    uint8_t reserved[1];
+    bool may_defer{false};  // LaunchSpec allows deferred completion on at least one role.
 
     int32_t claim_block_range(int32_t block_limit, int32_t max_count, int32_t &start) {
         int16_t current = next_block_idx.load(std::memory_order_relaxed);
@@ -772,6 +771,7 @@ struct alignas(64) ChipTaskSlotState {
         reset_execution_state();
         task_kind = TaskKind::KERNEL;
         ed_flags = 0;
+        may_defer = false;
         initial_task_state = CHIP_TASK_PENDING;
         // Shape and attributes are assigned by the submitter; payload has its own initializer.
     }
@@ -832,6 +832,7 @@ struct alignas(64) ChipTaskStorage {
         slot.logical_block_num = initial.slot.logical_block_num;
         slot.active_mask = initial.slot.active_mask;
         slot.task_attrs = initial.slot.task_attrs;
+        slot.may_defer = initial.slot.may_defer;
         slot.task_kind = initial.slot.task_kind;
         slot.ed_flags = initial.slot.ed_flags;
         slot.initial_task_state = initial.slot.initial_task_state;

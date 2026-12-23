@@ -25,6 +25,7 @@ from .native import CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, compile_program
 
 CASE = json.loads((CASE_DIR / "case.json").read_text())
 MODEL = json.loads(KERNEL_CONFIG.read_text())
+HEAP_BYTES = json.loads((CASE_DIR / "fixture.json").read_text())["ring_heap"]
 
 
 @scene_test(level=3, runtime=RUNTIME, automatic_admission=True)
@@ -46,7 +47,11 @@ class TestDeepSeekV41K5(SceneTestCase):
             "name": PROGRAM,
             "platforms": ["a5"],
             "manual": True,
-            "config": {"device_count": CASE["device_count"], "num_sub_workers": 0},
+            "config": {
+                "device_count": CASE["device_count"],
+                "num_sub_workers": 0,
+                "runtime_env": {"ring_heap": HEAP_BYTES},
+            },
         }
     ]
 
@@ -69,6 +74,7 @@ class TestDeepSeekV41K5(SceneTestCase):
         self._diagnostics = effective_diagnostic_options(
             rounds,
             chip_swimlane=options["enable_chip_swimlane"],
+            core_swimlane=options["enable_core_swimlane"],
             dump_args=options["dump_args"],
             pmu=options["enable_pmu"],
             dep_gen=options["enable_dep_gen"],
@@ -110,6 +116,7 @@ class TestDeepSeekV41K5(SceneTestCase):
             self._output,
             rounds=kwargs["rounds"],
             diagnostics=self._diagnostics,
+            core_swimlane_ring_size_mib=kwargs.get("core_swimlane_ring_size_mib", 0),
             full_accuracy=not kwargs["skip_golden"],
         )
         write_json(self._output / "run.json", {"devices": devices, "provenance": identity(CASE), **result})

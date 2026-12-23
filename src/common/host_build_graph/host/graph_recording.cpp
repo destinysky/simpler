@@ -214,8 +214,7 @@ bool compact_graph_heap(
     }
 
     uint64_t peak = 0;
-    std::vector<uint8_t> task_observe_cache;
-    if (!pack_graph_heap(buffers, fanins, ed_flags, peak, &task_observe_cache)) return false;
+    if (!pack_graph_heap(buffers, fanins, ed_flags, peak)) return false;
 
     visit_operands([&](simpler::hbg::TensorData &tensor, int32_t) {
         if (tensor.owner_task_id.space() == TaskId::Space::PARAM) return true;
@@ -241,9 +240,6 @@ bool compact_graph_heap(
         if (size > INT32_MAX) return false;
         sub_task_offsets[i] = single_output ? buffers[first].new_offset : 0;
         tasks[i].total_output_size = static_cast<int32_t>(size);
-    }
-    for (size_t i = 0; i < task_observe_cache.size(); ++i) {
-        if (task_observe_cache[i]) tasks[i].heap_flags |= GRAPH_SUBTASK_OBSERVE_CACHE;
     }
     recorded_graph.required_heap = CHIP_ALIGN_UP(peak, CHIP_ALIGN_SIZE);
     return true;
@@ -486,19 +482,15 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
 // total_bytes and aligned for every section type it laid out. `recorded_graph` is that
 // layout; the fill settles required_heap and writes the header.
 //
-// Every section is written in full here, so the destination's prior content does not
-// reach the device — with one exception, `fanout_offsets`, which is accumulated
-// rather than assigned and is therefore zeroed below before its first increment.
-// Two kinds of byte are written by nobody and read by nobody: the alignment slack
-// between sections, and `GraphSubTask`'s interior padding, which the
-// per-field assignment below cannot reach and a static_assert on that struct's
-// size pins against further growth.
+// The calendar cache can key on the serialized image. Initialize alignment
+// gaps, struct padding and unused tensor dimensions before writing the fields.
 bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std::byte *image) {
     if (image == nullptr) return false;
     always_assert(
         reinterpret_cast<uintptr_t>(image) % GRAPH_IMAGE_OBJECT_ALIGN == 0 &&
         "a Graph image base must carry the alignment its section offsets assume"
     );
+    std::memset(image, 0, recorded_graph.total_bytes);
     const size_t total_tensors = recorded_graph.tensor_arg_count;
     const size_t total_scalars = recorded_graph.scalar_arg_count;
     const size_t total_fanins = recorded_graph.edge_count;
@@ -522,10 +514,6 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
     size_t fanin_cursor = 0;
     size_t root_cursor = 0;
     size_t predicate_cursor = 0;
-    // A producer's fanout count is accumulated across the consumer walk below and then
-    // prefix-summed in place, so every entry has to start at zero — including [0],
-    // which nothing else writes and which the device checks is zero.
-    std::fill_n(fanout_offsets, recording.task_count + 1, 0);
     fanin_offsets[0] = 0;
     for (int32_t i = 0; i < recording.task_count; ++i) {
         const RecordedSubTask &source = recording.tasks[i];
@@ -585,7 +573,9 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
         // Reset any previous body's verdict. Later consumers and the terminal
         // frontier pass add their placement tracking flags after this write.
         task.ed_flags = ed_candidate ? ED_FLAG_CANDIDATE : 0;
-        task.heap_flags = 0;
+        task.reserved = 0;
+        task.may_defer = source.may_defer;
+        task.phase_anchor = source.phase_anchor;
         task.logical_block_num = source.logical_block_num;
         task.total_required_subtasks = source.total_required_subtasks;
         task.tensor_count = source.tensor_count;
@@ -599,13 +589,12 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
             if (static_cast<size_t>(source.predicate_index) >= recording.predicates.size()) return false;
             const GraphRecordedPredicate &recorded = recording.predicates[source.predicate_index];
             if (recorded.operand.ndims > MAX_TENSOR_DIMS) return false;
-            GraphPredicate packed{};
+            auto &packed = predicates[predicate_cursor];
             graph_tensor_relocation_record(recording, recorded.operand, &packed.operand);
             packed.elem_offset = recorded.elem_offset;
             packed.target = recorded.target;
             packed.elem_size = recorded.elem_size;
             packed.op = static_cast<uint8_t>(recorded.op);
-            predicates[predicate_cursor] = packed;
             task.predicate_slot = static_cast<uint16_t>(++predicate_cursor);
         }
         const simpler::hbg::Tensor *source_tensors = recording.task_tensors(source);
@@ -654,7 +643,8 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
     for (int32_t i = 0; i < boundary_params.tensor_count(); ++i) {
         if (boundary_params.tensor(i).ref().ndims > MAX_TENSOR_DIMS) return false;
     }
-    std::memcpy(image, &recorded_graph, sizeof(recorded_graph));
+    constexpr size_t header_bytes = offsetof(Graph, off_predicates) + sizeof(Graph::off_predicates);
+    std::memcpy(image, &recorded_graph, header_bytes);
     return true;
 }
 

@@ -174,22 +174,24 @@ See executors ([A2/A3][a3-executor], [A5][a5-executor]) and collectors
 
 ## Completion Backends and Capability Gates
 
+The capability table describes the current onboard build contract.
+
 Both platforms register COUNTER and SDMA completion operations. A5 additionally
-contains URMA/RDMA issue and completion backends; A2/A3 has no corresponding
-backend files or registrations. This is a software capability boundary, not
-evidence that A2/A3 hardware cannot support those transports.
+contains URMA and HNS1825 RDMA issue and completion backends; A3 RDMA uses the
+IN_DIE backend. Domains explicitly request their transport resources.
 
 | Capability | Default and requirements |
 | ---------- | ------------------------ |
 | COUNTER/SDMA | Registered on both platforms; requests still require valid counters or SDMA workspace/resources |
+| A3 RDMA workspace | Host and kernel paths are always compiled with `PTO_RDMA_SUPPORTED` and `PTO_RDMA_BACKEND_IN_DIE_SUPPORTED`; A3 DEVICE domains explicitly request RDMA resources |
 | A5 URMA workspace | Host provider is always compiled with `PTO_URMA_SUPPORTED`; domains explicitly request URMA resources. Kernel request issue is also guarded by `PTO_URMA_SUPPORTED` |
-| A5 RDMA workspace | Host CMake option `SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=OFF`; enabled host and kernel paths use `PTO_RDMA_SUPPORTED` and `PTO_RDMA_BACKEND_HNS_1825_SUPPORTED` |
+| A5 RDMA workspace | Host and kernel paths are always compiled with `PTO_RDMA_SUPPORTED` and `PTO_RDMA_BACKEND_HNS_1825_SUPPORTED`; domains explicitly request RDMA resources |
 
-The [runtime builder][builder] propagates workspace options; the
-[kernel compiler][compiler] separately propagates the RDMA definitions.
+The Host CMake configuration and [kernel compiler](../simpler_setup/kernel_compiler.py) provide the
+platform's RDMA definitions for onboard builds.
 A usable request also needs compatible workspace and toolchain support.
 Backend registration or an example alone does not enable a workspace.
-See [A5 host options][a5-options] and the [A5 backend sources][a5-backends].
+See [A5 host options](../src/a5/platform/onboard/host/CMakeLists.txt) and the [A5 backend sources][a5-backends].
 
 The transport-independent representation is shared: `CompletionToken` carries
 `backend_cookie`, a deferred completion entry is 32 bytes, and the 64-byte
@@ -280,26 +282,38 @@ See the completion and dispatch sources above and [A5 orchestration][a5-orch].
 ### Normal and fatal AICore retirement
 
 Both runtimes use a dedicated fatal latch, per-core retirement ownership,
-grouped EXIT signaling with a shared ACK deadline, register close/readback/drain,
-and an isolated GM return gate. AICore waits for that gate before returning;
-a timed-out, unacknowledged core is not released and requires host recovery.
+grouped EXIT signaling with a shared ACK deadline and an isolated GM return
+gate. AICore waits for that gate before returning. An unacknowledged core
+remains unreleased and requires host recovery.
 
-Stamped A2/A3 TMR confirms retirement with a Core-owned 64-bit GM epoch ACK.
-The Core clears that ACK before its startup report, including replay of the same
-prepared epoch, and publishes it after observing EXIT and completing preceding
-writes. It then only polls the separate CPU-owned post-close release epoch.
-A2/A3 HBG, unstamped A2/A3 TMR and A5 HBG/TMR use a reserved COND nonce chosen
+A2/A3 TMR uses a Core-owned GM `exit_ack`. The Core clears that word before
+publishing its startup report, including on replay, and sets it after observing
+EXIT and completing preceding writes.
+
+A5 HBG Calendar cores clear `Handshake::retired_lifecycle` before publishing
+their startup reports. On normal completion in `Start`, each accepted lane
+derives `EXIT` from `START`, self-clears `aicore_done` and `aicpu_ready`, flushes
+any nonzero work-window endpoints alongside `retired_lifecycle` in one
+writeback, and waits for `post_close_release` without polling for an `EXIT`
+broadcast (AICPU publishes `EXIT` on demand on fault/stall or when
+`args_dump`/chip swimlane uses supervisor supervision, releases only matching
+cores, skips register close/readback, and skips steady-state GM invalidation
+writes when markers are already zero). Rejected lanes withdraw their own
+`aicore_done` before returning.
+
+A2/A3 HBG, A5 TMR and non-calendar A5 HBG use a reserved COND nonce chosen
 to differ from the target physical core's retained value. Those cores complete
-preceding writes, echo the request once, then only poll the GM post-close gate.
-A5 HBG accepts EXIT before the request arrives by waiting for the request;
-its early-failure paths wait for current AICPU EXIT before reading the reused
-control. AICPU clears the entire 64-byte control before READY or EXIT.
-The retirement paths keep exclusive ownership, the shared deadline and
-close/readback/drain/release ordering; a silent core is not released.
+preceding writes and echo the request once.
+
+On register paths, AICPU closes each acknowledged window, reads it back
+and drains the close. All paths use a separate CPU-owned `post_close_release`
+gate for each core.
 See [the freshness contract](hardware/cache-coherency.md#exit-acknowledgement-freshness).
 
-The AICPU initializes the gate tail before handshake. Host descriptor copies
-exclude that tail on both platforms.
+The AICPU initializes the gate tail before handshake, except that steady-state
+A5 HBG Calendar reuse skips re-zeroing when the prior retired run's published
+lifecycle word advances monotonically to the next odd EXIT generation on the same
+allocation. Host descriptor copies exclude that tail on both platforms.
 
 The readiness handoff differs at this baseline. A2/A3 checks `reg_addr` and
 claims an initialized core with `core_retired_.exchange(true)`; a request for
@@ -317,58 +331,25 @@ platform register helpers ([A2/A3][a3-regs], [A5][a5-regs]).
 
 ### Joined native launch and error ownership
 
-Both TMR platforms advertise `joined_native_launch_supported_impl()`: a
-compatible successor can be submitted while its predecessor is live, but
-whole-operator device execution stays serial. Ordering waits for the
-predecessor's AICore end before the successor may reset the shared arena. Live
-preparation requires a prebuilt-arena cache hit; rebuilding or resizing that arena
-is refused while a predecessor owns it. In ProgramMode or KernelMode without
-diagnostics on bank zero, a preparation with no active native run initializes the arena synchronously
-and records initialization on the cache entry. Matching initialized entries omit
-metadata staging, without requiring a completed user run. Cache invalidation or
-replacement clears that proof. Observed execution errors and ineligible or ordered
-publications revoke readiness. A lane-managed run that omitted a cached arena upload
-while no native run was active revalidates that image after acquiring its execution
-claim and before submission.
-The prepared run records the cache entry generation along with the image addresses
-and size. Replacement or invalidation advances the generation, including replacement
-that keeps the same addresses and size. Revoking readiness preserves the generation.
-If an earlier result observer revoked readiness, the launch synchronously initializes
-the same image again under its exclusive claim. An invalid identity or failed copy,
-including capture refusal during the refresh, refuses launch before any user work is
-submitted. The caller must finalize and prepare again. Capture refusal during prepare
-preserves ordinary publication. A fresh synchronous initialization does not depend
-on an earlier run's image. Independent caller-owned models retain their prepared
-backing contract.
+Both TMR platforms advertise `joined_native_launch_supported_impl()`. The
+host can prepare a successor while its predecessor is live. Program and
+Kernel share the [TMR arena lifecycle](design/run-completion-fence.md#tmr-arena-lifetime).
+Worker initialization constructs the resident instance. A new independent
+recording receives its own instance when needed. The platform passes the
+layout and addresses in a single RTS control command per new allocation.
+Each invocation resets execution state at the recorded addresses.
 
-The claim keeps other executions out of the synchronous refresh. Result observers
-clear readiness atomically without taking the claim lock or reading mutable cache
-state. Launch revalidation handles revocations visible at its readiness check.
-An error first observed after that check falls outside this guarantee, even if
-the successor has yet to submit device work.
+On both A2/A3 and A5, a joined successor waits on the predecessor's
+whole-operator boundary on the successor's AICPU stream (the caller stream
+when supplied). The two runs need not share a FIFO. The successor records
+proof of wait consumption on that same stream before the entry fork orders
+its AICore work. A predecessor without a whole-operator boundary is not a
+valid join target.
 
-An A3 TMR Program preparation can also reuse an initialized arena while its
-predecessor is still active. It uses the device-side recovery recipe at entry
-after the predecessor boundary and does not require an exclusive host refresh.
-Preparations that cannot use either reuse path or initialize synchronously
-snapshot the complete host image. Launch publishes that image on its AICPU stream
-after the predecessor's whole-operator boundary and before the run descriptor.
-An enqueued image is not evidence that a captured graph has executed. The default
-image is approximately 24.7 MB per run; the run retains a host snapshot and pinned
-upload storage through its existing resource lifetime.
-
-The two construct that ordering differently, because their stream shapes differ.
-A5 aggregates, so a successor's AICPU payload enters one stream's FIFO behind
-the predecessor's whole-operator boundary record. A2/A3 keeps the AICPU and
-AICore streams distinct — the AICPU Run kernel spins in the handshake until the
-AICore workers publish, so the two must be dispatched concurrently — and splits
-the ordering across them: the successor's AICore stream takes an event wait on
-the predecessor's whole-operator boundary, while the successor's AICPU op is
-ordered by the AICPU stream's own FIFO behind the predecessor's payload, its
-own-AICore-boundary wait, its whole-operator marker and its boundary record. The
-own-AICore wait is queued *after* the AICPU payload for the handshake reason
-above, and a predecessor that published no whole-operator boundary is refused as
-a join target.
+The wait for a run's **own** AICore completion is separate. It follows the
+AICPU payload and precedes the whole-operator boundary record on the AICPU
+stream. On A2/A3 the AICPU Run kernel needs the AICore workers to publish
+during the handshake, so the two kernels must be able to run concurrently.
 
 Both therefore read failure details only from the run's own retained published
 result. A missing or short result leaves the execution error intact rather than
@@ -427,10 +408,7 @@ alone does not establish which platform's diagnostic policy is preferable.
 [a5-orch]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a5/runtime/tensormap_and_ringbuffer/runtime/orchestrator.cpp
 [a3-regs]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a2a3/platform/shared/aicpu/platform_regs.cpp
 [a5-regs]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a5/platform/shared/aicpu/platform_regs.cpp
-[a5-options]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a5/platform/onboard/host/CMakeLists.txt
 [a5-backends]: https://github.com/hw-native-sys/simpler/tree/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a5/runtime/tensormap_and_ringbuffer/runtime/backend/
-[builder]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/simpler_setup/runtime_builder.py
-[compiler]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/simpler_setup/kernel_compiler.py
 [runner]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/common/platform/onboard/host/device_runner_base.cpp
 [a3-affinity]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a2a3/platform/onboard/host/aicpu_affinity_select.cpp
 [a5-topology]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a5/platform/onboard/host/aicpu_topology_probe.h

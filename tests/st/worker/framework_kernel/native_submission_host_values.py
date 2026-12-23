@@ -53,6 +53,7 @@ def main():
             control_arg = worker.make_tensor_arg(control[1::2], shapes=(2,), strides=(2,), dtype=DataType.INT32)
             call_args, scalar_wrappers = helpers._arguments(tensors, (1.0, 0, 0, 0.0), host_control=control_arg)
             config = CallConfig()
+            config.outer_calendar_hash = 0
             ticket = worker.prepare_submission(
                 callable,
                 call_args,
@@ -61,7 +62,8 @@ def main():
                 keepalive=(source, output, stream, *buffers),
             )
             tickets.append(ticket)
-            config.aicpu_thread_num = 9999
+            # PMU without an output prefix is invalid if enqueue re-reads this config.
+            config.enable_pmu = 1
             control[1] = 19
             scalar_wrappers[0].value = 5.0
             call_args.clear()

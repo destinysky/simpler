@@ -31,12 +31,14 @@ def test_a5_hardware_jobs_run_automatically_only_for_affected_changes():
     )
     assert job["uses"] == "./.github/workflows/_ut-npu-a5.yml"
     assert json.loads(job["with"]["runs_on"]) == ["self-hosted", "a5"]
-    assert job["with"]["include_cann_examples"] == "true"
+    assert "include_cann_examples" not in job["with"]
+    assert "cann-smoke-a5" not in ci
     onboard = ci["st-onboard-a5"]
     assert onboard["uses"] == "./.github/workflows/_st-npu-a5.yml"
-    assert onboard["with"]["ref"] == "${{ github.sha }}"
+    assert onboard["with"]["ref"] == "${{ needs.detect-changes.outputs.checkout_sha }}"
     assert json.loads(onboard["with"]["runs_on"]) == ["self-hosted", "a5"]
-    assert onboard["with"]["include_dfx_smokes"] == "true"
+    assert onboard["with"]["include_dfx_smokes"] == "false"
+    assert ci["st-sim-a5"]["with"]["include_dfx_smokes"] == "true"
     framework = ci["st-framework-a5"]
     assert framework["needs"] == ["detect-changes", "pre-commit"]
     assert framework["if"] == (
@@ -47,8 +49,17 @@ def test_a5_hardware_jobs_run_automatically_only_for_affected_changes():
     for name in ("ut", "packaging-matrix", "st-sim-a5", "profiling-flags-smoke", "ut-a2a3", "st-onboard-a2a3"):
         assert name in ci
     daily = _workflow("daily")["jobs"]
-    assert "ut-a5" not in daily
-    assert "st-onboard-a5" in daily and "st-framework-a5" in daily
+    assert daily["ut-a5"]["uses"] == job["uses"]
+    assert daily["ut-a5"]["with"] == {
+        "runs_on": job["with"]["runs_on"],
+        "run_sdk": "false",
+        "run_hardware": "false",
+        "include_cann_examples": "true",
+    }
+    assert _workflow("_ut-npu-a5")["on"]["workflow_call"]["inputs"]["include_cann_examples"]["default"] == "false"
+    assert daily["st-onboard-a5"]["with"]["include_dfx_smokes"] == "true"
+    assert daily["st-sim-a5"]["with"]["include_dfx_smokes"] == "true"
+    assert "st-framework-a5" in daily
 
 
 def test_a5_test_scope_and_pinned_checkout_are_preserved():
@@ -71,7 +82,7 @@ def test_a5_test_scope_and_pinned_checkout_are_preserved():
         assert json.loads(suite["with"]["runs_on"]) == ["self-hosted", "a5"]
         assert suite["concurrency"]["cancel-in-progress"] == "false"
         assert suite["concurrency"]["queue"] == "max"
-    assert jobs["ut-a5"]["with"]["include_cann_examples"] == "true"
+    assert "include_cann_examples" not in jobs["ut-a5"]["with"]
     assert jobs["st-onboard-a5"]["with"]["include_dfx_smokes"] == "true"
     assert jobs["a5-result"]["needs"] == ["prepare", "ut-a5", "st-onboard-a5"]
     assert jobs["prepare"]["if"] == "false && github.ref == 'refs/heads/main'"
@@ -173,3 +184,25 @@ def test_hardware_admission_serializes_with_comment_recovery(command, workflow):
         "group": f"ci-command-status-{command}-${{{{ inputs.head_sha }}}}",
     }
     assert admission["permissions"]["statuses"] == "write"
+
+
+def test_pr_jobs_pin_the_original_event_revision():
+    jobs = _workflow("ci")["jobs"]
+    detector = _workflow("_detect-changes")
+    assert jobs["detect-changes"]["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
+    assert detector["jobs"]["detect"]["outputs"]["checkout_sha"] == "${{ github.sha }}"
+    outputs = detector["on"]["workflow_call"]["outputs"]
+    assert outputs["checkout_sha"]["value"] == "${{ jobs.detect.outputs.checkout_sha }}"
+    for name, job in jobs.items():
+        if name == "detect-changes":
+            continue
+        expected = "github.sha" if name == "pre-commit" else "needs.detect-changes.outputs.checkout_sha"
+        assert job["with"]["ref"] == "${{ " + expected + " }}", name
+        workflow = _workflow(Path(job["uses"]).stem)
+        checkouts = [
+            step
+            for target in workflow["jobs"].values()
+            for step in target["steps"]
+            if step.get("uses", "").startswith("actions/checkout@") and not step.get("with", {}).get("path")
+        ]
+        assert checkouts and all(step["with"]["ref"] == "${{ inputs.ref || github.sha }}" for step in checkouts), name

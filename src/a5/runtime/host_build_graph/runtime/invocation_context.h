@@ -21,7 +21,7 @@ struct GlobalContext {
     uint32_t async_present;
     uint64_t async_image_address;
     uint64_t async_image_bytes;
-    uint64_t async_run_epoch;
+    uint64_t async_generation;
     uint64_t async_group_offset;
     uint32_t async_group_index;
     uint32_t async_output_capture_refused;
@@ -44,11 +44,14 @@ namespace simpler::percounter {
 
 inline constexpr uint32_t PERCOUNTER_CONTEXT_SSBUF_OFFSET = 2816;
 inline constexpr uint32_t PERCOUNTER_CONTEXT_SSBUF_STRIDE = 64;
+// Byte offset from the lane's image address, checked against PercounterControl in wire_types.h.
+inline constexpr uint32_t PERCOUNTER_CONTROL_DMA_WORKSPACE_OFFSET = 920;
 
 struct PercounterInvocationContext {
     LocalContext local;
     GlobalContext global;
     uint32_t async_touched;  // Accessed by the kernel and scheduler on the same lane.
+    uint32_t kernel_error;   // Sticky until the next START. A failed lane cannot execute another row.
 };
 static_assert(sizeof(PercounterInvocationContext) == PERCOUNTER_CONTEXT_SSBUF_STRIDE);
 static_assert(

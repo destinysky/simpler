@@ -71,6 +71,7 @@ void core_args(
 template <typename Context, typename Tag>
 TaskId submit_producer(const Tensors &views, const ShapeConfig &config, Context context, Tag tag) {
     CoreTaskArgs producer;
+    producer.launch_spec.set_may_defer(true);
     core_args(producer, views, config, context, tag, 0);
     launch(producer, config);
     return rt_submit_task(kernels(config.mask), producer).task_id();
@@ -82,6 +83,7 @@ void submit_late_notifications(const Tensors &all, const ShapeConfig &config, Co
     TaskId preceding;
     for (int role = 0; role < 4; ++role) {
         CoreTaskArgs task;
+        task.launch_spec.set_may_defer(role == 0 || role == 2);
         core_args(task, all, config, context, tag, role);
         if (preceding.is_valid()) task.set_dependencies(&preceding, 1);
         preceding = rt_submit_aiv_task(2, task).task_id();
@@ -105,7 +107,7 @@ TaskId submit_graph(const Tensors &tensors, const ShapeConfig &config, uint64_t 
     for (const auto &tensor : tensors)
         invocation.add_no_dep(tensor);
     invocation.add_scalar(context, tag);
-    return rt_submit_graph(Body, invocation, config).task_id;
+    return rt_submit_graph(Body, invocation, config, simpler::hbg::GraphSubmitOptions{0}).task_id;
 }
 }  // namespace
 extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {

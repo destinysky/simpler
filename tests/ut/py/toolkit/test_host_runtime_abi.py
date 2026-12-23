@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import shutil
 import subprocess
 import sys
@@ -58,6 +59,50 @@ _ONBOARD_CASES = [
 ]
 
 
+@pytest.mark.parametrize(("arch", "variant", "runtime"), _ONBOARD_CASES)
+def test_adopted_buffer_failed_release_keeps_borrow_guard(arch, variant, runtime):
+    lib = ctypes.CDLL(str(_PROJECT_ROOT / "build" / "lib" / arch / variant / runtime / "libhost_runtime.so"))
+    lib.create_device_context.restype = ctypes.c_void_p
+    lib.destroy_device_context.argtypes = [ctypes.c_void_p]
+    lib.finalize_device.argtypes = [ctypes.c_void_p]
+    lib.committed_device_memory_ctx.argtypes = [ctypes.c_void_p]
+    lib.committed_device_memory_ctx.restype = ctypes.c_size_t
+    release_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    lib.device_adopt_caller_buffer_ctx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        release_type,
+        ctypes.c_void_p,
+    ]
+    lib.device_borrow_caller_buffers_ctx.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64]
+    lib.device_release_caller_buffers_ctx.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int]
+    lib.device_free_caller_buffer_ctx.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    failed = [True]
+
+    @release_type
+    def release(storage, base):
+        return -1000 if failed[0] else 0
+
+    ctx = lib.create_device_context()
+    span = (ctypes.c_uint64 * 2)(0x10000, 64)
+    token = (1 << 63) + 1
+    try:
+        before = lib.committed_device_memory_ctx(ctx)
+        assert lib.device_adopt_caller_buffer_ctx(ctx, span[0], 64, 4096, release, None) == 0
+        assert lib.committed_device_memory_ctx(ctx) == before + 4096
+        assert lib.device_free_caller_buffer_ctx(ctx, span[0]) != 0
+        assert lib.device_borrow_caller_buffers_ctx(ctx, span, 1, token) == 0
+        assert lib.finalize_device(ctx) != 0
+        lib.destroy_device_context(ctx)
+    finally:
+        failed[0] = False
+        lib.device_release_caller_buffers_ctx(ctx, token, 0)
+        assert lib.finalize_device(ctx) == 0
+        lib.destroy_device_context(ctx)
+
+
 def _defined_external_symbols(path: Path) -> set[str]:
     if sys.platform == "darwin":
         command = ["nm", "-gU", str(path)]
@@ -84,6 +129,45 @@ def test_host_runtime_exports_required_pipeline_symbols(arch: str, variant: str,
 
     assert _NEWLY_REQUIRED_PIPELINE_SYMBOLS <= symbols, sorted(_NEWLY_REQUIRED_PIPELINE_SYMBOLS - symbols)
     assert _KERNEL_MODE_SYMBOLS <= symbols, sorted(_KERNEL_MODE_SYMBOLS - symbols)
+    assert ("bind_worker_comm_ctx" in symbols) == (variant == "onboard")
+    domain_binding_symbols = {
+        "acquire_hbg_urma_run",
+        "comm_defer_domain_release_vote",
+        "comm_defer_destroy_vote",
+    }
+    if arch == "a5" and variant == "onboard":
+        assert domain_binding_symbols <= symbols, sorted(domain_binding_symbols - symbols)
+        ctypes.CDLL(str(runtime_path))
+    else:
+        assert symbols.isdisjoint(domain_binding_symbols)
+    if arch == "a5" and runtime == "host_build_graph":
+        assert "simpler_a5_calendar_host_contract_version" in symbols
+        if variant == "onboard":
+            lib = ctypes.CDLL(str(runtime_path))
+            lib.simpler_a5_calendar_host_contract_version.restype = ctypes.c_uint32
+            assert lib.simpler_a5_calendar_host_contract_version() == 1
+        else:
+            sim_context = next((_PROJECT_ROOT / "build" / "lib").glob("libcpu_sim_context.*"), None)
+            if sim_context is not None and sim_context.is_file():
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import ctypes, sys; "
+                        "ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL); "
+                        "lib = ctypes.CDLL(sys.argv[2]); "
+                        "lib.simpler_a5_calendar_host_contract_version.restype = ctypes.c_uint32; "
+                        "assert lib.simpler_a5_calendar_host_contract_version() == 1",
+                        str(sim_context),
+                        str(runtime_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert result.returncode == 0, result.stdout + result.stderr
+    else:
+        assert "simpler_a5_calendar_host_contract_version" not in symbols
     assert symbols.isdisjoint(_REMOVED_AMBIENT_SELECTION_SYMBOLS), sorted(symbols & _REMOVED_AMBIENT_SELECTION_SYMBOLS)
 
 

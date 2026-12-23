@@ -55,11 +55,13 @@ def _run_controls(  # noqa: PLR0913 -- explicit fields exercise the native contr
     rdma_local_ip="",
     host_shm_name="",
     abort_initialization=False,
+    release_results=None,
 ):
     cw = MagicMock(
         spec_set=(
             "comm_init",
             "comm_alloc_domain_windows",
+            "comm_query_domain_fabric_handle",
             "comm_release_domain_windows",
             "comm_abort_domain_windows",
             "set_exported_device_regions_live",
@@ -68,7 +70,9 @@ def _run_controls(  # noqa: PLR0913 -- explicit fields exercise the native contr
         )
     )
     cw.comm_init.side_effect = init_results
+    cw.comm_release_domain_windows.side_effect = release_results
     cw.comm_alloc_domain_windows.return_value = (0xC7, 0xB000, 4096)
+    cw.comm_query_domain_fabric_handle.return_value = b""
     responses = []
     owner = worker_mod.mint_owner_instance_id()
     store = ProviderRegionStore(
@@ -112,7 +116,7 @@ def _run_controls(  # noqa: PLR0913 -- explicit fields exercise the native contr
         release_buf = release_request.buf
         assert release_buf is not None
         worker_mod._DOMAIN_REQ_HEADER.pack_into(release_buf, 0, 7, 1, 0, int(abort_initialization), 0)
-        reply = allocate(worker_mod._DOMAIN_REPLY_HEADER.size)
+        reply = allocate(worker_mod._DOMAIN_REPLY_HEADER.size + worker_mod._DOMAIN_REPLY_FABRIC.size)
         with memoryview(bytearray(worker_mod.mailbox_size(1))) as mailbox:
             address = ctypes.addressof(ctypes.c_char.from_buffer(mailbox))
 
@@ -184,6 +188,23 @@ def _run_controls(  # noqa: PLR0913 -- explicit fields exercise the native contr
     return cw, responses, published
 
 
+def test_release_deferral_uses_structured_mailbox_result_and_allows_retry(monkeypatch):
+    cw, responses, _ = _run_controls(
+        monkeypatch,
+        [0x1234],
+        [
+            worker_mod._CTRL_COMM_INIT,
+            worker_mod._CTRL_ALLOC_DOMAIN,
+            worker_mod._CTRL_RELEASE_DOMAIN,
+            worker_mod._CTRL_RELEASE_DOMAIN,
+        ],
+        release_results=[worker_mod.CommTeardownDeferred("rank still holds an active lease"), None],
+    )
+    assert [err for err, _ in responses] == [0, 0, worker_mod.MAILBOX_ERROR_DEFERRED, 0]
+    assert "rank still holds an active lease" in responses[2][1]
+    assert cw.comm_release_domain_windows.call_count == 2
+
+
 def test_unpublished_domain_abort_reaches_the_creating_chip(monkeypatch):
     cw, responses, _ = _run_controls(
         monkeypatch,
@@ -229,6 +250,30 @@ def test_bootstrap_handle_is_forwarded_without_mutating_runtime(monkeypatch):
     cold.comm_init.assert_not_called()
     cold.comm_alloc_domain_windows.assert_not_called()
     cold.comm_release_domain_windows.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mailbox", "host_name", "workspace_mask", "retention"),
+    [(False, b"host", 0, 1), (True, b"", 0, 1), (True, b"host", 1, 1), (True, b"host", 0, 2)],
+    ids=["direct-mpi", "device", "workspace", "invalid-flag"],
+)
+def test_child_rejects_invalid_host_retention_before_allocation(mailbox, host_name, workspace_mask, retention):
+    chip = MagicMock()
+    header = worker_mod._DOMAIN_REQ_HEADER
+    request = SharedMemory(create=True, size=header.size + 4 + worker_mod._CTRL_SHM_NAME_BYTES)
+    try:
+        buf = request.buf
+        assert buf is not None
+        header.pack_into(buf, 0, 7, 1, 0, 64, 0)
+        struct.pack_into("<I", buf, worker_mod._DOMAIN_WORKSPACE_MASK_OFFSET, workspace_mask)
+        struct.pack_into("<I", buf, worker_mod._DOMAIN_RETAIN_HOST_OFFSET, retention)
+        struct.pack_into("<I32s", buf, header.size, 0, host_name)
+        with pytest.raises(ValueError, match="Host domain retention"):
+            worker_mod._allocate_native_windows(chip, request.name, "unused", 1, mailbox=mailbox)
+        chip.comm_alloc_domain_windows.assert_not_called()
+    finally:
+        request.close()
+        request.unlink()
 
 
 @pytest.mark.parametrize("workspace_mask", [1, 2, 3, 4])

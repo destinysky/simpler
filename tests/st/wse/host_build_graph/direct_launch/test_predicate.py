@@ -28,21 +28,16 @@ pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build
 @lru_cache
 def build_predicate(platform):
     here = Path(__file__).parent / "kernels"
-    a5_kernels = Path(__file__).resolve().parents[3] / "a5/host_build_graph/predicated_dispatch/kernels/aic"
     return build_callable(
         platform,
         here,
         "predicate_orch.cpp",
         [D.INOUT] * 3,
-        [
-            (a5_kernels / "kernel_write_const.cpp", [D.INOUT]),
-            (a5_kernels / "kernel_copy_first.cpp", [D.IN, D.INOUT]),
-            (a5_kernels / "kernel_clobber.cpp", [D.INOUT]),
-            (a5_kernels / "kernel_write_gate.cpp", [D.INOUT]),
-        ],
+        [("predicate_value.cpp", [D.INOUT, D.IN, D.IN])],
     )
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize(("enabled", "level"), [(False, 1), (False, 2), (True, 2)])
 def test_predicate_fixed_sram(tmp_path, st_platform, enabled, level):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)

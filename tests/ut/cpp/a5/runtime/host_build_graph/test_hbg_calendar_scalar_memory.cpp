@@ -22,20 +22,22 @@ struct ProfileCompilation<> {
 }  // namespace
 }  // namespace simpler::percounter
 
-#include "scheduler/async_completion.h"
-#include "scheduler/ssbuf.h"
+#include "lane_loop.h"
+#include "../urma_queue_fixture.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <vector>
 
 void exercise_unprofiled_memory_helpers();
+CompletionPollResult poll_unprofiled_urma(const CompletionToken &token, const UrmaRunBinding &domain);
 
 namespace {
 using namespace simpler::percounter;
 
 struct Observation {
-    std::array<uint64_t, 64> words{};
+    std::array<uint64_t, 256> words{};
     PercounterProfileBuffer header{};
     PercounterScalarTrace trace{};
     PercounterScalarBinding binding;
@@ -84,11 +86,82 @@ TEST(PercounterScalarMemory, SimulatedSynchronizationTokensRetainEveryAccess) {
     EXPECT_EQ(observation.phases(), (std::vector{ProfilePhase::SsbufStore, ProfilePhase::SsbufLoad}));
 }
 
+TEST(PercounterScalarMemory, UrmaPollingKeepsTheCallersTracePolicy) {
+    simpler::test::UrmaQueueFixture queues;
+    UrmaRowOwner owners[simpler::test::kRows]{};
+    const UrmaRunBinding domain{queues.addr(),           queues.workspace_size(), reinterpret_cast<uint64_t>(owners), 1,
+                                queues.info.rowsPerPeer, queues.info.rankCount,   queues.info.jettiesPerCore};
+    Observation observation;
+    queues.set_cqe(0, 0, true);
+    CompletionToken token{1, 1, COMPLETION_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, queues.addr()};
+    ASSERT_EQ(poll_unprofiled_urma(token, domain).state, CompletionPollState::READY);
+    EXPECT_TRUE(observation.phases().empty());
+
+    queues.set_cqe(0, 1, true);
+    token.addr = token.expected_value = 2;
+    ASSERT_EQ(poll_urma(token, domain, 1).state, CompletionPollState::READY);
+    EXPECT_EQ(owners[0].verified_targets, (uint64_t{2} << 32) | 2);
+    const auto phases = observation.phases();
+    EXPECT_GT(std::count(phases.begin(), phases.end(), ProfilePhase::BypassLoad), 0);
+    EXPECT_GT(std::count(phases.begin(), phases.end(), ProfilePhase::AtomicStoreIssue), 0);
+}
+
+TEST(PercounterScalarMemory, BusyUrmaRowSkipsCasAcrossProbeBoundaryAndListRescan) {
+    simpler::test::UrmaQueueFixture queues;
+    UrmaRowOwner owners[simpler::test::kRows]{};
+    const UrmaRunBinding domain{queues.addr(),           queues.workspace_size(), reinterpret_cast<uint64_t>(owners), 1,
+                                queues.info.rowsPerPeer, queues.info.rankCount,   queues.info.jettiesPerCore};
+    const CompletionToken token{1, 1, COMPLETION_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, queues.addr()};
+    PercounterControl control{};
+    PercounterAsyncCompletion groups[2]{};
+    LaneConfig cfg{};
+    cfg.control = &control;
+    cfg.async_completions = groups;
+    cfg.async_completion_capacity = 2;
+    groups[0].next = 2;
+    groups[0].pending_mask = 1;
+    groups[0].calendar_defer_owner = percounter_calendar_owner_id(cfg);
+    alignas(32) uint32_t done = 0;
+    CalendarUrmaFastPoll fast{};
+    fast.ref = 1;
+    fast.completion = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    ASSERT_EQ(poll_urma(token, domain, 1, &fast.urma).state, CompletionPollState::PENDING);
+    ASSERT_TRUE(fast.urma.valid());
+
+    // The publisher advanced CQ tail but still owns the row until SQ tail is visible.
+    queues.set_cqe(0, 0, true);
+    owners[0].value = UrmaRowOwner::publishing;
+    queues.cq_tail[0] = 1;
+    fast.polls = CALENDAR_URMA_PROBE_INTERVAL - 2;
+    Observation observation;
+    auto attempts = [&] {
+        const auto phases = observation.phases();
+        return std::count(phases.begin(), phases.end(), ProfilePhase::AtomicCas);
+    };
+    ASSERT_EQ(percounter_calendar_probe_urma(cfg, 0, fast), CalendarUrmaStep::Pending);
+    ASSERT_EQ(attempts(), 1);
+    ASSERT_EQ(percounter_calendar_probe_urma(cfg, 0, fast), CalendarUrmaStep::Pending);
+    ASSERT_EQ(percounter_calendar_probe_urma(cfg, 0, fast), CalendarUrmaStep::Scan);
+    uint64_t cursor = 1;
+    ASSERT_TRUE(percounter_calendar_service_defer(cfg, 0, &cursor, &fast));
+    EXPECT_EQ(cursor, 2U);
+    EXPECT_EQ(attempts(), 1);
+    EXPECT_EQ(done, 0U);
+
+    queues.cq_doorbell[0] = queues.sq_tail[0] = 1;
+    owners[0].value = 0;
+    ASSERT_EQ(percounter_calendar_probe_urma(cfg, 0, fast), CalendarUrmaStep::Scan);
+    EXPECT_EQ(attempts(), 2);
+    EXPECT_EQ(fast.ref, 0U);
+    EXPECT_EQ(done, 1U);
+    EXPECT_EQ(control.async_settled, 1U);
+}
+
 TEST(PercounterScalarMemory, RejectsCompletionTypesTheLaneCannotStore) {
     CompletionToken urma{};
     urma.completion_type = static_cast<int32_t>(simpler::comm::async::CompletionType::URMA_EVENT_HANDLE);
     CompletionToken rdma{};
-    rdma.completion_type = static_cast<int32_t>(simpler::comm::async::CompletionType::RDMA_EVENT_HANDLE);
+    rdma.completion_type = static_cast<int32_t>(simpler::comm::async::CompletionType::RDMA_QUEUE_TARGET);
     const auto urma_result = percounter_poll_valid_completion(urma);
     const auto rdma_result = percounter_poll_valid_completion(rdma);
     EXPECT_EQ(urma_result.state, CompletionPollState::FAILED);

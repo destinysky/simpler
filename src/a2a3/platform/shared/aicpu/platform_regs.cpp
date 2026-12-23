@@ -86,9 +86,7 @@ int32_t platform_retire_aicore_group(
     }
     if (count > PLATFORM_MAX_CORES || (count != 0 && targets == nullptr)) return -1;
     for (size_t i = 0; i < count; ++i) {
-        if (targets[i].reg_addr == 0 || targets[i].teardown == nullptr ||
-            (targets[i].expected_epoch != 0 && targets[i].retired_epoch == nullptr))
-            return -1;
+        if (targets[i].reg_addr == 0 || targets[i].teardown == nullptr) return -1;
     }
 
     // COND can retain a prior launch's EXITED or nonce. Only this physical
@@ -96,16 +94,18 @@ int32_t platform_retire_aicore_group(
     // The unique retirement owner selects a value different from that actual
     // retained value, so only a response to this request can acknowledge exit.
     uint32_t exit_requests[PLATFORM_MAX_CORES];
+    bool wrote_exit_request = false;
     for (size_t i = 0; i < count; ++i) {
-        if (targets[i].expected_epoch != 0) continue;
+        if (targets[i].exit_ack != nullptr) continue;
         const uint32_t old_cond = static_cast<uint32_t>(read_reg(targets[i].reg_addr, RegId::COND));
         const uint32_t request = old_cond == AICORE_EXIT_NONCE_0 ? AICORE_EXIT_NONCE_1 : AICORE_EXIT_NONCE_0;
         exit_requests[i] = request;
         __atomic_store_n(&targets[i].teardown->exit_request, request, __ATOMIC_RELAXED);
+        wrote_exit_request = true;
     }
     // The request is Normal memory and EXIT is posted Device memory. Publish
     // every request before any core can observe the EXIT that asks for it.
-    wmb();
+    if (wrote_exit_request) wmb();
 
     // Broadcast to the whole group before waiting on any member, so the cores
     // drain concurrently and a dead core's wait does not serialize behind the
@@ -135,8 +135,8 @@ int32_t platform_retire_aicore_group(
                 state[i] = ExitState::WaitingForAck;
             }
             const bool matches =
-                targets[i].expected_epoch != 0 ?
-                    __atomic_load_n(targets[i].retired_epoch, __ATOMIC_ACQUIRE) == targets[i].expected_epoch :
+                targets[i].exit_ack != nullptr ?
+                    __atomic_load_n(targets[i].exit_ack, __ATOMIC_ACQUIRE) == AICORE_EXIT_ACKNOWLEDGED :
                     static_cast<uint32_t>(read_reg(targets[i].reg_addr, RegId::COND)) == exit_requests[i];
             if (matches) {
                 state[i] = ExitState::Acknowledged;
@@ -176,11 +176,7 @@ int32_t platform_retire_aicore_group(
     // the caller can name them; the host recovery path owns them from here.
     for (size_t i = 0; i < count; ++i) {
         if (state[i] == ExitState::Acknowledged) {
-            if (targets[i].expected_epoch != 0) {
-                __atomic_store_n(&targets[i].teardown->release_epoch, targets[i].expected_epoch, __ATOMIC_RELAXED);
-            } else {
-                __atomic_store_n(&targets[i].teardown->post_close_release, AICORE_POST_CLOSE_RELEASE, __ATOMIC_RELAXED);
-            }
+            __atomic_store_n(&targets[i].teardown->post_close_release, AICORE_POST_CLOSE_RELEASE, __ATOMIC_RELAXED);
         }
         if (released != nullptr) released[i] = state[i] == ExitState::Acknowledged;
     }

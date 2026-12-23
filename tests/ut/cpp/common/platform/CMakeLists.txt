@@ -41,17 +41,9 @@ endmacro()
 platform_case(test_incore_state.cpp PER_ARCH
     SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/aicore/incore_state.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/support/incore_state/vector.cpp
-    INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR}
+    INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR} ${SIMPLER_SRC}/@arch@/platform/onboard/aicore
+    INCLUDES_BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/support/incore_state
     DEFINES __CCE_AICORE__=1)
-foreach(arch a2a3 a5)
-    set(target test_${arch}_incore_state)
-    target_include_directories(${target} BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support/incore_state)
-    if(arch STREQUAL "a2a3")
-        target_compile_definitions(${target} PRIVATE __NPU_ARCH__=2201)
-    else()
-        target_compile_definitions(${target} PRIVATE __NPU_ARCH__=3510)
-    endif()
-endforeach()
 
 # Hand a PMU case the arch discriminator it needs, for every runtime the case
 # was built against. a5 declares write_reg out-of-line with a 64-bit value
@@ -74,9 +66,9 @@ platform_case(test_aicore_tls_keys.cpp PER_ARCH PER_RUNTIME
 
 foreach(arch a2a3 a5)
     if(arch STREQUAL "a2a3")
-        set(key_count 6)
+        set(key_count 5)
     else()
-        set(key_count 10)
+        set(key_count 9)
     endif()
     foreach(runtime ${SIMPLER_RUNTIMES})
         simpler_runtime_tag("${runtime}" tag)
@@ -170,6 +162,7 @@ platform_single_case(test_sim_run_completion.cpp
 # RegisterCallableArgs lives in the arch platform headers, and a2a3's
 # kernel_args.h is not a5's, so the POD shape this checks is checked per arch.
 platform_case(test_runtime_orch_so.cpp PER_ARCH)
+platform_case(test_execution_gate.cpp PER_ARCH)
 
 # Both compile the host logger alongside themselves, so they take the platform
 # stubs without the log group — the one entry unified_log_host.cpp replaces.
@@ -186,43 +179,6 @@ platform_single_case(test_memory_allocator.cpp
     SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/sim/host/memory_allocator.cpp ${HOST_LOG_TEST_SOURCES}
     INCLUDES ${SIMPLER_LOG_DIR})
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_library(ccu_native_test_module SHARED support/ccu_native_test_module.cpp)
-    target_include_directories(ccu_native_test_module PRIVATE ${SIMPLER_SRC}/common)
-    add_library(ccu_native_test_module_other SHARED support/ccu_native_test_module.cpp)
-    target_include_directories(ccu_native_test_module_other PRIVATE ${SIMPLER_SRC}/common)
-    target_compile_definitions(ccu_native_test_module_other PRIVATE CCU_TEST_ENTRY_RESULT=33)
-
-    platform_single_case(test_ccu_native_module.cpp
-        SOURCES ${SIMPLER_SRC}/common/platform_comm/ccu/ccu_native_module.cpp
-        LINK ccu_native_test_module ${CMAKE_DL_LIBS}
-        DEPENDS ccu_native_test_module ccu_native_test_module_other)
-    target_compile_definitions(test_ccu_native_module PRIVATE
-        CCU_TEST_OTHER_MODULE_PATH="$<TARGET_FILE:ccu_native_test_module_other>")
-    set_target_properties(test_ccu_native_module PROPERTIES ENABLE_EXPORTS ON)
-else()
-    simpler_ut_exclude_case(test_ccu_native_module.cpp)
-endif()
-
-simpler_ut_platform_case(test_ccu_domain_registration.cpp SINGLE BARE
-    SOURCES ${SIMPLER_SRC}/common/platform_comm/ccu/ccu_domain_registration.cpp
-    INCLUDES ${SIMPLER_SRC}/common)
-
-simpler_ut_platform_case(test_ccu_domain_owner.cpp SINGLE BARE
-    SOURCES
-        ${SIMPLER_SRC}/common/platform_comm/ccu/ccu_domain_owner.cpp
-        ${SIMPLER_SRC}/common/platform_comm/ccu/ccu_run_lifecycle.cpp
-    INCLUDES ${SIMPLER_SRC}/common)
-
-simpler_ut_platform_case(test_ccu_run_lifecycle.cpp SINGLE BARE
-    SOURCES ${SIMPLER_SRC}/common/platform_comm/ccu/ccu_run_lifecycle.cpp
-    INCLUDES ${SIMPLER_SRC}/common)
-
-simpler_ut_platform_case(test_ccu_completion.cpp SINGLE BARE
-    INCLUDES ${SIMPLER_SRC}/common)
-
-simpler_ut_platform_case(test_ccu_device_submission.cpp SINGLE BARE
-    INCLUDES ${SIMPLER_SRC}/common)
 # ReportedPool lifecycle: host-only, with the sim allocator as its byte source.
 platform_single_case(test_reported_pool.cpp
     SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/sim/host/memory_allocator.cpp ${HOST_LOG_TEST_SOURCES}
@@ -553,6 +509,7 @@ add_device_phase_capture_test(test_device_phase_capture_compile_off 0 1 0)
 # ---------------------------------------------------------------------------
 
 platform_case(test_runtime_timeout_config.cpp PER_ARCH)
+platform_case(test_device_time.cpp PER_ARCH)
 
 # Both axes for all four PMU cases: the records they build carry the runtime's
 # TaskId, so each resolves its bare "task_id.h" to the runtime it was built for.
@@ -656,6 +613,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 platform_case(test_args_dump_retained_runs.cpp PER_ARCH PER_RUNTIME
+    PYUT_EXPORT args_dump_retained_runs
     SOURCES
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/args_dump_collector.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/args_dump_retained_runs.cpp
@@ -1027,6 +985,7 @@ set(NATIVE_ADMISSION_SOURCES
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/aicore_pmu_lease.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/c_api_shared.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/device_runner_helpers.cpp
+    ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/kernel_platform_ops.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/device_phase_capture.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/run_retention_probe.cpp
     ${SIMPLER_SRC}/@arch@/platform/onboard/host/memory_allocator.cpp
@@ -1071,7 +1030,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 if(TARGET test_a5_hbg_native_admission)
     target_sources(test_a5_hbg_native_admission PRIVATE
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/profiling.cpp)
+        ${A5_HBG_CALENDAR_SOURCES}
+        ${A5_HBG_DIR}/host/profiling.cpp)
 endif()
 tmr_case(test_native_admission.cpp
     SOURCES ${NATIVE_ADMISSION_SOURCES}
@@ -1153,11 +1113,8 @@ simpler_ut_cases(platform_single_case
     test_run_caller_order.cpp
     test_run_completion_fence.cpp
     test_scratch_pool.cpp
-    test_run_drain_decision.cpp
     test_run_drain_result_separation.cpp
     test_run_outcome_decision.cpp
-    test_run_progress_slots.cpp
-    test_run_shadow_consumer_evidence.cpp
     test_run_stream_pair.cpp
     test_teardown_proof.cpp
     test_teardown_recorder.cpp
@@ -1293,6 +1250,12 @@ endforeach()
 else()
     simpler_ut_exclude_case(test_incore_dispatch.cpp)
     simpler_ut_exclude_case(test_abort_aicore_startup.cpp)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    platform_single_case(test_executor_binary_abi.cpp)
+else()
+    simpler_ut_exclude_case(test_executor_binary_abi.cpp)
 endif()
 
 simpler_ut_glob_cases(platform_case_without_axes)

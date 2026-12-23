@@ -20,8 +20,7 @@
  *
  * bind_callable_to_runtime_impl:
  *   - Gives host-memory tensor arguments slices of the pipeline slot's retained
- *     temporary buffer, copies every readable input H2D, and records one lease
- *     each with its transfer directions. The copy is here rather than in
+ *     temporary buffer and copies readable inputs H2D. The copy is here rather than in
  *     copy_in_run_inputs_impl because the orchestration entry below reads these
  *     tensors while it builds the graph
  *   - Runs the resolved orchestration entry to build the graph
@@ -30,10 +29,10 @@
  * copy_back_run_outputs_impl / release_run_bindings_impl:
  *   - Copies OUTPUT/INOUT tensors back from device to host (read-only inputs
  *     are skipped)
- *   - Releases the run's leases. The slices are no-ops: the retained buffer
- *     outlives the run and is freed once at Worker finalization.
+ *   - Ends the borrow of the accepted arguments. The platform owns the staging block.
  */
 
+#include "common/calendar_start_gate.h"
 #include "host/scheduler_notification_address.h"
 #include "host/scheduler_notifications.h"
 
@@ -53,7 +52,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cctype>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -90,6 +88,7 @@
 #include "host_build_graph/runtime.h"
 #include "state.h"
 #include "../../../../common/runtime_status/error_log.h"
+#include "runtime_status/kernel_validation_log.h"
 #include "../../../../common/task_interface/call_config.h"
 #include "../../../../common/worker/runtime_c_api.h"
 #include "callable.h"
@@ -104,9 +103,9 @@
 #include "host/kernel_pipeline_contract.h"
 #include "utils/device_arena.h"
 #include "utils/retained_temp_bump.h"
+#include "utils/retained_temp_transfer.h"
 #include "utils/temp_buffer_plan.h"
 #include "utils/program_tensor_args.h"
-#include "utils/tensor_lease_release.h"
 #include "prepare_callable_common.h"
 
 // This file returns both kinds of negative status — a latched device code
@@ -120,14 +119,6 @@ static_assert(
         PTO_RUNTIME_ERR_BASE < -PTO_RUNTIME_LATCHED_CODE_MAX,
     "host-side C API codes must stay below the negation of every latched device code"
 );
-/**
- * Run-resource sets a kernel-mode context of this runtime declares.
- *
- * A separate number from the program declaration below: `simpler_kernel_mode_init`
- * validates this contract and discards it, so the two are independent
- * declarations rather than one capability read twice.
- */
-static constexpr uint32_t kKernelPipelineDepth = 2;
 
 extern "C" const PipelineContract *get_pipeline_contract(void) {
     // Each launch supplies its initial image. Ordered executions share the
@@ -147,13 +138,16 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     return &contract;
 }
 
-extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, PipelineContract *out) {
+extern "C" uint32_t simpler_a5_calendar_host_contract_version(void) {
+    return SIMPLER_A5_CALENDAR_HOST_CONTRACT_VERSION;
+}
+
+extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
     if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    if (config == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    // Retained preparations keep the shared heap allocation alive. Kernel's
-    // resource-set capacity remains independent of the program path's depth.
+    if (const int rc = validate_program_runtime_env_impl(runtime_env); rc != 0) return rc;
+    // Both modes share the slot directory. Retained preparations keep the
+    // heap allocation alive while caller ordering protects its contents.
     *out = *get_pipeline_contract();
-    out->pipeline_depth = kKernelPipelineDepth;
     return 0;
 }
 
@@ -175,30 +169,34 @@ extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
     return 0;
 }
 
+extern "C" int runtime_calendar_pgo_supported_impl() { return 1; }
+
+extern "C" int
+set_run_calendar_start_gate_impl(Runtime *runtime, uint64_t local_address, uint64_t config_address, uint64_t epoch) {
+    if (local_address == 0 || local_address % CALENDAR_START_GATE_ALIGNMENT != 0 ||
+        local_address > UINT64_MAX - CALENDAR_START_GATE_CONFIG_OFFSET ||
+        config_address != local_address + CALENDAR_START_GATE_CONFIG_OFFSET || epoch == 0)
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    runtime->dev.calendar_start_gate_local = local_address;
+    runtime->dev.calendar_start_gate_config = config_address;
+    runtime->dev.calendar_start_gate_epoch = epoch;
+    return 0;
+}
+
 extern "C" int joined_native_launch_supported_impl(void) {
     // A queued device event wait orders use of the shared heap and scheduler scratch.
     return 1;
 }
 
 extern "C" int joined_diagnostic_launch_supported_impl(void) {
-    // Every diagnostic producer this runtime admits can hold two runs open.
-    // Argument dumping is admitted only on the AICore-scheduler route.
-    // Every producer stamps the run epoch its AICPU op
-    // was launched with onto the buffer it publishes, and settles that run's
-    // own accounting into the terminal bank its pipeline slot reserves, so the
-    // host tells the two apart by identity rather than by arrival order.
-    //
-    // AicoreLifecycle initializes and settles each run's diagnostics across
-    // its init and shutdown partitions.
+    // Each recording owns a terminal bank through collection. Argument
+    // dumping is available only on the AICore scheduler route.
     return 1;
 }
 
 extern "C" int args_dump_capture_supported_impl(void) { return 1; }
 
-// RuntimeEnv (call_config.h) is the cross-runtime ABI for per-ring config and
-// carries RUNTIME_ENV_RING_COUNT slots, shared with tensormap_and_ringbuffer.
-// host_build_graph keeps one task table and reads slot 0, so it only needs the ABI
-// to carry at least one.
+// HBG uses the first entry of the worker's capacity arrays.
 static_assert(RUNTIME_ENV_RING_COUNT >= 1, "RuntimeEnv must carry the slot host_build_graph reads");
 
 // Host monotonic clock, shared with the record pool so spans and records can be
@@ -340,66 +338,22 @@ static void record_bind_phase(
     );
 }
 
-// The ring sizes were once settable process-wide through PTO2_RING_TASK_WINDOW /
-// PTO2_RING_HEAP. They are per task now, through CallConfig.runtime_env, and
-// nothing reads those names. Exporting one is therefore a silent
-// misconfiguration -- the run takes the compile-time default and the requested
-// sizing appears nowhere -- so it is reported once per bind.
-static void warn_on_retired_ring_env() {
-    static constexpr const char *kRetired[] = {"PTO2_RING_TASK_WINDOW", "PTO2_RING_HEAP"};
-    for (const char *name : kRetired) {
-        if (std::getenv(name) != nullptr) {
-            LOG_WARN("%s is no longer read; size the rings per task via CallConfig.runtime_env", name);
-        }
-    }
-}
-
-// A RuntimeEnv knob array points into the #pragma pack(1) wire struct
-// (call_config.h), so its uint64_t entries are only byte-aligned — runtime_env
-// sits at offset 28 in CallConfig (after 7 int32_t), i.e. 4-byte but not 8-byte
-// aligned. Reading them as `base[idx]` is an unaligned 8-byte load: UB, and fatal
-// under UBSan (-fsanitize=alignment). Copy the bytes out instead. A null base
-// means "no per-task overrides" -> 0 (unset).
-static uint64_t read_ring_override(const uint64_t *base, int idx) {
+// Bind can receive packed arrays. Copy the first entry without assuming alignment.
+static uint64_t read_ring_override(const uint64_t *base) {
     if (base == nullptr) {
         return 0;
     }
     uint64_t value;
-    std::memcpy(&value, base + idx, sizeof(value));
+    std::memcpy(&value, base, sizeof(value));
     return value;
 }
 
-// ring_task_window points at the first slot of a per-ring array in the RuntimeEnv
-// wire struct (0 = unset); hbg keeps one task table and reads slot 0. A per-task
-// entry wins over the compile-time default, and there is nothing between them.
-//
-// The heap takes no configuration: its device region is committed after
-// orchestration, sized to what the graph turned out to need, so there is nothing
-// to resolve up front. RuntimeEnv::ring_heap stays the reclaiming runtime's knob;
-// this function does not resolve it, and the caller reads it only to warn that it
-// reaches nothing here.
 static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64_t *task_capacity) {
-    *task_capacity = CHIP_DEFAULT_GRAPH_TASKS;
+    const uint64_t override_value = read_ring_override(ring_task_window);
+    *task_capacity = override_value == 0 ? CHIP_DEFAULT_GRAPH_TASKS : override_value;
 
-    warn_on_retired_ring_env();
-
-    const uint64_t override_value = read_ring_override(ring_task_window, 0);
-    if (override_value != 0) {
-        *task_capacity = override_value;
-    }
-
-    // Any positive count is usable: a task ref indexes its slot directly, so no slot
-    // lookup masks with this value. The power-of-two, >= 4 requirement belongs to
-    // tensormap_and_ringbuffer, which does mask there, and is enforced in that
-    // runtime's own resolve; neither the RuntimeEnv setter nor Worker.run constrains
-    // the value, so this bound is the only one a ring_task_window passes through.
-    //
-    // The upper bound is the one place a task id IS masked: a sub-task's id carries
-    // its modular task's local id in a fixed-width parent field, and that mint masks
-    // rather than fails, so a count past the field would truncate a parent silently.
-    // The shared-memory limit below is the tighter of the two in practice -- a slot
-    // costs kilobytes, so INT32_MAX bytes runs out first -- which makes this a guard
-    // that should never be the one to fire rather than a cap anyone meets.
+    // A sub-task encodes its parent in a fixed-width field. A larger table
+    // could silently truncate the parent id.
     if (*task_capacity < 1 || *task_capacity > static_cast<uint64_t>(TaskId::GLOBAL_TASK_MAX_NUM)) {
         LOG_ERROR(
             "ring_task_window=%" PRIu64 " must be in [1, %d]: a modular task's local id has to fit the parent field "
@@ -424,19 +378,30 @@ static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64
     return true;
 }
 
-static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
-    const TensorLeaseReleaseCounts counts = release_tensor_leases(runtime->tensor_leases(), api);
-    LOG_DEBUG(
-        "Released tensor leases: freed=%d buffer_noop=%d external_noop=%d", counts.freed, counts.buffer_noop,
-        counts.external_noop
-    );
+static bool resolve_graph_heap_capacity(const uint64_t *ring_heap, uint64_t *heap_capacity) {
+    const uint64_t override_value = read_ring_override(ring_heap);
+    *heap_capacity = override_value == 0 ? 256ULL * 1024 * 1024 : override_value;
+    if (*heap_capacity < 1024 || *heap_capacity > MAX_HEAP_CAPACITY) {
+        LOG_ERROR("HBG heap capacity must be in [1024, %" PRIu64 "] bytes", uint64_t{MAX_HEAP_CAPACITY});
+        return false;
+    }
+    return true;
+}
+
+extern "C" int validate_program_runtime_env_impl(const RuntimeEnv *runtime_env) {
+    uint64_t task_capacity, heap_capacity;
+    if (runtime_env == nullptr || !resolve_graph_task_capacity(runtime_env->ring_task_window, &task_capacity) ||
+        !resolve_graph_heap_capacity(runtime_env->ring_heap, &heap_capacity)) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    return 0;
 }
 
 namespace {
 
-extern "C" bool publish_runtime_chip_swimlane_extensions(Runtime *runtime) noexcept {
+extern "C" bool publish_runtime_chip_swimlane_extensions(Runtime *runtime, uint64_t recording_key) noexcept {
     try {
-        return runtime == nullptr || simpler::percounter::publish_calendar_profiling(runtime);
+        return runtime == nullptr || simpler::percounter::publish_calendar_profiling(runtime, recording_key);
     } catch (...) {
         return false;
     }
@@ -518,9 +483,12 @@ bool bind_recorded_graphs(
     Runtime *runtime, const HostApi *api, GraphHostState &graph_state, int32_t total_tasks, TaskAllocator &allocator,
     GraphCalendarHints &calendar_hints
 ) {
-    std::vector<bool> bound_invocations;
-    if (graph_host_upload_count(graph_state) != 0) bound_invocations.resize(static_cast<size_t>(total_tasks), false);
     const size_t count = graph_host_upload_count(graph_state);
+    if (count == 0 && graph_host_arena_used(graph_state) == 0) {
+        runtime->publish_graph_section(GraphSectionSource::None, 0, 0);
+        return true;
+    }
+    std::vector<bool> bound_invocations(static_cast<size_t>(total_tasks), false);
     std::vector<GraphHostImage> graphs = graph_host_images(graph_state);
     const auto align_up = [](size_t value) {
         return (value + GRAPH_IMAGE_OBJECT_ALIGN - 1) & ~(GRAPH_IMAGE_OBJECT_ALIGN - 1);
@@ -717,11 +685,14 @@ void release_scheduler_state(Runtime *runtime) {
     }
 }
 
+using simpler::percounter::HostPreparePlan;
+
 int create_scheduler_state(
-    Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
-    uint64_t task_window_size, const GraphCalendarHints &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm, const std::vector<uint8_t> &task_observe_cache
+    Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, const HostPreparePlan &plan,
+    const sm_layout::HeapRebase &heap
 ) {
+    const int32_t total_tasks = plan.total_tasks;
+    const uint64_t task_window_size = plan.task_capacity;
     release_scheduler_state(runtime);
     if (total_tasks < 0 || task_window_size == 0 || static_cast<uint64_t>(total_tasks) > task_window_size) {
         LOG_ERROR(
@@ -735,41 +706,70 @@ int create_scheduler_state(
         LOG_ERROR("A5 HBG AICore scheduler: invalid worker count %d for complete clusters", worker_count);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    std::vector<int64_t> inline_completed_task_refs;
-    std::vector<SchedulerTaskMetadata> task_metadata(static_cast<size_t>(total_tasks));
+    struct SchedulerStateScratch {
+        std::vector<int64_t> inline_completed_task_refs;
+        std::vector<SchedulerTaskMetadata> task_metadata;
+        std::vector<uint32_t> fanin_seen;
+        uint32_t fanin_seen_base{0};
+    };
+    static simpler::percounter::BoundedScratchPool<SchedulerStateScratch> sched_scratch_pool;
+    simpler::percounter::BoundedScratchLease<SchedulerStateScratch> sched_lease(sched_scratch_pool);
+    auto &inline_completed_task_refs = sched_lease.item->inline_completed_task_refs;
+    auto &task_metadata = sched_lease.item->task_metadata;
+    auto &fanin_seen = sched_lease.item->fanin_seen;
+    auto &fanin_seen_base = sched_lease.item->fanin_seen_base;
+    inline_completed_task_refs.clear();
+    task_metadata.resize(static_cast<size_t>(total_tasks));
+    const uint32_t run_seen_base =
+        simpler::percounter::advance_seen_epoch_base(fanin_seen, fanin_seen_base, static_cast<size_t>(total_tasks));
     uint64_t classified = 0;
+    auto *storage_base = host_sm_handle.header->tasks.task_storage;
+    uint32_t *const fanin_seen_ptr = fanin_seen.data();
     // The progress byte is PENDING or COMPLETED throughout this walk, never
     // PUBLISHED: that value is stored only by the device dispatch path, which
     // has not run yet, and orch::prepare_task resets every claimed slot this
     // bind. So `is_completed` and its negation partition the tasks here, and a
     // future host-side publication would silently change what these tests mean.
     for (int64_t task_ref = 0; task_ref < total_tasks; ++task_ref) {
-        ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_ref);
+        if (task_ref + 4 < total_tasks) __builtin_prefetch(&storage_base[task_ref + 4], 0, 3);
+        if (task_ref + 2 < total_tasks && storage_base[task_ref + 2].payload.fanin_count > 0) {
+            __builtin_prefetch(storage_base[task_ref + 2].payload.fanin_data(), 0, 3);
+        }
+        auto &storage = storage_base[task_ref];
+        ChipTaskSlotState &slot = storage.slot;
+        const size_t t_idx = static_cast<size_t>(task_ref);
         if (slot.task_kind == TaskKind::GRAPH) {
+            task_metadata[t_idx] = SchedulerTaskMetadata{};
             ++classified;
             continue;
         }
-        const auto &packed = task_image::task_at(uploaded_sm, device_segments, task_ref);
-        const auto &payload = packed.payload;
+        const TaskDescriptor &task = storage.task;
+        const TaskPayload &payload = storage.payload;
         bool inline_dispatch_task = false;
-        if (packed.task.task_id != TaskId::make_global(task_ref) || payload.fanin_count < 0 ||
+        if (task.task_id != TaskId::make_global(task_ref) || payload.fanin_count < 0 ||
             payload.fanin_count > CHIP_MAX_FANIN || (payload.fanin_count > 0 && payload.fanin_data() == nullptr)) {
             LOG_ERROR("A5 HBG calendar: invalid task or fanin count at ref=%" PRId64, task_ref);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         const auto *fanins = payload.fanin_data();
+        const uint32_t seen_epoch = run_seen_base + static_cast<uint32_t>(task_ref) + 1U;
         for (int32_t i = 0; i < payload.fanin_count; ++i) {
-            if (fanins[i] < 0 || fanins[i] >= task_ref || std::find(fanins, fanins + i, fanins[i]) != fanins + i) {
+            const int32_t dep = fanins[i];
+            if (__builtin_expect(
+                    dep < 0 || dep >= task_ref || fanin_seen_ptr[static_cast<size_t>(dep)] == seen_epoch, 0
+                )) {
                 LOG_ERROR("A5 HBG calendar: invalid fanin at task ref=%" PRId64, task_ref);
                 return PTO_RUNTIME_ERR_INTERNAL;
             }
+            fanin_seen_ptr[static_cast<size_t>(dep)] = seen_epoch;
         }
         LaneMask active_mask = slot.active_mask;
         if (slot.active_mask.is_empty()) {
             const bool control_shape = slot.logical_block_num == 1 && slot.total_required_subtasks == 0 &&
                                        !slot.task_attrs.requires_sync_start() && !slot.task_attrs.has_predicate();
-            const bool completed = host_sm_handle.header->tasks.is_completed(task_ref);
+            const bool completed = host_sm_handle.header->tasks.is_completed(task_ref, std::memory_order_relaxed);
             if (control_shape && completed && slot.task_attrs.allow_early_resolve()) {
+                task_metadata[t_idx] = SchedulerTaskMetadata{};
                 inline_completed_task_refs.push_back(task_ref);
                 continue;
             }
@@ -800,18 +800,13 @@ int create_scheduler_state(
         }
         if ((!inline_dispatch_task && (!slot.active_mask.is_valid() ||
                                        static_cast<uint32_t>(slot.total_required_subtasks) != expected_subtasks)) ||
-            host_sm_handle.header->tasks.is_completed(task_ref) ||
-            (slot.task_attrs.has_predicate() && (active_subtasks != 1 || logical_block_num != 1))) {
-            LOG_ERROR(
-                "A5 HBG AICore scheduler: task ref=%" PRId64
-                " has inconsistent shape/state or uses predicate/early-resolve",
-                task_ref
-            );
+            host_sm_handle.header->tasks.is_completed(task_ref, std::memory_order_relaxed)) {
+            LOG_ERROR("A5 HBG AICore scheduler: task ref=%" PRId64 " has inconsistent shape/state", task_ref);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         for (uint32_t subtask_slot = 0; subtask_slot < 3; ++subtask_slot) {
             const bool enabled = slot.active_mask.has(static_cast<SubtaskSlot>(subtask_slot));
-            const int32_t kernel_id = packed.task.kernel_id[subtask_slot];
+            const int32_t kernel_id = task.kernel_id[subtask_slot];
             if ((!enabled && kernel_id != INVALID_KERNEL_ID) ||
                 (enabled &&
                  (kernel_id < 0 || kernel_id >= CHIP_MAX_FUNC_ID || runtime->get_function_bin_addr(kernel_id) == 0))) {
@@ -823,8 +818,10 @@ int create_scheduler_state(
             }
         }
         const auto &predicate = payload.predicate;
-        if (!scheduler_dispatch_predicate_metadata_valid(
-                predicate.addr, predicate.elem_size, static_cast<uint8_t>(predicate.op)
+        if (__builtin_expect(predicate.op != PredicateOp::NONE, 0) &&
+            !scheduler_dispatch_predicate_metadata_valid(
+                sm_layout::rebased_heap_addr(predicate.addr, heap), predicate.elem_size,
+                static_cast<uint8_t>(predicate.op)
             )) {
             LOG_ERROR("A5 HBG AICore scheduler: task ref=%" PRId64 " has malformed predicate metadata", task_ref);
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -833,9 +830,9 @@ int create_scheduler_state(
             LOG_ERROR("A5 HBG AICore scheduler: sync-start task ref=%" PRId64 " must have block_num > 1", task_ref);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        SchedulerTaskMetadata &metadata = task_metadata[static_cast<size_t>(task_ref)];
+        SchedulerTaskMetadata &metadata = task_metadata[t_idx];
         for (uint32_t subtask_slot = 0; subtask_slot < 3; ++subtask_slot) {
-            metadata.kernel_ids[subtask_slot] = static_cast<uint16_t>(packed.task.kernel_id[subtask_slot]);
+            metadata.kernel_ids[subtask_slot] = static_cast<uint16_t>(task.kernel_id[subtask_slot]);
         }
         metadata.active_mask = active_mask;
         metadata.inline_task = inline_dispatch_task;
@@ -846,15 +843,9 @@ int create_scheduler_state(
     if (classified + inline_completed_task_refs.size() != static_cast<uint64_t>(total_tasks))
         return PTO_RUNTIME_ERR_INTERNAL;
     return simpler::percounter::publish_calendar_state(
-        runtime, api, host_sm_handle, total_tasks, task_metadata, inline_completed_task_refs, calendar_hints,
-        device_segments, uploaded_sm, task_observe_cache
+        runtime, api, host_sm_handle, plan, task_metadata, inline_completed_task_refs, heap
     );
 }
-
-struct HostPreparePlan : RetainedHostPrepareState {
-    GraphCalendarHints calendar_hints;
-    std::vector<uint8_t> task_observe_cache;
-};
 
 int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
     void *host_sm = plan.host_sm;
@@ -862,10 +853,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     const uint64_t heap_bytes = plan.heap_bytes;
     const uint64_t image_bytes = plan.image_bytes;
     const int32_t total_tasks = plan.total_tasks;
-    const auto &bind_usage = plan.bind_usage;
     const uint64_t upload_bytes = image_bytes;
-    const sm_layout::SegmentOffsets device_segments =
-        task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage);
     const BindPhaseMark static_arena_phase = bind_phase_begin();
     runtime->dev.sm_image_bytes = image_bytes;
     SharedMemoryHandle host_sm_handle;
@@ -925,37 +913,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     always_assert(reinterpret_cast<uint64_t>(gm_heap) % DeviceArena::kDefaultBaseAlign == 0);
     const sm_layout::HeapRebase heap_rebase{reinterpret_cast<uint64_t>(gm_heap), heap_bytes};
 
-    // Task records and the read-only graph share one delivered image. Mutable
-    // scheduler storage is allocated and initialized separately.
-    constexpr size_t image_alignment = std::max<uint64_t>(CHIP_ALIGN_SIZE, SCHEDULER_STATE_ALIGNMENT);
-    static_assert(DeviceArena::kDefaultBaseAlign % image_alignment == 0);
-    void *staging_addr = nullptr;
-    if (api->acquire_run_image_staging(static_cast<size_t>(upload_bytes), image_alignment, &staging_addr) != 0 ||
-        staging_addr == nullptr) {
-        LOG_ERROR("host-orch: staging for a %" PRIu64 "-byte runtime image is unavailable", upload_bytes);
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    char *upload_base = static_cast<char *>(staging_addr);
-
-    const uint64_t compacted = task_image::pack(
-        static_cast<const char *>(host_sm), task_capacity, bind_usage, heap_rebase, upload_base,
-        reinterpret_cast<uint64_t>(device_sm)
-    );
-    always_assert(compacted == image_bytes);
-    if (const int rc = create_scheduler_state(
-            runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, device_segments, upload_base,
-            plan.task_observe_cache
-        );
-        rc != 0)
-        return rc;
-
-    // Prepared, not published: `publish_run_image_impl` stages this write for
-    // the launch-owned upload and records its host staging cost. The pool counters travel
-    // with the record because only this bind knows them; the rest of that
-    // segment's attributes the publication rebuilds from `dev` and the length.
-    runtime->set_pending_publication(
-        device_sm, upload_base, upload_bytes, bind_usage.fanin_elems, bind_usage.tensor_elems, bind_usage.scalar_elems
-    );
+    if (const int rc = create_scheduler_state(runtime, api, host_sm_handle, plan, heap_rebase); rc != 0) return rc;
     return total_tasks;
 }
 
@@ -1207,7 +1165,8 @@ int32_t run_host_orchestration(
         static_cast<uint64_t>(orch_state.tensor_pool_cursor),
         static_cast<uint64_t>(orch_state.scalar_pool_cursor),
     };
-    const uint64_t image_bytes = task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage).end;
+    plan.device_segments = task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage);
+    const uint64_t image_bytes = plan.device_segments.end;
     runtime->dev.sm_image_bytes = image_bytes;
 
     // Orchestration determines the required span. Bind checks it against the
@@ -1231,16 +1190,16 @@ int32_t run_host_orchestration(
     plan.sm_size = sm_size;
     plan.task_capacity = task_capacity;
     plan.heap_bytes = heap_bytes;
-    plan.task_observe_cache = std::move(heap_stats.task_observe_cache);
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
+    plan.phase_anchors = std::move(orchestrator.phase_anchors);
     plan.bind_usage = bind_usage;
     LOG_TIMING(
         "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64
-        " estimated_host_bytes=%" PRIu64 " fallback=%u",
+        " estimated_host_bytes=%" PRIu64 " fallback=%u placement_cache_hit=%u",
         total_tasks, heap_stats.buffer_count, heap_stats.reused_buffer_count, heap_stats.raw_heap_bytes,
         heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u, heap_stats.estimated_host_bytes,
-        heap_stats.fell_back_to_raw ? 1u : 0u
+        heap_stats.fell_back_to_raw ? 1u : 0u, heap_stats.placement_cache_hit ? 1u : 0u
     );
     LOG_INFO(
         "host-orch: submitted %d tasks on host heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " plan_us=%" PRIu64
@@ -1262,8 +1221,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         void *staging = nullptr;
         size_t capacity = 0;
         api->get_retained_temp_buffer(&staging, &capacity);
-        // Device addresses are baked into the callback's graph. Its stamped
-        // slot excludes trim, so this is a current-epoch reference, never a grow.
+        // The saved graph embeds device addresses, so its staging must stay in place across retries.
         if (staging != plan->staging_backing || capacity < plan->staging_bytes) return PTO_RUNTIME_ERR_INTERNAL;
         const int rc = api->acquire_retained_temp(plan->staging_bytes, &staging, &capacity);
         if (rc != 0) {
@@ -1467,11 +1425,19 @@ extern "C" int bind_callable_to_runtime_impl(
     int scalar_count = orch_args->scalar_count();
     LOG_INFO("RT2 bind: %d tensors + %d scalars, host orchestration mode", tensor_count, scalar_count);
 
+    // Only the successful attempt borrows the accepted descriptors. The graph
+    // keeps its bound addresses even if the caller relocates the argument container.
+    const auto commit = [&](const std::shared_ptr<HostPreparePlan> &plan) {
+        const int rc = resume_host_plan(runtime, api, plan);
+        if (rc == 0 && plan->staging_bytes != 0) runtime->bind_host_args(*orch_args, signature, sig_count);
+        return rc;
+    };
+
     if (auto saved = api->get_prepare_plan()) {
         const auto plan = std::static_pointer_cast<HostPreparePlan>(saved);
         if (plan->committed) return PTO_RUNTIME_ERR_INTERNAL;
         host_phase_trace_begin(api);
-        const int rc = resume_host_plan(runtime, api, plan);
+        const int rc = commit(plan);
         if (rc != 0) host_phase_trace_end(api);
         return rc;
     }
@@ -1495,10 +1461,8 @@ extern "C" int bind_callable_to_runtime_impl(
     if (!resolve_graph_task_capacity(ring_task_window, &task_capacity)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const uint64_t heap_override = read_ring_override(ring_heap, 0);
-    const uint64_t heap_capacity = heap_override == 0 ? 256ULL * 1024 * 1024 : heap_override;
-    if (heap_capacity < 1024 || heap_capacity > MAX_HEAP_CAPACITY) {
-        LOG_ERROR("HBG heap capacity must be in [1024, %" PRIu64 "] bytes", uint64_t{MAX_HEAP_CAPACITY});
+    uint64_t heap_capacity = 0;
+    if (!resolve_graph_heap_capacity(ring_heap, &heap_capacity)) {
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
 
@@ -1517,11 +1481,7 @@ extern "C" int bind_callable_to_runtime_impl(
         }
     }
 
-    // A lease recorded by an earlier bind names an offset this bind is about to
-    // re-slice, so carrying one over would copy this run's bytes back to that
-    // run's host pointer. Every exit path from here on leaves the ledger owned
-    // by the caller's Runtime, and this is where it starts empty.
-    runtime->tensor_leases().clear();
+    runtime->clear_host_args();
 
     // No scheduler is selected until this bind selects one. Without this, a bind
     // that fails before it reaches a selection would leave the previous run's
@@ -1533,22 +1493,72 @@ extern "C" int bind_callable_to_runtime_impl(
     // The retained temporary buffer is always used on the hbg path — it is an
     // internal allocation optimization, not user-facing config. The buffer
     // lives on the runner across runs, one per pipeline slot; here we grow it
-    // to this run's packed size and bump-slice from it. A run holds its
-    // pipeline slot from bind through validate and a concurrent reservation is
-    // admitted only on a distinct slot, so no other run can re-slice this
-    // buffer while these slices are live.
+    // to this run's packed size and bump-slice from it. Retirement detaches
+    // staging with pending outputs so a successor can reuse the slot before
+    // the original run delivers its results.
     //
     // Inside the args span: growing the buffer is the only device allocation
     // this phase can make, so a steady-state workload reporting no allocation
     // cost here is a measurement rather than a definition.
     const BindPhaseMark args_phase = bind_phase_begin();
+    runtime->clear_retained_temp_bounds();
     RetainedTempBump bump;
     const size_t required_temp_bytes = packed_temp_bytes(orch_args);
-    if (const int rc = bump.begin_status(api, required_temp_bytes); rc != 0) {
-        return rc;
-    }
     uint64_t h2d_bytes = 0;
     int h2d_tensors = 0;
+    std::vector<simpler::host_transfer::StagedTempArg> staged_args;
+    std::vector<int> staged_slot;
+    if (required_temp_bytes > 0) {
+        if (const int rc = bump.begin_status(api, required_temp_bytes); rc != 0) {
+            return rc;
+        }
+        staged_slot.assign(static_cast<size_t>(tensor_count), -1);
+        staged_args.reserve(static_cast<size_t>(tensor_count));
+        for (int i = 0; i < tensor_count; i++) {
+            const ChipTensor &t = orch_args->tensor(i);
+            if (t.is_device_memory() || t.transfer == TensorTransfer::NONE) continue;
+            const size_t size = static_cast<size_t>(t.nbytes());
+            if (size == 0) continue;
+
+            // Pure write-only OUTPUT buffers are never read by the kernel and hold
+            // no meaningful host content, so they need no copy-in — the kernel
+            // defines what it writes and any unwritten bytes are undefined.
+            // IN / INOUT (read-before-write) are copied in H2D before orchestration.
+            const bool is_pure_output = (signature != nullptr && i < sig_count && signature[i] == ArgDirection::OUT);
+            const bool needs_copy_in = !is_pure_output;
+            // Read-only INPUT tensors are never written by the kernel, so skip D2H.
+            const bool needs_copy_back = !(signature != nullptr && i < sig_count && signature[i] == ArgDirection::IN);
+            staged_slot[static_cast<size_t>(i)] = static_cast<int>(staged_args.size());
+            staged_args.push_back(
+                {i, reinterpret_cast<void *>(static_cast<uintptr_t>(t.buffer.addr)), nullptr, size, needs_copy_in,
+                 needs_copy_back}
+            );
+            if (needs_copy_in) {
+                h2d_bytes += static_cast<uint64_t>(size);
+                ++h2d_tensors;
+            }
+        }
+        int failed_arg_index = -1;
+        bool bump_missed = false;
+        if (const int copy_rc = simpler::host_transfer::slice_and_copy_in_retained_temp_args(
+                bump, api, staged_args, &failed_arg_index, &bump_missed
+            );
+            copy_rc != 0) {
+            if (bump_missed && failed_arg_index >= 0 && failed_arg_index < tensor_count &&
+                staged_slot[static_cast<size_t>(failed_arg_index)] >= 0) {
+                const size_t miss_size =
+                    staged_args[static_cast<size_t>(staged_slot[static_cast<size_t>(failed_arg_index)])].size;
+                LOG_ERROR(
+                    "Retained temp buffer slice miss for tensor %d: bytes=%zu offset=%zu capacity=%zu",
+                    failed_arg_index, miss_size, bump.next_offset(), bump.capacity()
+                );
+            } else {
+                LOG_ERROR("Failed to copy tensor %d in to the device", failed_arg_index);
+            }
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        runtime->set_retained_temp_bounds(bump.base(), bump.capacity());
+    }
     for (int i = 0; i < tensor_count; i++) {
         ChipTensor t = orch_args->tensor(i);
 
@@ -1568,11 +1578,17 @@ extern "C" int bind_callable_to_runtime_impl(
             continue;
         }
 
-        void *host_ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(t.buffer.addr));
-        size_t size = static_cast<size_t>(t.nbytes());
+        const int slot = staged_slot.empty() ? -1 : staged_slot[static_cast<size_t>(i)];
         // An empty tensor addresses nothing, so it takes no slice and carries a
         // null address rather than one aliasing the next tensor's.
-        if (size == 0) {
+        if (slot < 0) {
+            if (t.nbytes() != 0) {
+                LOG_ERROR(
+                    "Retained temp buffer slice miss for tensor %d: bytes=%zu offset=0 capacity=0", i,
+                    static_cast<size_t>(t.nbytes())
+                );
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
             t.address_space = AddressSpace::DEVICE;
             t.transfer = TensorTransfer::NONE;
             t.buffer.addr = 0;
@@ -1580,48 +1596,12 @@ extern "C" int bind_callable_to_runtime_impl(
             continue;
         }
 
-        void *dev_ptr = bump.acquire(size);
-        if (dev_ptr == nullptr) {
-            LOG_ERROR(
-                "Retained temp buffer slice miss for tensor %d: bytes=%zu offset=%zu capacity=%zu", i, size,
-                bump.next_offset(), bump.capacity()
-            );
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-
-        // Pure write-only OUTPUT buffers are never read by the kernel and hold
-        // no meaningful host content, so they need no copy-in — the
-        // kernel defines what it writes and any unwritten bytes are undefined.
-        // IN / INOUT (read-before-write) are copied in H2D. The copy happens here
-        // rather than in copy_in_run_inputs_impl because the orchestrator below
-        // runs on the host and reads these tensors while it builds the graph;
-        // that function documents what makes the earlier copy sound.
-        bool is_pure_output = (signature != nullptr && i < sig_count && signature[i] == ArgDirection::OUT);
-        bool needs_copy_in = !is_pure_output;
-        if (needs_copy_in) {
-            int rc = api->copy_to_device(dev_ptr, host_ptr, size);
-            if (rc != 0) {
-                LOG_ERROR("Failed to copy tensor %d in to the device", i);
-                return PTO_RUNTIME_ERR_INTERNAL;
-            }
-            h2d_bytes += static_cast<uint64_t>(size);
-            ++h2d_tensors;
-        }
-        // Read-only INPUT tensors are never written by the kernel, so there is
-        // no point copying them back D2H at the end. Index the signature
-        // by the orch tensor index `i` (device-space tensors are skipped above
-        // but do not consume a separate signature slot — scalars follow the
-        // tensor entries). Anything not provably IN keeps the safe default of
-        // copying back.
-        bool needs_copy_back = !(signature != nullptr && i < sig_count && signature[i] == ArgDirection::IN);
-        runtime->tensor_leases().push_back(
-            {host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back, TensorReleaseKind::BufferNoop}
-        );
-        LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, size, dev_ptr);
+        const auto &staged = staged_args[static_cast<size_t>(slot)];
+        LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, staged.size, staged.dev_ptr);
 
         t.address_space = AddressSpace::DEVICE;
         t.transfer = TensorTransfer::NONE;
-        t.buffer.addr = reinterpret_cast<uint64_t>(dev_ptr);
+        t.buffer.addr = reinterpret_cast<uint64_t>(staged.dev_ptr);
         always_assert(t.buffer.addr < HEAP_VIRTUAL_BASE && "an argument slice reaches into the virtual heap window");
         device_args.add_tensor(t);
     }
@@ -1637,8 +1617,7 @@ extern "C" int bind_callable_to_runtime_impl(
     const uint64_t sm_size = SharedMemoryHandle::calculate_size(task_capacity);
     auto plan = std::make_shared<HostPreparePlan>();
     plan->staging_bytes = RetainedTempBump::allocation_bytes(required_temp_bytes);
-    size_t staging_capacity = 0;
-    api->get_retained_temp_buffer(&plan->staging_backing, &staging_capacity);
+    plan->staging_backing = bump.backing();
     runtime->set_orch_args(device_args);
 
     // Record host tasks into the SM mirror before building their device calendar.
@@ -1676,7 +1655,7 @@ extern "C" int bind_callable_to_runtime_impl(
 
     plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
     plan->park(*runtime);
-    const int commit_rc = resume_host_plan(runtime, api, plan);
+    const int commit_rc = commit(plan);
     if (commit_rc != 0) return commit_rc;
 
     LOG_INFO("Device orchestration ready: %d tensors + %d scalars", tensor_count, scalar_count);
@@ -1704,9 +1683,11 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     // The platform snapshots the sources before this record dies. Onboard
-    // launches carry the image in the RTS packet and queue prerequisites
-    // before AICPU entry. Synchronous backends copy all regions.
+    // launches queue prerequisites before the fork. A caller-owned run can
+    // also restore the image body by D2D and keep only its header in the
+    // RTS packet. Synchronous backends copy all regions.
     std::vector<HostMetadataRegion> metadata;
+    static_assert(sizeof(SharedMemoryHeader) == HBG_SNAPSHOT_HEADER_BYTES);
     metadata.reserve(publication.prerequisites.size() + 1);
     for (const auto &region : publication.prerequisites)
         metadata.push_back({region.device_target, region.source, region.bytes});
@@ -1771,7 +1752,8 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     host_phase_trace_end(api);
     runtime->clear_pending_publication();
     runtime->clear_prepared_publication();
-    release_run_tensor_leases(runtime, api);
+    runtime->clear_retained_temp_bounds();
+    runtime->clear_host_args();
     release_scheduler_state(runtime);
     // The dispatch table is owned by bind_callable_to_runtime, which clears it
     // before replaying the active callable's addresses. The chip-callable device
@@ -1781,14 +1763,9 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     return 0;
 }
 
-extern "C" bool runtime_has_completion_feedback_impl(const Runtime *runtime) {
+extern "C" const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime) {
     const auto publication = runtime->prepared_publication();
-    return publication && static_cast<bool>(publication->on_execution_complete);
-}
-
-extern "C" void runtime_collect_completion_feedback_impl(const Runtime *runtime, const HostApi *api) {
-    const auto publication = runtime->prepared_publication();
-    if (publication && publication->on_execution_complete) publication->on_execution_complete(*api);
+    return publication && publication->on_execution_complete ? &publication->on_execution_complete : nullptr;
 }
 
 /**
@@ -1821,12 +1798,6 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
 
     LOG_INFO("=== Copying Results Back to Host ===");
 
-    // Copy all recorded tensors from device back to host
-    const TensorLease *tensor_leases = runtime != nullptr ? runtime->tensor_leases().data() : nullptr;
-    int tensor_lease_count = runtime != nullptr ? static_cast<int>(runtime->tensor_leases().size()) : 0;
-
-    LOG_INFO("ChipTensor leases to process: %d", tensor_lease_count);
-
     bool skip_tensor_copy_back = execution_rc != 0;
     // The shared header may belong to a successor; status belongs to the
     // launch-owned terminal record observed for this run.
@@ -1836,42 +1807,24 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
                                error_name(-runtime_status) :
                                "unknown";
         LOG_ERROR("Observed runtime status: %d (shared scheduler header not read) error=%s", runtime_status, name);
+        size_t bytes = 0;
+        const void *payload = api->run_result(&bytes);
+        log_kernel_validation(runtime_status, payload, bytes);
     }
 
     if (skip_tensor_copy_back) {
         LOG_WARN("Skipping tensor copy-back because execution failed");
     } else {
-        for (int i = 0; i < tensor_lease_count; i++) {
-            const TensorLease &lease = tensor_leases[i];
-
-            // Skip if device pointer is null
-            if (lease.dev_ptr == nullptr) {
-                LOG_WARN("ChipTensor %d has null device pointer, skipping", i);
-                continue;
+        rc = simpler::host_transfer::copy_back_retained_temp_outputs(
+            runtime->host_transfers(),
+            [runtime](int i) {
+                return runtime->get_orch_args().tensor(i).data_as<void>();
+            },
+            api, runtime->retained_temp_base(), runtime->retained_temp_size(), nullptr,
+            [](int idx, int copy_rc) {
+                LOG_ERROR("Failed to copy tensor %d from device: %d", idx, copy_rc);
             }
-
-            // If host pointer is null, this is a device-only allocation (no copy-back)
-            if (lease.host_ptr == nullptr) {
-                LOG_DEBUG("ChipTensor %d: device-only allocation (no copy-back)", i);
-                continue;
-            }
-
-            // Read-only INPUT tensors were uploaded H2D but the kernel never
-            // wrote them — copying them back (potentially ~GB) is pure waste.
-            // They are still released through release_kind below.
-            if (!lease.needs_copy_back) {
-                LOG_DEBUG("ChipTensor %d: read-only input, skipping copy-back", i);
-                continue;
-            }
-
-            int copy_rc = api->copy_from_device(lease.host_ptr, lease.dev_ptr, lease.size);
-            if (copy_rc != 0) {
-                LOG_ERROR("Failed to copy tensor %d from device: %d", i, copy_rc);
-                rc = copy_rc;
-            } else {
-                LOG_DEBUG("ChipTensor %d: %zu bytes copied to host", i, lease.size);
-            }
-        }
+        );
     }
 
     LOG_INFO("=== Result Copy-Back Complete ===");

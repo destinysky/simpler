@@ -16,7 +16,7 @@
 #include "task_interface/task_args.h"
 #include <cstring>
 
-extern "C" int simpler_aicpu_exec(void *);
+extern "C" int simpler_aicpu_exec_abi2(void *);
 namespace {
 PlatformEntryArgs received;
 int calls = 0;
@@ -42,12 +42,11 @@ TEST(EntryCacheProjection, ActualKernelEntryProjectsCompactArgumentsFromControl)
     KernelArgs args{};
     args.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
     args.runtime_section = {LAUNCH_ENVELOPE_HEADER_BYTES, sizeof(packet)};
-    args.run_result_epoch = 19;
     std::memcpy(packet, &args, sizeof(args));
     std::memcpy(packet + LAUNCH_ENVELOPE_HEADER_BYTES, &runtime.dev, RUNTIME_LAUNCH_DESCRIPTOR_BYTES);
     const int before = calls;
     const int resets_before = resets;
-    ASSERT_EQ(simpler_aicpu_exec(packet), 0);
+    ASSERT_EQ(simpler_aicpu_exec_abi2(packet), 0);
     ASSERT_EQ(calls, before + 1);
     EXPECT_EQ(resets, resets_before + 1);
     EXPECT_EQ(received.args_base, packet);

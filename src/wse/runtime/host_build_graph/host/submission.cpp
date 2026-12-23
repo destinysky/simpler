@@ -10,6 +10,11 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "submission.h"
+#include <set>
+#include <cstring>
+#include <cstdio>
+#include <tuple>
+#include "wse/group.h"
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -30,7 +35,7 @@ simpler::hbg::Tensor global_tensor(
     }
     uint64_t elements = 1;
     for (uint32_t i = 0; i < ndims; ++i) {
-        // TensorData::refresh_row_major_derived accumulates the contiguous extent in uint32_t.
+        // TensorData::strides stores per-dimension element strides in uint32_t.
         if (!shape[i] || elements > UINT32_MAX / shape[i]) {
             ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "invalid WSE GM tensor shape");
             return {};
@@ -38,19 +43,65 @@ simpler::hbg::Tensor global_tensor(
         elements *= shape[i];
     }
     for (const auto &mapping : state.global_windows) {
-        if (mapping.domain_id != domain_id) continue;
+        if (mapping.domain_id != domain_id || mapping.mapping_id) continue;
         const auto &window = mapping.window;
         if (byte_offset > window.bytes || elements * width > window.bytes - byte_offset) break;
         return simpler::hbg::make_tensor_external(
             reinterpret_cast<void *>(window.base + byte_offset), shape, ndims, dtype
         );
     }
+    std::fprintf(stderr, "WSE GM %u has no mapped window covering this tensor\n", domain_id);
     ctx->orchestrator->report_fatal(
         SIMPLER_ERROR_INVALID_ARGS, __func__, "GM %u has no mapped window covering this tensor", domain_id
     );
     return {};
 }
 
+uint64_t kernel_sync_address(OrchContext *ctx, uint32_t device, uint64_t byte_offset, uint32_t width) {
+    const auto &state = *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
+    if (active_graph_recording(ctx->orchestrator) || (width != 1 && width != 2 && width != 4 && width != 8) ||
+        byte_offset % width) {
+        ctx->orchestrator->report_fatal(
+            SIMPLER_ERROR_INVALID_ARGS, __func__, "invalid WSE Kernel Sync binding or Graph capture"
+        );
+        return 0;
+    }
+    for (const auto &mapping : state.sync_windows) {
+        if (mapping.device_id != device) continue;
+        if (byte_offset <= mapping.window.bytes && width <= mapping.window.bytes - byte_offset)
+            return mapping.window.base + byte_offset;
+        break;
+    }
+    ctx->orchestrator->report_fatal(
+        SIMPLER_ERROR_INVALID_ARGS, __func__, "Device %u has no application Kernel Sync word covering this binding",
+        device
+    );
+    return 0;
+}
+
+void define_group(OrchContext *ctx, uint32_t id, const std::vector<wse::GroupMember> &members) {
+    auto &state = *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
+    try {
+        if (active_graph_recording(ctx->orchestrator))
+            throw std::invalid_argument("WSE groups cannot be defined during Graph recording");
+        if (id >= WSE_GROUP_COUNT || members.empty())
+            throw std::invalid_argument("WSE group requires nonempty members and ID in [0,8)");
+        std::set<std::tuple<uint32_t, uint32_t, uint32_t>> unique;
+        for (const auto &m : members) {
+            if (m.core_id >= uint32_t(ctx->orchestrator->total_cluster_count) || m.pe_id >= WSE_PE_PER_CORE ||
+                !unique.emplace(m.device_id, m.core_id, m.pe_id).second)
+                throw std::invalid_argument("WSE group has duplicate or invalid members");
+        }
+        std::lock_guard lock(state.launches_mutex);
+        if (state.launches.groups.size() >= UINT32_MAX)
+            throw std::overflow_error("WSE group declaration count overflow");
+        state.launches.groups.push_back({id, members});
+        state.launches.current_groups[id] = state.launches.groups.size() - 1;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "WSE group definition rejected: %s\n", e.what());
+        ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
+    }
+}
 TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &args, const WseLaunchSpec &launch) {
     auto &orch = *ctx->orchestrator;
     auto &state = *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
@@ -74,7 +125,22 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
             throw std::invalid_argument("WSE sync_start is supported only for directly submitted SPMD tasks");
         std::vector<int32_t> first_block_on_core;
         if (sync_start) first_block_on_core.assign(orch.total_cluster_count, -1);
+        uint32_t group_mask = 0;
+        if (recording && !launch.group_ids.empty())
+            throw std::invalid_argument("WSE group launches cannot be recorded in a Graph");
         WseKernelLaunch captured;
+        if (!launch.group_ids.empty()) {
+            std::lock_guard lock(state.launches_mutex);
+            for (auto id : launch.group_ids) {
+                auto found = state.launches.current_groups.find(id);
+                if (id >= WSE_GROUP_COUNT || found == state.launches.current_groups.end() || (group_mask & (1u << id)))
+                    throw std::invalid_argument("WSE launch group is undefined, duplicated or out of range");
+                group_mask |= 1u << id;
+                captured.groups.push_back(found->second);
+            }
+        }
+        if (group_mask && args.predicate().op != PredicateOp::NONE)
+            throw std::invalid_argument("WSE group launches cannot be predicated");
         captured.blocks.resize(count);
         size_t tensor_count = 0;
         for (int32_t b = 0; b < count; ++b) {
@@ -87,6 +153,7 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
             if (input->tensor_count() != first->tensor_count() || input->scalar_count() != first->scalar_count())
                 throw std::invalid_argument("WSE Blocks must use the same Kernel argument signature");
             auto &block = captured.blocks[b];
+            block.plan.group_mask = group_mask;
             const auto &where = launch.placement[b];
             if (where.core_id >= static_cast<uint32_t>(orch.total_cluster_count) ||
                 where.thread_pes.size() > WSE_PE_PER_CORE)
@@ -121,6 +188,14 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
                 const auto &tensor = input->tensor(i).ref();
                 if (tensor.address_space != AddressSpace::DEVICE || tensor.dtype != first->tensor(i).ref().dtype)
                     throw std::invalid_argument("WSE Block Tensor signature or address space mismatch");
+                if (input->tag(i) != TensorArgType::INPUT)
+                    for (const auto &mapping : state.global_windows) {
+                        const auto &window = mapping.window;
+                        if (mapping.read_only && tensor.buffer.addr >= window.base &&
+                            tensor.buffer.addr - window.base < window.bytes &&
+                            tensor.buffer.size <= window.bytes - (tensor.buffer.addr - window.base))
+                            throw std::invalid_argument("WSE Block cannot write a read-only GM grant");
+                    }
                 block.tensors[i].copy(tensor);
                 block.directions.push_back(input->tag(i));
                 if (recording) {
@@ -180,6 +255,7 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
         dest.emplace(result.task_id().local_id(), std::move(captured));
         return result;
     } catch (const std::exception &error) {
+        std::fprintf(stderr, "WSE launch rejected: %s\n", error.what());
         orch.report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "%s", error.what());
         return {};
     }
@@ -188,7 +264,10 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
 
 void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     static_cast<OrchOps &>(ops) = *ctx->ops;
+    ops.device_id = state.device_id;
     ops.global_tensor = global_tensor;
+    ops.kernel_sync_address = kernel_sync_address;
+    ops.define_group = define_group;
     ops.submit_wse = submit;
     ops.launch_state = &state;
     ctx->ops = &ops;

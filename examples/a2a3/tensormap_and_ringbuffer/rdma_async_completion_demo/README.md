@@ -1,59 +1,53 @@
-# A3 IN_DIE RDMA through the direct SDK
+# Two-card A3 RDMA with TMR L3
 
-This example compiles the shared PUT/GET templates, registers ordinary
-`ChipCallable` objects, and uses one retained DEVICE domain for four runs.
-The operation, offsets, byte count and QP index change between requests. Sources
-are staged on both ranks before submission; readback starts only after `run()`
-has joined the AIV FIN and the real CQ completion on both devices.
+The [two-rank scene](test_rdma_async_completion_demo.py) allocates the RDMA domain,
+stages each rank's PUT and GET sources, and clears both destinations per rank.
+The [chip orchestration](kernels/orchestration/rdma_async_completion_orch.cpp)
+launches one AIV per rank to post both transfers on QP 0. Each transfer carries
+64 float32 elements (256 bytes).
 
-Requirements: Linux, CANN with A3 support, HCCP/verbs headers, `libra` and two A3
-devices with configured RoCE IPs. `a2a3sim` cannot validate the IN_DIE data path.
-Build the runtime and the kernels with the same `pto_isa.pin` and the existing
-`SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON` setting. The Host domain code uses the
-normal C++ build and `PTO_NPU_ARCH_A2A3` workspace declarations. It does not
-require a translation-unit CCEC compilation special case.
-Use `PTO_HCCP_INCLUDE_DIR` for the SDK's HCCP network header directory when those
-headers are distributed separately. Standard CMake include prefixes may locate
-the verbs and HCCL development headers.
+| Operation | Source | Destination |
+| --------- | ------ | ----------- |
+| PUT | Local `put_src` | Peer `put_dst` |
+| GET | Peer `get_src` | Local `get_dst` |
+
+The [A3 AIV kernel](kernels/aiv/rdma_transfer.cpp) reads the RDMA workspace
+from its domain context and maps peer slots with `RdmaPeerTensor`. Both cases
+use the same input data, scratch allocation, event 3 and peer.
+
+- `put_get_256b` passes scratch, workspace, peer, local rank and event ID to
+  each tensor request. The two-argument entry builds a session per request.
+- `put_get_256b_reuse` calls `BuildAsyncSession<DmaEngine::RDMA>` once, checks
+  its result and passes the session as the third argument for PUT and GET.
+  The request carries only the tensors, workspace and peer. Keep the scratch
+  and event reserved through the last use of the session.
+
+Each accepted transfer must add one completion for the expected workspace
+and QP 0 of the peer. The kernel fails the task on any rejected or busy
+submission because this demo has no retry path. Only AICPU reclaims the CQ.
+
+After `Worker.run()` completes on both ranks, the host reads each local
+`put_dst` and `get_dst` directly from the retained domain and compares them
+with the peer's `put_src` and `get_src`, respectively.
+
+## Run on an A3 RoCE pair
+
+Use a Linux CANN installation with A3 IN_DIE support and a runtime built
+for `a2a3` with the repository's pinned PTO-ISA headers.
 
 ```bash
 source /path/to/ascend-toolkit/set_env.sh
-export SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON
-python -m pip install --no-build-isolation --config-settings=build.targets=build_package_a2a3 .
-python examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/test_rdma_async_completion_demo.py \
-    --devices 0 1 --roce-ips 192.0.2.1 192.0.2.2
+python -m pytest examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo \
+    --platform a2a3 --device 0,1 --manual only
 ```
 
-Replace the documentation addresses with the **device RoCE** addresses, in
-domain member order. Omit `--roce-ips` only when PTO can discover one unambiguous
-device address. Host Ethernet addresses are not substitutes. `RdmaConfig`
-contains domain resources; each submission still passes six fresh uint64 values.
-Offsets and byte counts must be multiples of 64; transfers must be nonempty
-and no larger than `INT32_MAX` bytes under this backend's initial contract.
-The private example compiler helper creates no communicator, MR or QP and is
-not an additional public SDK factory.
+The scene requests `workspace_engines=("rdma",)`, so PTO queries the
+configured device RoCE addresses. Each card must expose a single usable RoCE
+IPv4 address to PTO. If an address is missing or ambiguous, the demo cannot
+allocate its domain. The example does not take an IP argument or read an IP
+from the environment.
 
-On hosts with Docker bridges or multiple interfaces, set the existing HCCL
-`HCCL_SOCKET_IFNAME` variable to an active Host interface for communicator
-bootstrap. This selects the control network; payloads still use the device RoCE
-addresses. The declared `window` buffer covers all bytes staged by the example.
-The Python request is captured by the callback; `Worker.run(args=...)` remains
-reserved for ordinary `TaskArgs`.
-
-One AIV invocation emits one transfer. Under the QP producer lock, AIV checks
-SQ/CQ capacity and submits; a full queue leaves the request unsubmitted, and the
-standalone builtin reports a task error. AICPU alone consumes CQEs: it confirms
-owner/status, writes the CQ doorbell for the continuous successful prefix and
-advances CQ/SQ tail. AIV never calls CQ progress or event Wait/Test on these QPs.
-Remote source stability and permission to overwrite a destination remain
-application responsibilities. This example stages both ranks and joins each
-phase through the existing Worker run fence.
-
-After producers stop, release checks every local peer/QP before entering the
-member barrier. Unconfirmed drain retains the domain's resources; run exit alone
-does not prove NIC completion. The Host only reads reclaimed counters through
-device-scoped HAL D2H copies; HCCP data-plane addresses are not Host pointers.
-
-Implementation progress, historical smoke results and remaining acceptance are
-tracked in [#3311](https://github.com/hw-native-sys/simpler/issues/3311) and
-[#3335](https://github.com/hw-native-sys/simpler/issues/3335).
+SDK applications that need to specify the addresses can allocate a domain with
+`workspace_engines={"rdma": RdmaConfig(roce_ips=...)}` and supply one device RoCE
+IP per member, in domain member order. `HCCL_SOCKET_IFNAME` selects the Host
+interface for communicator bootstrap, not the device RoCE address.

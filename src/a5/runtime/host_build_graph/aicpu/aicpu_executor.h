@@ -17,6 +17,7 @@
 #include "args_dump_service.h"
 #include "aicpu/device_run_result_aicpu.h"
 #include "common/run_terminal_accumulator.h"
+#include "platform_comm/urma_run_binding.h"
 #include "utils/thread_completion_gate.h"
 
 class Runtime;
@@ -38,7 +39,29 @@ struct AicpuExecutor {
     std::atomic<int32_t> hs_arrived_{0};
     std::atomic<int32_t> hs_release_arrived_{0};
     std::atomic<int32_t> hs_thread_seq_{0};
+    struct alignas(64) EarlyGraphThreadState {
+        uint64_t start_cycles{0};
+        uint64_t end_cycles{0};
+        uint64_t tasks_prepared{0};
+        uint64_t bytes_written{0};
+        bool partition_done{false};
+    };
+
+    static constexpr int32_t kEarlyInvalid = -1;
+    static constexpr int32_t kEarlyNone = 0;
+    static constexpr int32_t kEarlyGraph = 1;
+    static constexpr int32_t kEarlyStatic = 2;
+
     std::atomic<int32_t> init_failure_arrived_{0};
+    std::atomic<int32_t> graph_assembly_arrived_{0};
+    std::atomic<int32_t> early_bootstrap_arrived_{0};
+    std::atomic<int32_t> early_graph_state_{0};
+    std::atomic<bool> early_orders_ready_{false};
+    std::atomic<bool> early_graph_invalid_{false};
+    std::atomic<bool> graph_prepare_initialized_{false};
+    EarlyGraphThreadState early_graph_threads_[PLATFORM_MAX_AICPU_THREADS]{};
+    bool prepare_graphs_{false};
+    bool need_sync_prepare_calendar_{false};
 
     int32_t aicpu_thread_num_{0};
 
@@ -58,7 +81,10 @@ struct AicpuExecutor {
 
     std::atomic<bool> shutdown_ready_{false};
     std::atomic<int32_t> shutdown_signaled_{0};
+    std::atomic<int32_t> retirement_arrived_{0};
     std::atomic<int32_t> run_status_{0};
+    bool parallel_urma_drained_{false};
+    UrmaDrainReport urma_partition_reports_[PLATFORM_MAX_AICPU_THREADS]{};
 
     // AICPU owns only the AICore launch/teardown lifecycle. AICore owns graph
     // calendar dependency checks and task execution.
@@ -76,8 +102,11 @@ struct AicpuExecutor {
     int32_t init(Runtime *runtime);
     int32_t run(Runtime *runtime);
     // Copy one pending argument record for this thread, if the run dumps args.
-    bool service_args_dump(int32_t thread_idx);
+    bool service_args_dump(int32_t thread_idx) {
+        return args_dump_services_ != nullptr && args_dump_services_[thread_idx].step();
+    }
     void deinit(Runtime *runtime);
+    void reset_early_graph_state();
     void reset_entry_state();
     int32_t finish_failed_init(Runtime *runtime, int32_t shutdown_rc);
     // Decide this run's terminal record while the state it reads is still
@@ -91,6 +120,9 @@ struct AicpuExecutor {
     // Configure the discovered cores and publish READY, between the handshake
     // and register release. Leader only.
     int32_t post_handshake_init(Runtime *runtime);
+    bool early_graph_idle_step(Runtime *runtime, int32_t tidx, int32_t nthreads);
+    void flush_early_graph_timing(Runtime *runtime, int32_t tidx);
+    void prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nthreads);
     // Publish READY to the workers that this thread discovered.
     void publish_partition(Runtime *runtime, int32_t tidx, int32_t nthreads);
     // Whether this runtime accepts the published bootstrap. A rejection still
@@ -101,6 +133,12 @@ struct AicpuExecutor {
     int32_t supervise(Runtime *runtime, int32_t thread_idx);
     // Wait for the supervisor to declare shutdown. Runs on every other thread.
     void await_shutdown(Runtime *runtime, int32_t thread_idx);
+    // Return whether this run can retire directly without supervisor sink polling or EXIT broadcast.
+    bool can_retire_without_supervisor(Runtime *runtime) const;
+    // Materialize any queued graphs and retire this partition directly on AICore self-retire.
+    void run_oneshot_partition(
+        Runtime *runtime, int32_t thread_idx, bool parallel_urma, int32_t *run_rc, int32_t *shutdown_rc
+    );
     // Settle this run's error into the shared header and return the status it
     // then carries. Runs inside snapshot_run_terminal, on the last participant
     // out, which is the first point at which every core has stopped writing:

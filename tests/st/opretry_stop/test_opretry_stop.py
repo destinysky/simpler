@@ -289,7 +289,6 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
     config = CallConfig()
     # Keep orchestration and scheduling on distinct AICPU threads while the
     # orchestration-fatal case waits for the gate's output.
-    config.aicpu_thread_num = 2
     run = worker.submit(graph, config=config)
     assert submitted == ["A", "B", "C"]
     (directory / "probe.ready").touch()

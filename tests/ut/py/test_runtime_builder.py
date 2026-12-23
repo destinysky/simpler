@@ -8,8 +8,11 @@
 # -----------------------------------------------------------------------------------------------------------
 """Tests for RuntimeBuilder class."""
 
+import fcntl
+import hashlib
 import logging
 import textwrap
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -300,6 +303,183 @@ class TestRuntimeBuilderGetBinaries:
         builder._LIB_DIR = tmp_path / "lib"
         return builder, mock_instance
 
+    @pytest.mark.parametrize("platform", ["a5", "a5sim"])
+    @patch("simpler_setup.runtime_builder.RuntimeCompiler")
+    def test_calendar_rejects_partial_runtime_replacement(self, MockCompiler, tmp_path, monkeypatch, platform):
+        from simpler_setup import pto_isa  # noqa: PLC0415
+
+        name = "host_build_graph"
+        self._make_runtime(tmp_path, "a5").rename(tmp_path / "src" / "a5" / "runtime" / name)
+        builder, compiler = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, platform)
+        builder._CACHE_DIR = tmp_path / "cache"
+        monkeypatch.setattr(pto_isa, "validate_runtime_pto_isa_current_pin", lambda *args, **kwargs: None)
+        monkeypatch.setattr(builder, "ensure_sim_context", lambda **kwargs: builder._resolve_sim_context_path())
+        for path in (builder._resolve_dispatcher_path(), builder._resolve_sim_context_path()):
+            if path is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+
+        for target in ("host", "aicpu", "aicore"):
+            getattr(compiler, f"{target}_target").get_binary_name.return_value = f"lib{target}.so"
+
+        def compile_target(target, *args, output_dir, **kwargs):
+            output_dir.mkdir(parents=True, exist_ok=True)
+            binary = output_dir / f"lib{target}.so"
+            binary.write_bytes(target.encode())
+            return binary
+
+        compiler.compile.side_effect = compile_target
+        built = builder.get_binaries(name, build=True)
+        assert built.a5_calendar_host_contract_version == 1
+        for binary in (built.host_path, built.aicpu_path, built.aicore_path):
+            assert binary is not None
+            original = binary.read_bytes()
+            binary.write_bytes(b"x" * len(original))
+            with pytest.raises(RuntimeError, match="A5 Calendar"):
+                builder.get_binaries(name)
+            binary.write_bytes(original)
+        assert builder.get_binaries(name) == built
+
+        def interrupted_build(target, *args, output_dir, **kwargs):
+            if target == "aicore":
+                raise RuntimeError("AICore build failed")
+            binary = compile_target(target, output_dir=output_dir)
+            binary.write_bytes(b"replacement")
+            return binary
+
+        compiler.compile.side_effect = interrupted_build
+        with pytest.raises(RuntimeError, match="AICore build failed"):
+            builder.get_binaries(name, build=True)
+        with pytest.raises(RuntimeError, match="A5 Calendar"):
+            builder.get_binaries(name)
+        compiler.compile.side_effect = compile_target
+        builder.get_binaries(name, build=True)
+        assert builder.get_binaries(name) == built
+        (built.host_path.parent / "calendar.sha256").unlink()
+        with pytest.raises(RuntimeError, match="A5 Calendar"):
+            builder.get_binaries(name)
+
+    @pytest.mark.parametrize("platform", ["a5", "a5sim"])
+    @patch("simpler_setup.runtime_builder.RuntimeCompiler")
+    def test_calendar_concurrent_builds_serialize_manifest_publication(
+        self, MockCompiler, tmp_path, monkeypatch, platform
+    ):
+        import simpler_setup.runtime_builder as rb_module  # noqa: PLC0415
+        from simpler_setup import pto_isa  # noqa: PLC0415
+
+        name = "host_build_graph"
+        self._make_runtime(tmp_path, "a5").rename(tmp_path / "src" / "a5" / "runtime" / name)
+        builder_a, compiler = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, platform)
+        builder_b, _ = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, platform)
+        cache_a = tmp_path / "cache_a"
+        cache_b = tmp_path / "cache_b"
+        builder_a._CACHE_DIR = cache_a
+        builder_b._CACHE_DIR = cache_b
+        expected_lock = builder_a._LIB_DIR / f".{builder_a._arch}.{builder_a._variant}.{name}.lock"
+        monkeypatch.setattr(pto_isa, "validate_runtime_pto_isa_current_pin", lambda *args, **kwargs: None)
+        monkeypatch.setattr(builder_a, "ensure_sim_context", lambda **kwargs: builder_a._resolve_sim_context_path())
+        monkeypatch.setattr(builder_b, "ensure_sim_context", lambda **kwargs: builder_b._resolve_sim_context_path())
+        for path in (builder_a._resolve_dispatcher_path(), builder_a._resolve_sim_context_path()):
+            if path is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+
+        for target in ("host", "aicpu", "aicore"):
+            getattr(compiler, f"{target}_target").get_binary_name.return_value = f"lib{target}.so"
+
+        a_build_barrier = threading.Barrier(3, timeout=5)
+        b_build_barrier = threading.Barrier(3, timeout=5)
+        a_ready_to_publish = threading.Event()
+        release_a_publish = threading.Event()
+        b_waiting_on_lock = threading.Event()
+        b_entered_compile = threading.Event()
+
+        def compile_target(target, *args, output_dir, cmake_defines=None, **kwargs):
+            tag = "A" if (cmake_defines or {}).get("SIMPLER_DFX", "1") == "1" else "B"
+            if tag == "B":
+                b_entered_compile.set()
+                b_build_barrier.wait()
+            else:
+                a_build_barrier.wait()
+            output_dir.mkdir(parents=True, exist_ok=True)
+            binary = output_dir / f"lib{target}.so"
+            binary.write_bytes(f"build-{tag}-{target}".encode())
+            return binary
+
+        compiler.compile.side_effect = compile_target
+
+        orig_write_manifest = rb_module._write_calendar_manifest
+        a_host_digest = hashlib.sha256(b"build-A-host").hexdigest()
+
+        def gated_write_manifest(manifest_path, digests):
+            if digests.get("host") == a_host_digest:
+                a_ready_to_publish.set()
+                assert release_a_publish.wait(timeout=5), "timed out waiting to release build A manifest write"
+            orig_write_manifest(manifest_path, digests)
+
+        monkeypatch.setattr(rb_module, "_write_calendar_manifest", gated_write_manifest)
+
+        orig_flock = fcntl.flock
+
+        def wrapped_flock(fd, operation):
+            if (
+                threading.current_thread().name == "builder-B"
+                and Path(fd.name) == expected_lock
+                and operation == fcntl.LOCK_EX
+            ):
+                try:
+                    orig_flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    b_waiting_on_lock.set()
+                else:
+                    orig_flock(fd, fcntl.LOCK_UN)
+                    raise AssertionError(f"expected {expected_lock.name} to be held by build A")
+            return orig_flock(fd, operation)
+
+        monkeypatch.setattr(rb_module.fcntl, "flock", wrapped_flock)
+
+        errors = []
+
+        def run_a():
+            try:
+                builder_a.get_binaries(name, build=True, profiling_config={"SIMPLER_DFX": "1"})
+            except BaseException as exc:  # pragma: no cover - surfaced by errors assertion
+                errors.append(exc)
+
+        def run_b():
+            try:
+                builder_b.get_binaries(name, build=True, profiling_config={"SIMPLER_DFX": "0"})
+            except BaseException as exc:  # pragma: no cover - surfaced by errors assertion
+                errors.append(exc)
+
+        thread_a = threading.Thread(target=run_a, name="builder-A")
+        thread_b = threading.Thread(target=run_b, name="builder-B")
+        started_threads = []
+        try:
+            thread_a.start()
+            started_threads.append(thread_a)
+            assert a_ready_to_publish.wait(timeout=5), "build A never reached manifest publication"
+
+            thread_b.start()
+            started_threads.append(thread_b)
+            assert b_waiting_on_lock.wait(timeout=5), "build B never observed output lock contention"
+            assert not b_entered_compile.is_set(), "build B started overwriting outputs before build A released lock"
+        finally:
+            release_a_publish.set()
+            for thread in started_threads:
+                thread.join(timeout=10)
+        assert not thread_a.is_alive() and not thread_b.is_alive()
+        assert errors == []
+
+        assert expected_lock.exists()
+        assert not (builder_a._LIB_DIR / builder_a._arch / builder_a._variant / name / ".runtime.lock").exists()
+        resolved = builder_a.get_binaries(name, build=False)
+        assert resolved.a5_calendar_host_contract_version == 1
+        assert resolved.aicpu_path is not None
+        assert resolved.host_path.read_bytes() == b"build-B-host"
+        assert resolved.aicpu_path.read_bytes() == b"build-B-aicpu"
+        assert resolved.aicore_path.read_bytes() == b"build-B-aicore"
+
     @patch("simpler_setup.runtime_builder.RuntimeCompiler")
     def test_sdma_warmup_path_is_none_when_nothing_staged(self, MockCompiler, tmp_path, monkeypatch):
         """A missing warmup ELF degrades to None instead of a nonexistent path.
@@ -319,22 +499,19 @@ class TestRuntimeBuilderGetBinaries:
         source.write_text("// fake warmup kernel\n")
         return source
 
+    @pytest.mark.parametrize("arch", ["a2a3", "a5"])
     @patch("simpler_setup.runtime_builder.RuntimeCompiler")
-    def test_warns_when_an_arch_with_warmup_source_staged_nothing(self, MockCompiler, tmp_path, monkeypatch, caplog):
-        """A build/staging regression must be visible, not just slower.
-
-        Every consumer of the warmup ELF degrades silently when it is missing, so
-        an arch that carries the source but staged no object is the one case that
-        has to say something.
-        """
-        self._make_runtime(tmp_path, "a2a3")
-        self._make_warmup_source(tmp_path, "a2a3")
-        builder, _ = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, "a2a3")
+    def test_warns_when_warmup_source_has_no_elf(self, MockCompiler, tmp_path, monkeypatch, caplog, arch):
+        """Report a missing build artifact independently of Worker SDMA support."""
+        self._make_runtime(tmp_path, arch)
+        self._make_warmup_source(tmp_path, arch)
+        builder, _ = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, arch)
 
         with caplog.at_level(logging.WARNING, logger="simpler_setup.runtime_builder"):
             assert builder.get_binaries("test_rt", build=True).sdma_warmup_path is None
 
         assert "SDMA warmup ELF not staged" in caplog.text
+        assert "enable_sdma" not in caplog.text
 
     @patch("simpler_setup.runtime_builder.RuntimeCompiler")
     def test_no_warning_for_an_arch_that_builds_no_warmup(self, MockCompiler, tmp_path, monkeypatch, caplog):
@@ -347,25 +524,27 @@ class TestRuntimeBuilderGetBinaries:
 
         assert "SDMA warmup ELF not staged" not in caplog.text
 
+    @pytest.mark.parametrize("arch", ["a2a3", "a5"])
     @patch("simpler_setup.runtime_builder.RuntimeCompiler")
-    def test_resolves_staged_sdma_warmup_elf(self, MockCompiler, tmp_path, monkeypatch):
+    def test_resolves_staged_sdma_warmup_elf(self, MockCompiler, tmp_path, monkeypatch, arch):
         """A staged sdma_warmup_kernel.o is surfaced through RuntimeBinaries."""
-        self._make_runtime(tmp_path, "a2a3")
-        builder, _ = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, "a2a3")
+        self._make_runtime(tmp_path, arch)
+        builder, _ = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, arch)
 
-        staged = builder._LIB_DIR / "a2a3" / "sdma_warmup" / "sdma_warmup_kernel.o"
+        staged = builder._LIB_DIR / arch / "sdma_warmup" / "sdma_warmup_kernel.o"
         staged.parent.mkdir(parents=True, exist_ok=True)
         staged.write_bytes(b"\x7fELF")
 
         assert builder.get_binaries("test_rt", build=True).sdma_warmup_path == staged
 
+    @pytest.mark.parametrize("arch", ["a2a3", "a5"])
     @patch("simpler_setup.runtime_builder.RuntimeCompiler")
-    def test_sim_never_claims_a_sdma_warmup_elf(self, MockCompiler, tmp_path, monkeypatch):
+    def test_sim_never_claims_a_sdma_warmup_elf(self, MockCompiler, tmp_path, monkeypatch, arch):
         """Sim has no device SDMA, so it ignores a staged ELF and stages nothing."""
-        self._make_runtime(tmp_path, "a2a3")
-        builder, mock_instance = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, "a2a3sim")
+        self._make_runtime(tmp_path, arch)
+        builder, mock_instance = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, f"{arch}sim")
 
-        staged = builder._LIB_DIR / "a2a3" / "sdma_warmup" / "sdma_warmup_kernel.o"
+        staged = builder._LIB_DIR / arch / "sdma_warmup" / "sdma_warmup_kernel.o"
         staged.parent.mkdir(parents=True, exist_ok=True)
         staged.write_bytes(b"\x7fELF")
 
@@ -540,7 +719,6 @@ class TestRuntimeBuilderGetBinaries:
         from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
 
         pin = "a" * 40
-        monkeypatch.setenv("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", "ON")
         self._make_runtime(tmp_path, "a2a3")
 
         mock_instance = MockCompiler.get_instance.return_value
@@ -565,7 +743,6 @@ class TestRuntimeBuilderGetBinaries:
         }
         assert host_call.kwargs["cmake_defines"] == {
             **profiling,
-            "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE": "ON",
             "PTO_ISA_ROOT": "/tmp/pto-isa",
             "SIMPLER_PTO_ISA_BUILD_COMMIT": pin,
             "SIMPLER_RUNTIME_NAME": "test_rt",
@@ -606,7 +783,7 @@ class TestRuntimeBuilderGetBinaries:
 
     @patch("simpler_setup.runtime_builder.RuntimeCompiler")
     def test_a5_default_build_writes_pto_isa_metadata(self, MockCompiler, tmp_path, monkeypatch):
-        """a5 onboard records PTO-ISA provenance for its default SDMA workspace."""
+        """a5 onboard records PTO-ISA provenance for its default workspaces."""
         from simpler_setup import pto_isa  # noqa: PLC0415
         from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
 
@@ -638,11 +815,6 @@ class TestRuntimeBuilderGetBinaries:
         self._make_runtime(tmp_path, "a5")
         mock_instance = MockCompiler.get_instance.return_value
         mock_instance.compile.side_effect = lambda target, *a, **kw: (Path(kw["output_dir"]) / f"lib{target}.so")
-        for var in (
-            "SIMPLER_ENABLE_PTO_URMA_WORKSPACE",
-            "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE",
-        ):
-            monkeypatch.delenv(var, raising=False)
         monkeypatch.setattr(pto_isa, "read_pto_isa_pin", lambda: pin)
         monkeypatch.setattr(pto_isa, "ensure_pto_isa_root", lambda verbose=False: "/tmp/pto-isa")
         monkeypatch.setattr(pto_isa, "write_pto_isa_build_metadata", lambda *args: None)
@@ -652,67 +824,7 @@ class TestRuntimeBuilderGetBinaries:
 
         host_call = next(call for call in mock_instance.compile.call_args_list if call.args[0] == "host")
         assert host_call.kwargs["cmake_defines"]["SIMPLER_PTO_ISA_BUILD_COMMIT"] == pin
-        # RDMA is explicitly OFF so a stale cached option cannot survive a reconfigure.
-        # SDMA and URMA are compiled unconditionally.
-        assert "SIMPLER_ENABLE_PTO_URMA_WORKSPACE" not in host_call.kwargs["cmake_defines"]
-        assert host_call.kwargs["cmake_defines"]["SIMPLER_ENABLE_PTO_RDMA_WORKSPACE"] == "OFF"
         assert host_call.kwargs["cmake_defines"]["PTO_ISA_ROOT"] == "/tmp/pto-isa"
-
-    @patch("simpler_setup.runtime_builder.RuntimeCompiler")
-    def test_a5_rdma_overlay_host_build_forwards_overlay_defines(self, MockCompiler, tmp_path, monkeypatch):
-        """RDMA selection is independent of the always compiled URMA provider."""
-        from simpler_setup import pto_isa  # noqa: PLC0415
-        from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
-
-        pin = "e" * 40
-        self._make_runtime(tmp_path, "a5")
-        mock_instance = MockCompiler.get_instance.return_value
-        mock_instance.compile.side_effect = lambda target, *a, **kw: (Path(kw["output_dir"]) / f"lib{target}.so")
-        monkeypatch.delenv("SIMPLER_ENABLE_PTO_URMA_WORKSPACE", raising=False)
-        monkeypatch.setattr(pto_isa, "read_pto_isa_pin", lambda: pin)
-        monkeypatch.setattr(pto_isa, "ensure_pto_isa_root", lambda verbose=False: "/tmp/pto-isa")
-        monkeypatch.setattr(pto_isa, "write_pto_isa_build_metadata", lambda *args: None)
-        monkeypatch.setenv("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", "ON")
-
-        builder = RuntimeBuilder(platform="a5")
-        builder.get_binaries("test_rt", build=True)
-
-        host_call = next(call for call in mock_instance.compile.call_args_list if call.args[0] == "host")
-        assert host_call.kwargs["cmake_defines"]["SIMPLER_ENABLE_PTO_RDMA_WORKSPACE"] == "ON"
-        assert "SIMPLER_ENABLE_PTO_URMA_WORKSPACE" not in host_call.kwargs["cmake_defines"]
-        assert host_call.kwargs["cmake_defines"]["SIMPLER_PTO_ISA_BUILD_COMMIT"] == pin
-
-    @patch("simpler_setup.runtime_builder.RuntimeCompiler")
-    def test_a5_overlay_off_survives_reconfigure_after_rdma_on(self, MockCompiler, tmp_path, monkeypatch):
-        """RDMA=ON then unset must reconfigure RDMA=OFF, not keep the cached option."""
-        from simpler_setup import pto_isa  # noqa: PLC0415
-        from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
-
-        self._make_runtime(tmp_path, "a5")
-        mock_instance = MockCompiler.get_instance.return_value
-        mock_instance.compile.side_effect = lambda target, *a, **kw: (Path(kw["output_dir"]) / f"lib{target}.so")
-        for var in (
-            "SIMPLER_ENABLE_PTO_URMA_WORKSPACE",
-            "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE",
-        ):
-            monkeypatch.delenv(var, raising=False)
-        monkeypatch.setattr(pto_isa, "read_pto_isa_pin", lambda: "e" * 40)
-        monkeypatch.setattr(pto_isa, "ensure_pto_isa_root", lambda verbose=False: "/tmp/pto-isa")
-        monkeypatch.setattr(pto_isa, "write_pto_isa_build_metadata", lambda *args: None)
-
-        def host_defines() -> dict[str, str]:
-            builder = RuntimeBuilder(platform="a5")
-            builder.get_binaries("test_rt", build=True)
-            host_calls = [call for call in mock_instance.compile.call_args_list if call.args[0] == "host"]
-            return host_calls[-1].kwargs["cmake_defines"]
-
-        monkeypatch.setenv("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", "ON")
-        assert host_defines()["SIMPLER_ENABLE_PTO_RDMA_WORKSPACE"] == "ON"
-
-        monkeypatch.delenv("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", raising=False)
-        defines = host_defines()
-        assert defines["SIMPLER_ENABLE_PTO_RDMA_WORKSPACE"] == "OFF"
-        assert "SIMPLER_ENABLE_PTO_URMA_WORKSPACE" not in defines
 
     @patch("simpler_setup.runtime_builder.RuntimeCompiler")
     def test_sim_direct_build_does_not_write_pto_isa_metadata(self, MockCompiler, tmp_path, monkeypatch):

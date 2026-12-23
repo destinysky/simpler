@@ -47,7 +47,7 @@ enum class GraphSectionSource : uint32_t {
 };
 
 /** Fixed cache-line-multiple header span and control-prefix offset. */
-inline constexpr size_t LAUNCH_ENVELOPE_HEADER_BYTES = 192;
+inline constexpr size_t LAUNCH_ENVELOPE_HEADER_BYTES = 256;
 
 // The descriptor is at a fixed offset in every RTS-owned runtime packet.
 // The runtime-specific bytes follow its cache-line-aligned prefix.
@@ -86,6 +86,8 @@ static_assert(std::is_trivially_copyable_v<HbgExecutionImage> && std::is_standar
 static_assert(sizeof(HbgExecutionImage) == 32 && sizeof(HbgImageReference) == 16);
 
 inline constexpr uint64_t HBG_IMAGE_ALIGNMENT = 64;
+// Keep both cache lines of SharedMemoryHeader together under AICPU ownership.
+inline constexpr size_t HBG_SNAPSHOT_HEADER_BYTES = 2 * HBG_IMAGE_ALIGNMENT;
 // Direct references require cache-line-aligned data. On ARM RTS pools copies up to
 // 4 KiB at 8-byte alignment; larger packets use a cache-line-aligned allocation.
 inline constexpr uint64_t HBG_DIRECT_IMAGE_MIN_PACKET_BYTES = 4096 + HBG_IMAGE_ALIGNMENT;

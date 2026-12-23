@@ -12,7 +12,9 @@
 #include "capture_capacity_fixture.h"
 using namespace simpler::capture_test;
 int main(int argc, char **argv) {
-    CaptureFixture fixture(argc, argv);
+    // Three private TMR heaps fit with metadata. A fourth heap plus
+    // metadata exceeds the budget until the retained models are released.
+    CaptureFixture fixture(argc, argv, 3, workspace_budget / 4);
     if (fixture.tmr) {
         auto &model = fixture.models[0];
         check(fixture.prepare(model), "prepare-eager");
@@ -40,15 +42,14 @@ int main(int argc, char **argv) {
     require(before.core > 0 && before.cpu > 0, "launch-observer-reached");
     Model refused;
     refused.output = fixture.models[0].output;
-    const int rc = fixture.prepare(refused, workspace_budget * 2);
+    const int rc = fixture.prepare(refused, fixture.tmr ? 0 : workspace_budget * 2);
     std::printf("workspace-refusal rc=%d accepted=%d\n", rc, fixture.accepted);
     require(
         rc == (fixture.tmr ? SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE : PTO_RUNTIME_ERR_INVALID_ARGUMENT),
         "typed-workspace-refusal"
     );
     require(fixture.accepted == 0 && launch_counts() == before, "refusal-before-kernel-submission");
-    check(simpler_abort_run_plan_ctx(fixture.context, 0, fixture.epoch), "abort-only-refused-plan");
-    const auto after_budget = fixture.report("after-refusal-abort");
+    const auto after_budget = fixture.report("after-refusal");
     require(
         after_budget.reserved_bytes <= before_budget.reserved_bytes &&
             after_budget.live_blocked == before_budget.live_blocked,
@@ -68,7 +69,7 @@ int main(int argc, char **argv) {
         fixture.release(model);
     fixture.report("released-three");
     fixture.poison(fixture.models[0]);
-    check(fixture.prepare(fixture.models[0]), "readmit-small-capture");
+    check(fixture.prepare(fixture.models[0]), "readmit-capture");
     fixture.record(fixture.models[0]);
     fixture.replay(fixture.models[0], 20);
     fixture.release(fixture.models[0]);

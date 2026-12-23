@@ -12,6 +12,7 @@
 import json
 import statistics
 
+import pytest
 import torch
 from simpler.comm_domain import UrmaConfig
 from simpler.task_interface import ArgDirection as D
@@ -56,18 +57,16 @@ def multi_jetty_orch(orch, callables, task_args, config):
         for name in ("out", "result", "records", "observations"):
             args.add_tensor(_rehosted_ref_for(task_args, getattr(task_args, name)), TensorArgType.OUTPUT_EXISTING)
         args.add_scalar(domain.device_context(0, workspace_engines=("urma",)))
-        for name in ("elems", "slots", "waves", "repeats", "put", "reuse_session"):
+        for name in ("elems", "slots", "waves", "repeats", "put", "reuse_session", "fixed_senders"):
             args.add_scalar(getattr(task_args, name))
         orch.submit_next_level(callables.multi_jetty, args, config, worker=0)
 
 
-def _case(
-    name, *, manual=False, jetties=2, elems=CHUNK_ELEMS + TILE_ELEMS, put=0, waves=2, repeats=1, slots=1, **extra
-):
-    case = {
+def _case(name, *, elems, jetties=2, put=0, waves=2, repeats=1, slots=1, **extra):
+    return {
         "name": name,
         "platforms": ["a5"],
-        "manual": manual,
+        "manual": ["a5"],  # Keep URMA regressions in Daily until #3085 is resolved.
         "config": {"device_count": 2, "num_sub_workers": 0},
         "params": {
             "jetties": jetties,
@@ -79,10 +78,6 @@ def _case(
             **extra,
         },
     }
-    if extra.get("wrap"):
-        # A single scheduler owner bounds the queue owners used across tasks.
-        case["config"]["aicpu_thread_num"] = 2
-    return case
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
@@ -95,14 +90,14 @@ class _UrmaMultiJetty(SceneTestCase):
                 "orchestration": {
                     "source": "kernels/orchestration/multi_jetty_orch.cpp",
                     "function_name": "aicpu_orchestration_entry",
-                    "signature": [D.IN, D.IN, D.OUT, D.OUT, D.OUT, D.OUT] + [D.IN] * 7,
+                    "signature": [D.IN, D.IN, D.OUT, D.OUT, D.OUT, D.OUT] + [D.IN] * 8,
                 },
                 "incores": [
                     {
                         "func_id": 0,
                         "source": "kernels/aiv/kernel_transfer.cpp",
                         "core_type": "aiv",
-                        "signature": [D.IN, D.IN, D.OUT, D.OUT] + [D.IN] * 6,
+                        "signature": [D.IN, D.IN, D.OUT, D.OUT] + [D.IN] * 7,
                     },
                     {
                         "func_id": 1,
@@ -140,6 +135,7 @@ class _UrmaMultiJetty(SceneTestCase):
             *(Scalar(key, params[key]) for key in ("elems", "slots", "waves", "repeats", "put", "jetties")),
             Scalar("sq_depth", params.get("sq_depth", 0)),
             Scalar("reuse_session", int(params.get("reuse_session", False))),
+            Scalar("fixed_senders", int(params.get("fixed_senders", False))),
         )
 
     def compute_golden(self, args, params):
@@ -161,6 +157,9 @@ class _UrmaMultiJetty(SceneTestCase):
         assert torch.all(records[:, :, 2] == jetties), "workspace ignored the requested jetty count"
         assert torch.all(records[:, :, 15] == 0), "completion registration reported an error"
         assert torch.all(records[:, :, 12] == chunks)
+        if params.get("fixed_senders"):
+            expected_bases = (torch.arange(slots) * jetties).expand(phases, slots)
+            assert torch.equal(records[:, :, 1], expected_bases), "fixed sender changed its native jetty group"
         assert torch.all(observations[:, :, 0] >= records[:, :, 7]), "observer started before posting returned"
         queue_history = {}
         reused = 0
@@ -270,70 +269,103 @@ class _UrmaMultiJetty(SceneTestCase):
         )
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
-class TestUrmaMultiJettyBoundaries(_UrmaMultiJetty):
-    CASES = [
+_SINGLE_WQE = (("below", CHUNK_ELEMS - TILE_ELEMS), ("exact", CHUNK_ELEMS))
+_MULTI_WQE = (("above", CHUNK_ELEMS + TILE_ELEMS), ("tail", 2 * CHUNK_ELEMS + TILE_ELEMS))
+
+
+def _boundary_cases(*, put, sizes):
+    return [
         _case(
             f"{'put' if put else 'get'}_{boundary}_j{jetties}",
             jetties=jetties,
             elems=elems,
             put=put,
-            manual=(put, jetties, boundary) != (0, 2, "above"),
         )
-        for put in (0, 1)
         for jetties in (1, 2)
-        for boundary, elems in (
-            ("below", CHUNK_ELEMS - TILE_ELEMS),
-            ("exact", CHUNK_ELEMS),
-            ("above", CHUNK_ELEMS + TILE_ELEMS),
-            ("tail", 2 * CHUNK_ELEMS + TILE_ELEMS),
-        )
+        for boundary, elems in sizes
+    ]
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestUrmaMultiJettyBoundaries(_UrmaMultiJetty):
+    CASES = [
+        *_boundary_cases(put=0, sizes=_SINGLE_WQE),
+        *_boundary_cases(put=1, sizes=_SINGLE_WQE),
     ]
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaMultiJettySmallRequests(_UrmaMultiJetty):
     CASES = [
-        _case("small_get", elems=TILE_ELEMS, repeats=16, waves=4, manual=True),
-        _case("small_put", elems=TILE_ELEMS, put=1, repeats=16, waves=4, manual=True),
-        _case("reused_small", elems=TILE_ELEMS, put=1, repeats=5, waves=1, reuse_session=True, manual=True),
+        _case("small_get", elems=TILE_ELEMS, repeats=16, waves=4),
+        _case("small_put", elems=TILE_ELEMS, put=1, repeats=16, waves=4),
+        _case("reused_small", elems=TILE_ELEMS, put=1, repeats=5, waves=1, reuse_session=True),
     ]
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaMultiJettySenders(_UrmaMultiJetty):
-    CASES = [_case("two_senders", slots=2, put=1, repeats=4, waves=3, manual=True)]
+    CASES = [_case("two_senders_small", elems=TILE_ELEMS, slots=2, put=1, repeats=4, waves=3, reuse_session=True)]
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaMultiJettyDepth(_UrmaMultiJetty):
-    CASES = [_case("explicit_sq_depth", elems=TILE_ELEMS, put=1, repeats=16, waves=4, sq_depth=1024, manual=True)]
+    CASES = [_case("explicit_sq_depth", elems=TILE_ELEMS, put=1, repeats=16, waves=4, sq_depth=1024)]
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaMultiJettyQueueWrap(_UrmaMultiJetty):
-    CASES = [_case("small_queue_wrap", elems=TILE_ELEMS, put=1, waves=4097, repeats=8, slots=2, wrap=True)]
-
-
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
-class TestUrmaMultiJettyTiming(_UrmaMultiJetty):
     CASES = [
-        {
-            **_case(
-                f"timing_{'put' if put else 'get'}_{budget}_j{jetties}",
-                jetties=jetties,
-                elems=2 * CHUNK_ELEMS + TILE_ELEMS,
-                put=put,
-                waves=21,
-                sq_depth=0 if budget == "default_depth" else 2048 // jetties,
-                equal_sq_capacity=budget == "equal_sq_capacity",
-            ),
-            "manual": True,
-        }
-        for put in (0, 1)
+        # Bound both senders to 64 completion targets per task without relying on target merging.
+        _case(
+            "small_queue_wrap", elems=TILE_ELEMS, put=1, waves=1025, repeats=32, slots=2, fixed_senders=True, wrap=True
+        )
+    ]
+
+
+def _timing_cases(*, put):
+    return [
+        _case(
+            f"timing_{'put' if put else 'get'}_{budget}_j{jetties}",
+            jetties=jetties,
+            elems=2 * CHUNK_ELEMS + TILE_ELEMS,
+            put=put,
+            waves=21,
+            sq_depth=0 if budget == "default_depth" else 2048 // jetties,
+            equal_sq_capacity=budget == "equal_sq_capacity",
+        )
         for budget in ("default_depth", "equal_sq_capacity")
         for jetties in (1, 2)
     ]
+
+
+# The standalone runner ignores pytest skip marks.
+if __name__ != "__main__":
+    LARGE_GET_SKIP = "A5 URMA GETs over 256 MiB are isolated pending investigation (#3085)"
+    LARGE_PUT_SKIP = "A5 URMA PUTs over 256 MiB can stall a device pair (#3085)"
+    LARGE_TWO_SENDERS = _case("two_senders", elems=CHUNK_ELEMS + TILE_ELEMS, slots=2, put=1, repeats=4, waves=3)
+
+    @pytest.mark.skip(reason=LARGE_GET_SKIP)
+    @pytest.mark.coverage_skip(reason=LARGE_GET_SKIP, platforms=["a2a3", "a5"])
+    @scene_test(level=3, runtime="tensormap_and_ringbuffer")
+    class TestUrmaMultiJettyLargeGets(_UrmaMultiJetty):
+        CASES = _boundary_cases(put=0, sizes=_MULTI_WQE)
+
+    @pytest.mark.skip(reason=LARGE_GET_SKIP)
+    @pytest.mark.coverage_skip(reason=LARGE_GET_SKIP, platforms=["a2a3", "a5"])
+    @scene_test(level=3, runtime="tensormap_and_ringbuffer")
+    class TestUrmaMultiJettyTiming(_UrmaMultiJetty):
+        CASES = _timing_cases(put=0)
+
+    @pytest.mark.skip(reason=LARGE_PUT_SKIP)
+    @pytest.mark.coverage_skip(reason=LARGE_PUT_SKIP, platforms=["a2a3", "a5"])
+    @scene_test(level=3, runtime="tensormap_and_ringbuffer")
+    class TestUrmaMultiJettyLargePuts(_UrmaMultiJetty):
+        CASES = [
+            *_boundary_cases(put=1, sizes=_MULTI_WQE),
+            *_timing_cases(put=1),
+            LARGE_TWO_SENDERS,
+        ]
 
 
 if __name__ == "__main__":

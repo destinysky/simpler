@@ -18,9 +18,10 @@
 #include "intrinsic.h"
 #include "completion_token.h"
 #include "runtime_status.h"
-#include "urma/urma_request.h"
+#include "comm/async/backends/urma/submit.h"
 
 #if defined(__CPU_SIM)
+#include "platform_comm/async/io.h"
 inline __aicore__ AsyncCtx get_async_ctx(__gm__ int64_t *args) {
     __gm__ LocalContext *lc =
         reinterpret_cast<__gm__ LocalContext *>(static_cast<uintptr_t>(args[PAYLOAD_LOCAL_CONTEXT_INDEX]));
@@ -103,6 +104,38 @@ inline __aicore__ bool send_request_entry(AsyncCtx &ctx, UrmaRequestDescriptor<D
 }
 
 #if defined(PTO_URMA_SUPPORTED)
+namespace simpler::urma {
+
+#if !defined(__CPU_SIM)
+struct LaneCqIo {
+    __aicore__ uint32_t load_u32(uint64_t address) const {
+        return ld_dev(reinterpret_cast<__gm__ uint32_t *>(address), 0);
+    }
+    __aicore__ uint64_t load_u64(uint64_t address) const {
+        return ld_dev(reinterpret_cast<__gm__ uint64_t *>(address), 0);
+    }
+    __aicore__ void store_u32(uint64_t address, uint32_t value) const {
+        __builtin_cce_st_dev(value, reinterpret_cast<__gm__ uint32_t *>(address), 0);
+        dsb(DSB_DDR);
+    }
+};
+#endif
+
+// The lane must be the sole consumer until FIN publishes its deferred entries.
+inline __aicore__ bool
+wait_native_event(AsyncCtx &, const pto::comm::AsyncSession &session, const pto::comm::AsyncEvent &event) {
+#if defined(__CPU_SIM)
+    comm::async::HostAtomicIo io;
+#else
+    LaneCqIo io;
+#endif
+    return wait_native_rows(session, event, [&](const CompletionToken &token) __aicore__ {
+        return comm::async::urma::poll(token, io);
+    });
+}
+
+}  // namespace simpler::urma
+
 template <typename DstTensor, typename SrcTensor>
 inline __aicore__ bool
 send_request_entry(AsyncCtx &ctx, UrmaRequestDescriptor<DstTensor, SrcTensor> desc, pto::comm::AsyncSession &session) {
@@ -115,12 +148,10 @@ send_request_entry(AsyncCtx &ctx, UrmaRequestDescriptor<DstTensor, SrcTensor> de
     return !result.failed();
 }
 
-template <typename Remote, typename Local>
-inline __aicore__ bool
-send_request_entry(AsyncCtx &ctx, UrmaSegmentedRequest<Remote, Local> desc, pto::comm::AsyncSession &session) {
+inline __aicore__ bool send_request_entry(AsyncCtx &ctx, UrmaGatherRequest desc, pto::comm::AsyncSession &session) {
     simpler::comm::async::SlabCompletionWriter<AsyncCtx> writer{ctx};
-    simpler::comm::async::urma::SegmentedRequest<Remote, Local> request{
-        desc.remote, desc.remote_count, desc.local, desc.local_count
+    const simpler::comm::async::urma::GatherRequest request{
+        desc.dst, desc.segments, desc.segment_count, desc.remote_rank
     };
     const auto result = simpler::comm::async::submit_request(writer, request, session);
     return !result.failed();

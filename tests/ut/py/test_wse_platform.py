@@ -15,7 +15,8 @@ import sys
 
 import pytest
 from simpler.callable_identity import build_chip_callable_descriptor
-from simpler.task_interface import ChipCallable
+from simpler.task_interface import ChipCallable, CommBufferSpec
+from simpler.worker import Worker
 
 from simpler_setup import runtime_builder
 from simpler_setup.kernel_compiler import KernelCompiler
@@ -40,6 +41,33 @@ def test_wse_supports_only_sim_hbg():
     with pytest.raises(ValueError, match="not available"):
         builder._validate_runtime("tensormap_and_ringbuffer")
     assert builder._resolve_build_pto_isa_commit() == read_pto_isa_pin()
+
+
+@pytest.mark.ut_arches("wse")
+def test_wse_serial_domain_allocation_and_release():
+    domains = []
+
+    def use_domain(orch, _args, _config):
+        domain = orch.allocate_domain(
+            name="serial_wse",
+            members=[0],
+            window_size=4096,
+            buffers=[CommBufferSpec("payload", "uint8", 4, 64)],
+            retain_after_run=True,
+        )
+        assert domain.buffer_range("payload") == (0, 64)
+        assert domain.local_context(0).buffers["payload"] is not None
+        domains.append(domain)
+
+    worker = Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0])
+    worker.init()
+    try:
+        worker.run(use_domain)
+        (domain,) = domains
+        domain.release()
+        assert domain.freed
+    finally:
+        worker.close()
 
 
 @pytest.mark.ut_arches("a5", "wse")
@@ -175,19 +203,37 @@ def test_wse_target_keeps_peer_semantics_on_reused_thread(tmp_path, core_type):
     isa_root = ensure_pto_isa_root()
     source = tmp_path / "target.cpp"
     source.write_text(_KERNEL)
+    linx = tmp_path / "linx.cpp"
+    linx.write_text(
+        """
+#include <pto/pto-inst.hpp>
+static_assert(pto::CPU_SIM_TARGET == pto::CpuSimTarget::Linx);
+extern "C" void kernel_entry(float *out) {
+    const float values[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    pto::VecTileM16<float, 1, 10> input, result;
+    pto::global_tensor<const float, pto::RowMajor<1, 10>> src(values);
+    pto::global_tensor<float, pto::RowMajor<1, 10>> dst(out);
+    pto::TLOAD(input, src);
+    pto::TADDS(result, input, 2.0f);
+    pto::TSTORE(dst, result);
+}
+"""
+    )
     artifacts = {}
     tokens = {}
     for platform in ("a2a3sim", "a5sim", "wsesim"):
         compiler = KernelCompiler(platform)
         role = "" if platform == "wsesim" else core_type
-        binary = compiler.compile_incore(str(source), core_type=role, pto_isa_root=isa_root)
+        binary = compiler.compile_incore(
+            str(linx if platform == "wsesim" else source), core_type=role, pto_isa_root=isa_root
+        )
         path = tmp_path / f"{platform}.so"
         path.write_bytes(binary)
         artifacts[platform] = str(path)
         tokens[platform] = compiler.incore_compile_cache_token(role)
     assert len({json.dumps(token, sort_keys=True) for token in tokens.values()}) == 3
 
-    expected = {"a2a3sim": [1.0] * 8 + [2.0, 0.0], "a5sim": [0.0] * 8 + [5.0, 17.0], "wsesim": [0.0] * 8 + [5.0, 17.0]}
+    expected = {"a2a3sim": [1.0] * 8 + [2.0, 0.0], "a5sim": [0.0] * 8 + [5.0, 17.0], "wsesim": list(range(2, 12))}
     env = dict(os.environ)
     env.pop("PTO_CPU_SIM_ARCH", None)
     for order in (("a2a3sim", "a5sim", "wsesim"), ("wsesim", "a5sim", "a2a3sim")):

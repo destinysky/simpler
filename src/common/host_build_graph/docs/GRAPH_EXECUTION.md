@@ -86,7 +86,12 @@ void layer(const GraphTaskArgs &args, const LayerConfig &config) {
 }
 
 void submit_layer(const GraphTaskArgs &args) {
-    rt_submit_graph(&layer, args, LayerConfig{/*cohort_blocks=*/4, /*transposed=*/false});
+    // On A2/A3 (no Calendar scheduler):
+    //   rt_submit_graph(&layer, args, LayerConfig{/*cohort_blocks=*/4, /*transposed=*/false});
+    // On A5 and WSE (mandatory GraphSubmitOptions{calendar_hash}):
+    rt_submit_graph(
+        &layer, args, LayerConfig{/*cohort_blocks=*/4, /*transposed=*/false}, simpler::hbg::GraphSubmitOptions{0}
+    );
 }
 ```
 
@@ -119,11 +124,15 @@ An explicit identity is available for call sites that want to choose what counts
 as the same Graph, rather than letting the Graph function's address decide:
 
 ```cpp
+// A2/A3:
+//   rt_submit_graph(GRAPH_KEY("qwen_decoder_layer_v1"), &layer, args, LayerConfig{4, false});
+// A5 and WSE:
 rt_submit_graph(
     GRAPH_KEY("qwen_decoder_layer_v1"),
     &layer,
     args,
-    LayerConfig{/*cohort_blocks=*/4, /*transposed=*/false}
+    LayerConfig{/*cohort_blocks=*/4, /*transposed=*/false},
+    simpler::hbg::GraphSubmitOptions{0}
 );
 ```
 
@@ -134,26 +143,43 @@ hazard is silent: an explicit `GRAPH_KEY` must be unique for every distinct Grap
 function in an orchestration callable, or one of them replays the other's
 recorded topology.
 
-For A5 Calendar online PGO, a caller can group invocations with similar
-execution costs by passing `simpler::hbg::GraphSubmitOptions` as the last
-argument to `rt_submit_graph`. The same option follows a Config when present.
+`GraphSubmitOptions` is architecture-separated between runtimes without a
+Calendar scheduler and runtimes with Calendar bucketed PGO:
+
+- **A2/A3** (`src/a2a3/runtime/host_build_graph/common/orchestration_api.h`)
+  exposes no `GraphSubmitOptions`; `rt_submit_graph` accepts only the Graph
+  identity, boundary `GraphTaskArgs`, and optional `Config`.
+- **A5 and WSE** (`src/{a5,wse}/runtime/host_build_graph/common/orchestration_api.h`)
+  require `simpler::hbg::GraphSubmitOptions{bucket}` (`uint64_t calendar_hash`,
+  with no default constructor and no omitted-options overload) as the final
+  argument on every `rt_submit_graph` overload, following `Config` when present:
 
 ```cpp
+rt_submit_graph(&layer, args, simpler::hbg::GraphSubmitOptions{bucket});
 rt_submit_graph(&layer, args, config, simpler::hbg::GraphSubmitOptions{bucket});
 ```
 
-`calendar_hash` is an optional `uint64_t` bucket ID, including zero. With no
-bucket the Calendar cache uses its argument-derived key. With a bucket the
-Worker can reuse a plan across separate runs of the same registered Callable
-and Graph after checking the current task structure and available cores. Each
-invocation binds its own Graph and arguments. The Graph cache uses
-the Graph identity and Config independently of the Calendar bucket.
+On A5 `host_build_graph`, all three `CallConfig::calendar_pgo_mode` settings
+look up the same two Calendar scopes per registered Callable. On a miss,
+`"default"` trains both scopes, `"graph_only"` trains only sub-Graphs, and
+`"disabled"` trains neither. Each untrained scope caches its static plan
+immediately. Switching modes reuses cached plans without retraining.
 
-A5 HBG also checks the recorded body structure across binds of the
-same Callable. Equal Configs for a Graph ID must produce the same task layout.
-If a tensor shape controls a construction choice such as the block count,
-include that choice in the Config. A mismatch fails bind before Calendar
-lookup or training, including submissions with no bucket or a different bucket.
+1. **Top-level outer scope (`CallConfig::outer_calendar_hash`)** is required
+   unless the Worker or Callable sets `disable_pgo=True` to bypass both
+   caches. It keys the outer phase skeleton (including fixed Graph invocation
+   slots and cross-phase ordinary placement) and ordinary-phase `CalendarPlan`s.
+2. **Sub-Graph scope (`(config_id, GraphSubmitOptions::calendar_hash)`)**:
+   keyed by the collision-free `Config` identity (`graph_id`, `Config::hash()`,
+   type, and `Config::operator==`) plus `calendar_hash`, with no
+   argument-derived `GRAPH_ARGS` fallback. Each invocation still binds its own
+   Graph arguments and counters independently of the Calendar bucket.
+
+Setting `SIMPLER_HBG_CALENDAR_DFX_ENABLE=1` (default `0` / unset) enables
+reference-structure recording and per-field structure verification for both the
+outer scope and the sub-Graph scope (including same-`Config` body invariance
+across binds, even when Calendar PGO is disabled). When unset or `0`, non-DFX
+binds skip reference-structure construction and comparison.
 
 An invocation may declare explicit predecessors with
 `GraphTaskArgs::set_dependencies`. They order that invocation's outer `GRAPH`
@@ -169,9 +195,9 @@ It uses `graph_key` directly for recording, reuse, upload matching, and Graph im
 framing checks. Separate runs have independent caches, so orchestration
 callable identity is not part of the key.
 
-A caller that emits one C++ function per Graph wants
-`rt_submit_graph(function, args)` instead: the function's address is already the
-right identity.
+A caller that emits one C++ function per Graph wants `rt_submit_graph(function,
+args)` on A2/A3 (or `rt_submit_graph(function, args, GraphSubmitOptions{bucket})`
+on A5/WSE) instead: the function's address is already the right identity.
 
 There are no public `GraphArgs`, `GraphBindings`, `Patch`, or `ScalarRef`
 types. The boundary is represented by `GraphTaskArgs`, which a Graph function
@@ -381,7 +407,8 @@ void qwen_decoder_layer(const GraphTaskArgs &args) {
 }
 
 void submit_qwen_decoder_layer(const GraphTaskArgs &args) {
-    rt_submit_graph(&qwen_decoder_layer, args);
+    // A2/A3 use rt_submit_graph(&qwen_decoder_layer, args).
+    rt_submit_graph(&qwen_decoder_layer, args, simpler::hbg::GraphSubmitOptions{0});
 }
 
 void decode_three_layers(
@@ -471,11 +498,18 @@ Graph's compacted output region `[0, required_heap)`. After recording,
 `compact_graph_heap` packs internal buffers by completion-lifetime order without
 adding dependencies: offsets may be reordered by size and non-overlapping
 lifetimes may share the same relative offset, while replay still adds only the
-committed heap base to every internal tensor offset. Graph placement uses the
-same conflict-check budget as top-level planning. If placement exhausts the
-budget or grows the live heap span, it keeps the original relative offsets.
+committed heap base to every internal tensor offset. Recorded Graph placement
+allows 16 million conflict checks. If it exhausts that budget or grows the live
+heap span, it keeps the original relative offsets.
 Everything else in the tensor is carried absolutely, because the boundary
 contract pins the fields a replay would otherwise have to supply.
+
+Top-level planning on A5 and A2/A3 normally allows 16 million checks and
+64 MiB of estimated host memory. If the aligned raw layout would exceed the
+configured device heap on A2/A3, the top-level planner can spend up to
+512 million checks and 512 MiB of estimated host memory to find a smaller
+layout. The device capacity stays fixed. Bind checks the aligned span again
+after planning, including when the planner falls back to the raw layout.
 
 ### First-miss host threading
 
@@ -761,10 +795,10 @@ different routes:
   consumer. A shell occupies no core, so its readiness is a release rather than a
   dispatch and needs no queue of its own.
 
-Graph runs default to five active AICPU threads: three core-owning dispatchers
-(S), one completion resolver (P) and one materializer (M). Explicit counts of
-three, four and five reserve one, two and three S threads respectively. The Host
-requires the requested Graph count to fit the actual usable AICPU pool. M reads
+A2A3 runs with recorded Graphs require five active AICPU threads. Three
+core-owning dispatchers (S) work alongside one completion resolver (P) and
+one materializer (M). The host rejects the run if the probed pool contains
+fewer than five usable CPUs. M reads
 its own launch-package Graph image view and never participates in the S drain.
 Normal termination requires both task completion and M's final publication tail;
 actual materialization progress contributes to the scheduling watchdog.

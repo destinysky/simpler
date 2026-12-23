@@ -18,6 +18,8 @@ from typing import Any
 
 import pytest
 
+from simpler_setup.tools.dfx_output import execution_directories
+
 
 def _validator() -> Callable[[Path, int], None]:
     path = Path(__file__).resolve().parents[4] / "tests/st/a2a3/kernel_capture/test_hbg_capture.py"
@@ -26,7 +28,9 @@ def _validator() -> Callable[[Path, int], None]:
         for node in ast.parse(path.read_text()).body
         if isinstance(node, ast.FunctionDef) and node.name == "check_args_dump_output"
     )
-    namespace: dict[str, Any] = dict(Path=Path, json=json, Counter=Counter, struct=struct)
+    namespace: dict[str, Any] = dict(
+        Path=Path, json=json, Counter=Counter, struct=struct, execution_directories=execution_directories
+    )
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
     return namespace[function.name]
 
@@ -37,11 +41,12 @@ def _outputs(root, replays):
         ("b", 1000, 5, replays, True),
         ("eager", -24680, 17, 1, False),
     ):
-        directory = root / leaf / "args_dump"
-        directory.mkdir(parents=True)
-        payload = bytearray()
-        entries = []
         for index in range(rounds):
+            sequence = {"a": 1, "b": replays + 2, "eager": replays + 1}[leaf] + index
+            directory = root / leaf / "recording_0" / f"execution_{sequence}" / "args_dump"
+            directory.mkdir(parents=True)
+            payload = bytearray()
+            entries = []
             seed = initial + 100 * index
             for task, scalar, before, after in (
                 (1, increment, seed, seed + increment),
@@ -50,7 +55,6 @@ def _outputs(root, replays):
                 base = dict(
                     task_id=f"0x{task:016x}",
                     func_id=[task],
-                    run_epoch=1,
                     role="inout",
                     dtype="INT32",
                     is_contiguous=True,
@@ -84,25 +88,26 @@ def _outputs(root, replays):
                         )
                     )
                     payload.extend(struct.pack("<16i", *(value + 7 * i for i in range(16))))
-        manifest = dict(
-            args=entries,
-            total_args=len(entries),
-            bin_file="samples.bin" if payload else None,
-            dump_args_level=3 if recorded else 1,
-            dropped_records=None if recorded else 0,
-        )
-        if recorded:
-            manifest.update(
-                recorded_window=True,
-                counts_unknown=True,
-                dropped_records_complete=False,
-                collection_verdict="aggregate_counts_unknown",
-                host_discarded_args=0,
-                metadata_discarded_records=0,
+            manifest = dict(
+                args=entries,
+                total_args=len(entries),
+                bin_file="args.bin",
+                dump_args_level=3 if recorded else 1,
+                execution_sequence=sequence,
+                execution_status=0,
+                dropped_records=0,
+                dropped_records_complete=True,
             )
-        (directory / "args_dump.json").write_text(json.dumps(manifest))
-        if payload:
-            (directory / "samples.bin").write_bytes(payload)
+            if recorded:
+                manifest.update(
+                    recorded_window=True,
+                    counts_unknown=False,
+                    collection_verdict="published",
+                    host_discarded_args=0,
+                    metadata_discarded_records=0,
+                )
+            (directory / "args_dump.json").write_text(json.dumps(manifest))
+            (directory / "args.bin").write_bytes(payload)
 
 
 @pytest.mark.parametrize("replays", [0, 3])
@@ -114,14 +119,14 @@ def test_args_dump_native_validator_accepts_complete_samples(tmp_path, replays):
 @pytest.mark.parametrize("corruption", ["missing_scalar", "extra_tensor"])
 def test_args_dump_native_validator_rejects_lost_or_duplicate_occurrences(tmp_path, corruption):
     _outputs(tmp_path, 3)
-    directory = tmp_path / "a/args_dump"
+    directory = tmp_path / "a/recording_0/execution_2/args_dump"
     manifest_path = directory / "args_dump.json"
     manifest = json.loads(manifest_path.read_text())
     if corruption == "missing_scalar":
         manifest["args"].pop(0)
     else:
         entry = next(item for item in manifest["args"] if item["kind"] == "tensor").copy()
-        binary = directory / "samples.bin"
+        binary = directory / "args.bin"
         payload = binary.read_bytes()
         entry["bin_offset"] = len(payload)
         binary.write_bytes(payload + payload[:64])

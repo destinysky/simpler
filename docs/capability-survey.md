@@ -58,13 +58,13 @@ shared across a device's AICPU/AICore tiers but exclusive per `device_id`.
 | AICore per die | 24 clusters → 24 AIC / 48 AIV | 18 clusters → 18 AIC / 36 AIV |
 | `PLATFORM_MAX_BLOCKDIM` | 24 → 72 cores | 36 → 108 cores |
 | AICPU cores per die | 2 clusters × 4 = 8 (`src/a2a3/docs/hardware.md:30-32`) | 2 clusters × 2 = 4 (`src/a5/docs/hardware.md:17-19`) |
-| AICPU threads | max 4, launch bound 6 | max 7, launch bound 14 (7 physical × SMT) |
+| AICPU threads | max 5, launch bound 6 | max 5, launch bound 14 (7 physical × SMT) |
 | Host-map (SVM) | `halHostRegister(DEV_SVM_MAP_HOST)`, dlsym'd (`src/a2a3/platform/onboard/host/device_runner.cpp:78-102`) | not overridden |
 | Comm window | Fabric V2 handles, VMM-IPC fallback | VMM shareable handles only |
 
-Two numbers surprise readers who skip the arch docs: the default
-`aicpu_thread_num` is **0 (auto)** — each architecture resolves it against its
-usable AICPU topology — and AICore geometry is not selectable at all, because
+The runtime selects the AICPU thread count using the device topology.
+A2/A3 uses up to four threads for TRB and ordinary HBG. HBG with recorded
+graphs requires five. A5 uses up to five threads.
 `resolve_block_dim()` unconditionally takes the device maximum
 (`src/common/platform/onboard/host/device_runner_base.cpp:1201-1212`).
 Each arch doc's "three views of how many cores" section explains why the spec
@@ -152,7 +152,7 @@ Three stages, all shipped. A KFC launch targets CANN's preinstalled
 byte-offset ABI; the device-side dispatcher writes the inner SO to
 `/usr/lib64/aicpu_kernels/...` keyed by a truncated ELF Build-ID; then JSON
 registration with `opKernelLib=AICPUKernel`. Two symbols are launched, not one:
-`simpler_aicpu_init` (per-device one-shot `InitArgs`) and `simpler_aicpu_exec`
+`simpler_aicpu_init` (per-device one-shot `InitArgs`) and `simpler_aicpu_exec_abi2`
 (`src/common/aicpu_loader/host/load_aicpu_op.h:155-158`).
 
 `numBlocks` is the AICPU thread count, but placement belongs to CANN, so the
@@ -224,20 +224,16 @@ values yield `SIMPLER_ERROR_ASYNC_COMPLETION_INVALID`.
 | Engine | a2a3 | a5 | Status |
 | ------ | ---- | -- | ------ |
 | COUNTER (default) | registered | registered | **Shipped** — `tests/st/worker/comm_domain/async_notify` runs onboard on both architectures. `tests/st/worker/comm_domain/deferred_notify` runs Per-PR on a2a3 onboard and a5sim, and in Daily on a2a3sim. Selection uses `CASES[*]["platforms"]` and `CASES[*]["manual"]`. |
-| SDMA | build macro forced ON; runtime opt-in | `option(... OFF)` | a2a3 **Shipped** (the "Run SDMA tests (a2a3)" step in `_st-npu-a2a3.yml`); a5 not built |
+| SDMA | Worker-owned workspace | Worker-owned workspace | Both platforms support local prefetch and peer SDMA on supported L3 domains |
 | URMA | absent | full implementation | **Gated** — see below |
 | ROCE, CCU | enum only | enum only | **Name only** |
 
-**a2a3 SDMA is opt-in at runtime**, not "always on": the provider is always
-compiled, but provisioning the 48 STARS streams requires
-`Worker(..., enable_sdma=True)`, default `False`
-(`python/simpler/worker.py:4178`, `:4396`;
-`python/bindings/task_interface.cpp:1367`). It is quarantined from the general
-CI sweep via `@pytest.mark.sdma` for a measured hazard: with 48
-device-only SDMA streams an AICore fault takes ~306 s to tear down versus ~0.3 s
-without, traced to a single 300,000 ms remote TRS event timeout
-([investigations/2026-07-a2a3-sdma-fault-teardown.md](investigations/2026-07-a2a3-sdma-fault-teardown.md),
-issue #1425).
+**SDMA workspace lifetime.** An onboard program Worker that owns its device
+context prepares one SDMA workspace at initialization. Kernels can prefetch
+through `get_dma_workspace(args, DMA_WORKSPACE_SDMA)`. For cross-card transfers on A2/A3 or A5,
+request `workspace_engines=("sdma",)` when allocating a
+[supported domain](comm-domain.md#sdma-workspace-and-peer-access).
+The domain publishes the local workspace in `CommContext`.
 
 **Historical a5 URMA reachability (`e6a61f15`).** At the survey snapshot,
 URMA was real code that could not execute. The scheduler walks `UrmaCqCtx`
@@ -251,12 +247,11 @@ fully wired, so turning it on does not help — the device path stays unreachabl
 At that snapshot, A5's SDMA and URMA overlays were mutually exclusive by CMake
 `FATAL_ERROR` because `CommContext` exposed a single `workSpace` pair.
 
-**Current A5 workspace selection.** SDMA and URMA are always compiled; optional
-RDMA defaults OFF and can be enabled alongside both providers.
-`CommContext.workspaces` stores independent descriptors indexed by
+**Current A5 workspace selection.** SDMA, URMA and RDMA providers are compiled
+together. `CommContext.workspaces` stores independent descriptors indexed by
 `CommWorkspaceKind::{SDMA, URMA, RDMA}`. Domains create synchronous mapped
-windows by default and initialize async providers only when explicitly requested
-through `workspace_engines`. URMA and RDMA each require a dedicated domain.
+windows by default. Selecting SDMA borrows the Worker workspace. URMA and
+RDMA each require a dedicated domain with its own workspace.
 The [URMA example](../examples/a5/tensormap_and_ringbuffer/urma_deferred_completion_demo/README.md)
 fetches peer data through the URMA workspace using a nonzero window offset.
 The A5 onboard CI job runs this case alongside the SDMA examples.
@@ -313,8 +308,6 @@ re-check before editing.
 | `dynamic-linking.md:259` | AICore ELF is "registered each `launch_aicore_kernel()` call" | registration is lazy and cached (`device_runner_base.cpp:1101-1124`) |
 | `dynamic-linking.md:355-361` | AICPU launches before AICore; call is `rtKernelLaunch` | AICore launches first; the call is `rtKernelLaunchWithHandleV2` |
 | `comm-domain.md:111` | window is VMM + shareable-handle import with `aclrtDeviceEnablePeerAccess` | a2a3 prefers Fabric V2 (`comm_hccl.cpp:762`); the doc never mentions Fabric |
-| `comm-domain.md:262-264` | a producer `CoreCallable` declares the SDMA workspace requirement | that API was removed by PR #1406 |
-| `investigations/2026-07-a2a3-sdma-fault-teardown.md:153` | `sdma_async_completion_demo` is "unaffected by this change" | that demo sets `enable_sdma=True` (test:134), as CI's own comment states |
 | `src/common/worker/runtime_c_api.h:259` | "`config` carries block_dim (0 = auto)" | `CallConfig` has no such field — "There is no block_dim knob" (`src/common/task_interface/call_config.h:22`) |
 | `src/common/platform/sim/host/device_runner_base.h:62-64` | "an explicit block_dim is still honoured" | same as above |
 | `src/common/aicpu_loader/README.md:18-28`, `:47-51` | one `rtsFuncGetByName`; `device_id` in per-task `KernelArgs`; dispatcher under `build/lib/<arch>/onboard/<runtime>/` | loops all symbols; `device_id` lives on `InitArgs`; dispatcher is at `build/lib/<arch>/dispatcher/` |

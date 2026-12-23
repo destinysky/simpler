@@ -79,7 +79,13 @@ with per-rank HostWall, DeviceWall and AICoreWall samples in microseconds,
 plus the median over the slowest rank of each round. The raw samples allow
 both sides of an A/B comparison to apply the same warmup exclusion.
 
-For a capture, add `--enable-dep-gen`, `--enable-chip-swimlane 2`, or both
+For Core Swimlane hardware capture, add `--enable-core-swimlane` and
+`--core-swimlane-ring-size-mib 64` to the pytest command. The size is MiB per
+physical core per slot. The report records the capture path, status and largest
+per-core payload for each rank. [Convert the raw capture offline](../../../../../docs/dfx/README.md#core-swimlane-on-a5-hardware)
+to open it in Perfetto.
+
+For a graph or chip timing capture, add `--enable-dep-gen`, `--enable-chip-swimlane 2`, or both
 to the pytest command. With both flags, the replay restores the same
 initial state for separate graph and swimlane passes. After releasing the
 cards, run the report command with the report directory shown by pytest,

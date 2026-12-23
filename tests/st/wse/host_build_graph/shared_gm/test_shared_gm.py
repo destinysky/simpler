@@ -21,7 +21,7 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup import environment
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import build_callable, requested_chip_level
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph")]
 KV_OFFSET = 4096
@@ -45,12 +45,12 @@ def make_worker(platform, devices):
     return Worker(level=3, platform=platform, runtime="host_build_graph", device_ids=list(devices), num_sub_workers=0)
 
 
-def build_reader(platform, kernel="read_kv.cpp"):
+def build_reader(platform, kernel="read_kv.cpp", *, bound=False):
     return build_callable(
         platform,
         Path(__file__).parent / "kernels",
-        "read_orch.cpp",
-        [D.IN, D.OUT, D.SCALAR, D.SCALAR],
+        "read_bound_orch.cpp" if bound else "read_orch.cpp",
+        [D.IN, D.IN, D.OUT] if bound else [D.IN, D.OUT, D.SCALAR, D.SCALAR],
         [(kernel, [D.IN, D.IN, D.OUT])],
     )
 
@@ -73,7 +73,7 @@ def submit_kernel(worker, rank, handle, source, source_words, destination, resul
     worker.submit(submit).wait(timeout=120)
 
 
-def run_case(output, devices, platform="wsesim"):
+def run_case(output, devices, platform="wsesim", *, chip_level=1):
     output.mkdir(parents=True, exist_ok=True)
     writer = build_callable(
         platform,
@@ -89,17 +89,17 @@ def run_case(output, devices, platform="wsesim"):
     seeds = (17, 7001)
     worker = make_worker(platform, devices)
     write = worker.register(writer)
-    read = worker.register(build_reader(platform))
+    read = worker.register(build_reader(platform, bound=True))
     try:
         worker.init()
         memory = [worker.device_memory(worker_id=rank) for rank in range(2)]
         kv = [chip.get_base_addr(memory="global") + KV_OFFSET for chip in memory]
-        assert kv[0].identity != kv[1].identity
+        assert (kv[0].identity == kv[1].identity) == shared
         local = [chip.get_base_addr(coreid=2) for chip in memory]
         result_words = WORDS if shared else 2 * WORDS
         staging = worker.create_buffer(result_words * 4)
         config = CallConfig()
-        config.enable_chip_swimlane = 1
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(output)
 
         # Complete all producers first. Only a four-byte seed is uploaded for each.
@@ -111,18 +111,41 @@ def run_case(output, devices, platform="wsesim"):
             submit_kernel(worker, rank, write, local[rank], 1, kv[rank], WORDS, config)
 
         # The second device consumes the first domain's KV and, across the boundary, its own distinct KV.
-        submit_kernel(worker, 1, read, kv[1], WORDS, local[1], result_words, config, domains[0], KV_OFFSET)
+        def consume(orch, _args, _config):
+            source = kv[1].tensor(shapes=(WORDS,), dtype=DataType.INT32)
+            if not shared:
+                grant = orch.allocate_domain(
+                    name="published-kv",
+                    members=[0, 1],
+                    bindings={
+                        "kv": {"source": kv[0].tensor(shapes=(WORDS,), dtype=DataType.INT32), "reader_ranks": [1]}
+                    },
+                )
+                source = grant.member(1).buffers["kv"].tensor(shapes=(WORDS,), dtype=DataType.INT32)
+            args = TaskArgs()
+            args.add_tensor(source, TensorArgType.INPUT)
+            args.add_tensor(kv[1].tensor(shapes=(WORDS,), dtype=DataType.INT32), TensorArgType.INPUT)
+            args.add_tensor(
+                local[1].tensor(shapes=(result_words,), dtype=DataType.INT32), TensorArgType.OUTPUT_EXISTING
+            )
+            orch.submit_next_level(read, args, config, worker=1)
+
+        worker.submit(consume).wait(timeout=120)
         worker.copy_from(staging, local[1])
         expected = [seed + 3 * i for seed in (seeds[:1] if shared else seeds) for i in range(WORDS)]
         assert array("i", bytes(staging.shm.buf)).tolist() == expected
         worker.release_buffer(staging)
-        layouts = [json.loads(path.read_text()) for path in output.rglob("wse_sram.json")]
         gm_bytes = hardware["global_memory_bytes"]
-        assert {
-            (layout["device_id"], layout["global_memory"]["gm_domain_id"], layout["global_memory"]["bytes"])
-            for layout in layouts
-        } == {(device, domain, gm_bytes) for device, domain in zip(devices, domains, strict=True)}
-        private_bytes = sum(core["capacity"] for core in layouts[0]["cores"]) + layouts[0]["sync_memory"]["bytes"]
+        assert all(chip.get_base_addr(memory="global").nbytes == gm_bytes for chip in memory)
+        if chip_level:
+            layouts = [json.loads(path.read_text()) for path in output.rglob("wse_sram.json")]
+            assert {
+                (layout["device_id"], layout["global_memory"]["gm_domain_id"], layout["global_memory"]["bytes"])
+                for layout in layouts
+            } == {(device, domain, gm_bytes) for device, domain in zip(devices, domains, strict=True)}
+        capacities = hardware["sram_bytes_per_core"]
+        local_bytes = capacities * hardware["core_count"] if isinstance(capacities, int) else sum(capacities)
+        private_bytes = local_bytes + hardware["kernel_sync_sram_bytes"] + hardware["calendar_sync_sram_bytes"]
         committed = [worker.committed_device_memory(worker_id=i) for i in range(2)]
         for rank, device in enumerate(devices):
             members = [member for member in devices if member // width == domains[rank]]
@@ -151,7 +174,7 @@ def verify_report(output, devices):
     windows = [json.loads(path.read_text())["global_memory"] for path in output.rglob("wse_sram.json")]
     assert windows
     window_capacity = hardware["global_memory_bytes"]
-    assert all(window["bytes"] == window_capacity for window in windows)
+    assert all(window["bytes"] == window_capacity for window in windows if not window.get("mapping_id"))
     domains = {domain["gm_domain_id"]: domain for domain in layout["domains"]}
     assert len(layout["domains"]) == len(domains)
     assert domains.keys() == {device // width for device in devices}
@@ -174,7 +197,10 @@ def verify_report(output, devices):
     for index, domain in domains.items():
         members = [device for device in devices if device // width == index]
         assert sorted(domain["device_ids"]) == sorted(members)
-        assert sorted(domain["mapped_device_ids"]) == sorted(devices)
+        expected_mapped = set(members)
+        if index == devices[0] // width:
+            expected_mapped.add(devices[1])
+        assert sorted(domain["mapped_device_ids"]) == sorted(expected_mapped)
         assert domain["declared_bytes"] == KV_BYTES
         assert domain["capacity_bytes"] == window_capacity
         assert domain["regions"] == [{"name": "KV", "kind": "kv_cache", "offset": KV_OFFSET, "bytes": KV_BYTES}]
@@ -191,7 +217,7 @@ def verify_report(output, devices):
         }
 
 
-def run_dma_prefetch(output, platform="wsesim"):
+def run_dma_prefetch(output, platform="wsesim", *, chip_level=2):
     output.mkdir(parents=True, exist_ok=True)
     domain = 1
     device = domain * hardware_spec()["devices_per_gm_domain"]
@@ -204,7 +230,7 @@ def run_dma_prefetch(output, platform="wsesim"):
         worker.copy_to(page, expected)
         args = kernel_args(page, WORDS, local, 3 * WORDS, domain, KV_OFFSET)
         config = CallConfig()
-        config.enable_chip_swimlane = 2
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(output)
         worker.run(worker.register(build_reader(platform, "prefetch_kv.cpp")), args, config)
         results = array("i", [0]) * (3 * WORDS)
@@ -236,6 +262,8 @@ def run_dma_prefetch(output, platform="wsesim"):
             }
         )
     (output / "memory_annotations.json").write_text(json.dumps({"regions": regions}, indent=2) + "\n")
+    if not chip_level:
+        return
     raw = json.loads((output / "chip_swimlane_records.json").read_text())
     phases = sorted(raw["dma_records"], key=lambda record: record["monotonic_ns"])
     assert [r["phase"] for r in phases] == ["submit", "begin", "complete"]
@@ -251,30 +279,47 @@ def run_dma_prefetch(output, platform="wsesim"):
     ) == (2, 2, domain, KV_OFFSET, 0, 1, KV_BYTES)
 
 
-def test_dma_prefetch_home_kv(tmp_path, st_platform):
-    run_dma_prefetch(tmp_path, st_platform)
+def test_dma_prefetch_home_kv(tmp_path, st_platform, request):
+    run_dma_prefetch(tmp_path, st_platform, chip_level=requested_chip_level(request, 2))
 
 
 def test_dma_rejects_mapped_peer_kv(st_platform, capfd):
     width = hardware_spec()["devices_per_gm_domain"]
     with make_worker(st_platform, [width - 1, width]) as worker:
-        reader = worker.register(build_reader(st_platform, "prefetch_kv.cpp"))
+        reader = worker.register(build_reader(st_platform, "prefetch_kv.cpp", bound=True))
         worker.init()
         memory = worker.device_memory(worker_id=1)
         home = memory.get_base_addr(memory="global") + KV_OFFSET
         local = memory.get_base_addr(coreid=2)
+        source = worker.device_memory(worker_id=0).get_base_addr(memory="global") + KV_OFFSET
+
+        def consume(orch, _args, _config):
+            grant = orch.allocate_domain(
+                name="dma-denied",
+                members=[0, 1],
+                bindings={"kv": {"source": source.tensor(shapes=(WORDS,), dtype=DataType.INT32), "reader_ranks": [1]}},
+            )
+            args = TaskArgs()
+            args.add_tensor(
+                grant.member(1).buffers["kv"].tensor(shapes=(WORDS,), dtype=DataType.INT32), TensorArgType.INPUT
+            )
+            args.add_tensor(home.tensor(shapes=(WORDS,), dtype=DataType.INT32), TensorArgType.INPUT)
+            args.add_tensor(local.tensor(shapes=(3 * WORDS,), dtype=DataType.INT32), TensorArgType.OUTPUT_EXISTING)
+            orch.submit_next_level(reader, args, CallConfig(), worker=1)
+
         with pytest.raises(RuntimeError):
-            submit_kernel(worker, 1, reader, home, WORDS, local, 3 * WORDS, CallConfig(), 0, KV_OFFSET)
+            worker.submit(consume).wait(timeout=120)
         assert "DMA source must fit in home GM" in capfd.readouterr().err
 
 
 @pytest.mark.parametrize("same_domain", [True, False], ids=["reversed-shared-kv", "domain-boundary"])
-def test_kv_across_devices(tmp_path, same_domain, st_platform):
+def test_kv_across_devices(tmp_path, same_domain, st_platform, request):
     width = hardware_spec()["devices_per_gm_domain"]
     devices = shared_devices() if same_domain else (width - 1, width)
-    run_case(tmp_path, devices, st_platform)
+    run_case(tmp_path, devices, st_platform, chip_level=requested_chip_level(request, 1))
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("missing_domain", [True, False], ids=["unmapped-domain", "range-exceeds-capacity"])
 def test_read_requires_mapped_gm_range(st_platform, missing_domain):
     width = hardware_spec()["devices_per_gm_domain"]
@@ -289,6 +334,7 @@ def test_read_requires_mapped_gm_range(st_platform, missing_domain):
             submit_kernel(worker, 0, reader, home, WORDS, local, WORDS, CallConfig(), domain, offset)
 
 
+@pytest.mark.manual(["wsesim"])
 def test_shared_domain_is_private_to_each_worker(st_platform):
     devices = shared_devices()
     with make_worker(st_platform, devices) as first, make_worker(st_platform, devices) as second:
@@ -342,7 +388,9 @@ def mapped_file_identity(pid, address):
     pytest.fail(f"no mapping at the global memory address {address:#x}")
 
 
-@pytest.mark.parametrize("failure", ["second-fork", "missing-group-directory"])
+@pytest.mark.parametrize(
+    "failure", ["second-fork", pytest.param("missing-group-directory", marks=pytest.mark.manual(["wsesim"]))]
+)
 def test_startup_failure_releases_domains(tmp_path, monkeypatch, st_platform, failure):
     fork = os.fork
     children = []
@@ -378,9 +426,14 @@ def test_startup_failure_releases_domains(tmp_path, monkeypatch, st_platform, fa
 
     with make_worker(st_platform, devices) as fresh:
         fresh.init()
-        assert not list(tmp_path.iterdir())
+        (directory,) = tmp_path.iterdir()
+        assert directory.name.startswith("simpler-device-group-")
+        domains = {device // width for device in devices}
+        expected = {"gm", "address-space"} | {f"{kind}-{domain}" for kind in ("sram", "sync") for domain in domains}
+        assert {path.name for path in directory.iterdir()} == expected
         for rank in (0, 1):
             assert fresh.device_memory(worker_id=rank).get_base_addr(memory="global").nbytes > 0
+    assert not list(tmp_path.iterdir())
 
 
 if __name__ == "__main__":

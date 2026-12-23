@@ -20,37 +20,67 @@ run.
 
 Follow the [shared submission rules](../../rules/running-onboard.md#required-before-submission)
 before submitting through `task-submit`. Collect and build tests outside the
-device allocation, then submit one hardware test case per task.
+device allocation. Follow the shared rules for development runs and CI batching.
 
 **Important**: Always read `.github/workflows/ci.yml` first for the current
 `--pto-session-timeout` values. Quarantines are marker-based, so mirror the
 a2a3 sweep with `-m "not sdma and not sdma_fault" --exclude-level 4` rather than
 copying a path list. PTO-ISA reproducibility comes from the repo-root `pto_isa.pin`.
 
-**CI does not run one flat sweep on a2a3.** Marked tests are quarantined out of
-the general onboard sweep and run in a step of their own, after it, because
-they are only correct in isolation. A5 runs the corpus below level 4, including
-SDMA tests, on both x86_64 and ARM64. Reproducing a2a3 CI means reproducing that
-shape — a bare `pytest examples tests/st --platform a2a3` is *not* what CI runs
-and will report failures that CI never sees:
+**A2/A3 CI uses three passes.** Follow the ordinary sweep with the SDMA
+tests and then the AICore fault cases. A5 keeps SDMA tests in its sweep
+below level 4 on both x86_64 and ARM64.
 
 | Marker | Tests | CI behavior |
 | ------ | ----- | ----------- |
 | `@pytest.mark.manual` / `CASES[*]["manual"]` | Standalone pytest tests / individual scene-test cases; optionally scoped to a platform list | Per-PR main sweep: excluded by default on the selected platforms; dedicated DFX steps: included; `daily.yml`: full sweep with `--manual include` |
-| `@pytest.mark.sdma` | a2a3: SDMA demos; a5: `sdma_async_completion_demo` | a2a3: dedicated SDMA-demo task; a5: included in the non-network1 sweep |
-| `@pytest.mark.sdma_fault` | a2a3 `aicore_op_timeout` fault-injection case | a2a3: separate one-device task |
+| `@pytest.mark.sdma` | Prefetch and SDMA communication tests | a2a3: `-m "sdma and not sdma_fault" --exclude-level 4` in a separate task. A5 includes eligible cases in the sweep. |
+| `@pytest.mark.sdma_fault` | A2/A3 TMR hang and trap, each with an idle workspace or after prefetch | `-m sdma_fault` in a separate one-device task, even when also marked `sdma` |
 
-The a2a3 SDMA demos provision 48 device-only STARS streams, which makes an
-AICore fault take ~306 s to tear down instead of ~0.3 s — so they must not
-share a task with the `aicore_op_timeout` fault-injection test
-([investigations/2026-07-a2a3-sdma-fault-teardown.md](../../../docs/investigations/2026-07-a2a3-sdma-fault-teardown.md),
-issue #1425).
+On A2/A3 and A5, each onboard L2 Worker that owns its program context
+[prepares a local SDMA workspace](../../../docs/comm-domain.md#sdma-workspace-and-peer-access) during init.
+The `sdma` marker selects tests. It does not control workspace provisioning,
+pytest sorting or L2 Worker reuse. Keep fault injection separate because an
+AICore fault can poison the device and force a reset. See the
+[historical teardown investigation](../../../docs/investigations/2026-07-a2a3-sdma-fault-teardown.md)
+for issue #1425.
 
 When an onboard test fails, **run it alone before calling it a regression**.
-Alone-passes plus sweep-fails is an isolation requirement, not a defect: check
-the test for a quarantine marker such as `@pytest.mark.sdma`. Do not "fix" such
-a test by reordering it earlier — that only moves the pollution onto whatever
-now runs after it.
+If an SDMA test fails only in a group, check earlier cases for shared Worker
+state and device errors. Reordering tests can hide these failures.
+
+### SDMA and AICore fault preparation
+
+Before requesting devices, use the same checkout and environment as pytest.
+For a single runtime, add `--runtime $ARGUMENTS` to the A2/A3 commands.
+
+For the A2/A3 SDMA group, prepare the selected L2/L3 scene classes,
+including each runtime's own prefetch callable.
+
+```bash
+python -m simpler_setup.tools.scene_test_compile examples tests/st \
+    --platform a2a3 -m "sdma and not sdma_fault" --exclude-level 4 --require-pto-isa
+```
+
+For A2/A3 `sdma_fault`, prepare the hang, trap and TMR prefetch callables and
+`build/aicore_op_timeout/prefetch.pt`. Skip this step for `host_build_graph`.
+
+```bash
+python -m simpler_setup.tools.scene_test_compile tests/st/aicore_op_timeout \
+    --platform a2a3 -m sdma_fault --require-pto-isa
+```
+
+For the manual A5 TMR hang case only, include `--manual include` in both
+preparation and pytest.
+
+```bash
+python -m simpler_setup.tools.scene_test_compile tests/st/aicore_op_timeout \
+    --platform a5 --manual include --require-pto-isa
+```
+
+The [fault tests](../../../tests/st/aicore_op_timeout/test_aicore_op_timeout.py)
+load cached callables only. Plain `pytest --collect-only` does not run their
+preparation callback. If preparation fails, resolve it before acquiring a device.
 
 ### Runtime rebuild decision
 
@@ -60,7 +90,7 @@ Before running tests, determine whether runtime binaries need recompilation:
 | ------------ | --------------- | --- |
 | Runtime/platform C++ (`src/{arch}/runtime/`, `src/{arch}/platform/`) | Yes | Re-run `pip install --no-build-isolation -e .` (incremental via `build/cache/`) |
 | Nanobind bindings (`python/bindings/`) | Yes | Re-run `pip install -e .` |
-| Python-only code, examples, kernels | No | Just re-run the test |
+| Python-only code, examples, kernels | No | Re-run the test. For affected AICore fault tests, repeat [cache preparation](#sdma-and-aicore-fault-preparation) first. |
 
 In CI, `pip install .` pre-builds all runtimes before tests run.
 
@@ -184,7 +214,7 @@ git diff --name-only
    - Examples: `examples/{arch}/<runtime>/<name>/`
    - Device-only scene tests: `tests/st/{arch}/<runtime>/<name>/`
 2. Add `test_<name>.py` with a `@scene_test`-decorated class (see [writing scene tests](../../../docs/testing/writing-tests.md#new-scene-test) for the full template: `CALLABLE`, `CASES`, `generate_args`, `compute_golden`). End with `if __name__ == "__main__": SceneTestCase.run_module(__name__)` so the file runs standalone.
-3. Omit `CASES[*]["config"]["aicpu_thread_num"]` unless the test specifically exercises a thread-count or scheduler-topology behavior. The default automatically selects the correct count for each architecture; do not copy or pin that default. When an override is necessary, add a nearby comment explaining the test dependency. The framework rejects unknown `config` keys at import time; the accepted keys are `aicpu_thread_num`, `runtime_env`, `device_count`, and `num_sub_workers`, with `ring_task_window`, `ring_heap`, and `ring_dep_pool` under `runtime_env`. For A2/A3 and A5 `host_build_graph` cases that exceed the default heap, follow the [per-Worker heap sizing guidance](../../../docs/testing/writing-tests.md).
+3. The runtime determines the AICPU thread count. The framework rejects unknown `CASES[*]["config"]` keys at import time. The accepted keys are `runtime_env`, `device_count`, `num_sub_workers`, `calendar_pgo_mode`, and `outer_calendar_hash`, with `ring_task_window`, `ring_heap`, and `ring_dep_pool` under `runtime_env`. The harness groups cases by capacity and passes it to `Worker.init`. For A2/A3 and A5 `host_build_graph` cases that exceed the default heap, follow the [per-Worker heap sizing guidance](../../../docs/testing/writing-tests.md).
 4. Add kernel source files under `kernels/aic/`, `kernels/aiv/`, and/or `kernels/orchestration/` — referenced by `CALLABLE["orchestration"]["source"]` / `CALLABLE["incores"][*]["source"]` as paths relative to the test file.
 5. Pytest auto-discovers any `test_*.py` under `examples/` and `tests/st/`; no registration needed.
 6. If a kernel waits for its siblings — a Mix task's 1C2V, or a sync_start cohort's blocks — **bound the wait by elapsed time, not by a poll count**, and write a poison value when it expires. A poll costs a different amount in the CPU-stub build than on silicon and more again when the machine is busy, so a count calibrated on a quiet box runs out beside other work and the case dies as a killed op instead of reporting its own give-up. Use the clock's matching tick rate: `1'000'000'000` ticks/s for the stub's nanosecond clock and `PLATFORM_PROF_SYS_CNT_FREQ` on device. Select the stub clock on `#ifdef PTO_CPUSTUB_HPP` — never on `#ifndef dcci`, which is unconditionally true and compiles the onboard cache maintenance away. Conversely, **do not decide co-residency from whether the wait expired**: use the `assert_cohorts_were_coresident` fixture, which judges interval intersection from the swimlane record. See [kernels that wait for siblings](../../../docs/testing/writing-tests.md#kernels-that-wait-for-siblings-mix-sync_start).

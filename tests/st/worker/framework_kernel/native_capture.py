@@ -22,18 +22,21 @@ import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
+# Keep two survivor replays and one separate unplayed model. The size of
+# the identity directory has no bearing on the number of retained graphs.
+_RETAINED_MODELS = 3
+
 
 def _check_retained_report(reports, runtime, platform, task_queue):
     assert len(reports) == 1, reports
     (report,) = reports
-    grants = report["grants"]
-    assert type(grants) is int and grants >= 2
-    count = grants + 1
+    assert type(report["initial_admission"]) is int
+    count = _RETAINED_MODELS
     assert report == {
         "runtime": runtime,
         "platform": platform,
         "task_queue": task_queue,
-        "grants": grants,
+        "initial_admission": 1,
         "models": count,
         "record_computed": False,
         "replays": [[base + 202 * index for base in (10, 20, 44)] for index in range(count)],
@@ -98,7 +101,7 @@ class _Model:
     second_ticket: object = None
 
 
-def _record(torch, worker, handle, config, stream, bridge, example, model, queue, *, two_nodes=False):
+def _record(torch, worker, handle, config, stream, bridge, example, model, queue, *, second_args=None):
     frame = model.frame
     a, rhs, output = frame["tensors"]
     result = frame["result"]
@@ -116,10 +119,10 @@ def _record(torch, worker, handle, config, stream, bridge, example, model, queue
         with torch.npu.graph(model.graph, stream=stream, capture_error_mode="global"):
             try:
 
-                def enqueue(anchor=None):
+                def enqueue(args, anchor=None):
                     ticket = worker.prepare_submission(
                         handle,
-                        frame["args"],
+                        args,
                         config,
                         caller_stream=stream.npu_stream,
                         keepalive=(stream, *frame["buffers"], *frame["tensors"]),
@@ -129,13 +132,13 @@ def _record(torch, worker, handle, config, stream, bridge, example, model, queue
                     queued.check()
                     return ticket
 
-                model.ticket = enqueue()
+                model.ticket = enqueue(frame["args"])
                 torch.add(output, output, out=result)
-                if two_nodes:
+                if second_args is not None:
                     # result observes the first node. The second must independently
                     # restore output, and shares the first node's destroy notice.
                     output.zero_()
-                    model.second_ticket = enqueue(model.ticket._native_submission)
+                    model.second_ticket = enqueue(second_args, model.ticket._native_submission)
             except BaseException as error:
                 recording_error = error
                 raise
@@ -212,9 +215,13 @@ def _retained_child(args, example_path, roots, shim):
     roots.extend((worker, stream))
     handle = worker.register(callable)
     worker.init(borrowed_context_generation=1)
-    grants = worker._chip_worker.pipeline_depth
-    assert grants >= 2 and grants == worker._chip_worker.runtime_slot_count
+    native = worker._chip_worker
+    assert native.automatic_admission
+    assert native._run_slot_grant >= 2
+    initial_admission = native._admissible_run_resource_sets
+    assert initial_admission == 1
     config = CallConfig()
+    config.outer_calendar_hash = 0
     config.enable_dump_args = config.enable_chip_swimlane = config.enable_pmu = 0
     config.enable_scope_stats = config.enable_dep_gen = False
     with torch.npu.stream(stream):
@@ -238,21 +245,25 @@ def _retained_child(args, example_path, roots, shim):
                 "acl_notice": True,
                 "checked_close": True,
             }
-        frames, _ = helpers._prepare_frames(torch, worker, handle, stream, raw_stream, grants + 2)
+        frames, _ = helpers._prepare_frames(torch, worker, handle, stream, raw_stream, _RETAINED_MODELS + 1)
         unplayed_frame = frames.pop()
         models = [_Model(torch.npu.NPUGraph(), frame, 3 + index) for index, frame in enumerate(frames)]
         roots.append(models)
         for index, model in enumerate(models):
-            _record(torch, worker, handle, config, stream, bridge, example, model, queue, two_nodes=index == 0)
+            second_args = model.frame["args"] if index == 0 else None
+            if index == 0 and args.platform == "a5" and args.runtime == "host_build_graph":
+                # Same add and byte count, but a distinct cold calendar key in the same model.
+                second_args = helpers._frame_args(model.frame["buffers"], (1, *helpers.SHAPE))
+            _record(torch, worker, handle, config, stream, bridge, example, model, queue, second_args=second_args)
             for retained in models[: index + 1]:
                 _require_live(retained.ticket, retained.frame, queue)
 
-        assert len({id(model.ticket) for model in models}) == grants + 1
+        assert len({id(model.ticket) for model in models}) == _RETAINED_MODELS
         _require_callable_retained(worker, handle)
         for frame in frames:
             example._assert_value(torch, frame["tensors"][1], example.POISON)
             example._assert_value(torch, frame["result"], example.POISON)
-        print(f"COLD_MODELS_RECORDED grants={grants} live={len(models)} replays=0", flush=True)
+        print(f"COLD_MODELS_RECORDED initial_admission={initial_admission} live={len(models)} replays=0", flush=True)
         replays = [
             [_replay(torch, stream, model, example, value + 100 * index, queue) for value in example.INPUTS]
             for index, model in enumerate(models)
@@ -286,7 +297,7 @@ def _retained_child(args, example_path, roots, shim):
         "runtime": args.runtime,
         "platform": args.platform,
         "task_queue": queue,
-        "grants": grants,
+        "initial_admission": initial_admission,
         "models": len(models),
         "record_computed": False,
         "replays": replays,

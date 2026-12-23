@@ -30,7 +30,7 @@ _RESIDENT_TIMEOUT_SIGNATURES = (
     r"simpler_aicpu_exec: aicpu_execute failed with rc=-100(?!\d)",
 )
 _RESIDENT_PROGRESS_TIMEOUT_LOG = (
-    "A5 HBG calendar: no progress; 0 of 1 sinks complete, 0 deferred completions outstanding"
+    "A5 HBG calendar: no progress; 0 of 1 completion credits observed, 0 deferred completions outstanding"
 )
 _RESIDENT_TIMEOUT_LOG = f"aicpu_execute: runtime failed with rc=-100\n{_RESIDENT_PROGRESS_TIMEOUT_LOG}\n"
 _RESIDENT_TIMEOUT_PROFILE = {
@@ -42,7 +42,22 @@ _RESIDENT_OBSERVERS = ["prepare", "launch", "peek", "caller_sync"]
 _RESIDENT_SHAPES = ((4, 2), (1, 0), (7, 0), (7, 2))
 
 
-def _resident_timeout_evidence(logs):
+def _launched_a5_worker_count(lib, stream):
+    lib.aclrtGetStreamResLimit.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32)]
+    lib.aclrtGetStreamResLimit.restype = ctypes.c_int
+    cube, vector = ctypes.c_uint32(), ctypes.c_uint32()
+    ok = (
+        lib.aclrtGetStreamResLimit(stream, 0, ctypes.byref(cube))
+        == 0
+        == lib.aclrtGetStreamResLimit(stream, 1, ctypes.byref(vector))
+        and min(cube.value, vector.value) > 0
+    )
+    return (min(cube.value, vector.value // 2, 36) if ok else 36) * 3
+
+
+def _resident_timeout_evidence(logs, *, graph=False, worker_count=None):
+    if graph and (type(worker_count) is not int or worker_count < 3 or worker_count % 3 != 0):
+        raise ValueError(f"Graph timeout evidence requires launched A5 worker_count, got {worker_count!r}")
     runtime_errors, progress_timeouts = [], []
     root = logs.resolve()
     for path in sorted(logs.rglob("*.log")):
@@ -52,19 +67,34 @@ def _resident_timeout_evidence(logs):
             item = {"path": str(path.relative_to(logs)), "line": line}
             if any(re.search(pattern, line) for pattern in _RESIDENT_TIMEOUT_SIGNATURES):
                 runtime_errors.append(item)
-            if _RESIDENT_PROGRESS_TIMEOUT_LOG in line:
+            if graph:
+                match = re.search(
+                    r"A5 HBG calendar: no progress; (\d+) of (\d+) completion credits observed, "
+                    r"0 deferred completions outstanding",
+                    line,
+                )
+                if match:
+                    observed, target = map(int, match.groups())
+                    # This fixture has one Phase-0 Graph materialized before
+                    # START with neither an entry nor a trailing SyncAll
+                    # boundary, and one stalled AIV task. All launched lanes
+                    # contribute to progress_notify, and every idle lane
+                    # publishes its exit credit while the stalled lane does not.
+                    if target == worker_count and observed == target - 1:
+                        progress_timeouts.append(item)
+            elif _RESIDENT_PROGRESS_TIMEOUT_LOG in line:
                 progress_timeouts.append(item)
     assert runtime_errors, f"No calendar device -100 signature in owned log directory {logs}"
     assert progress_timeouts, f"No calendar progress timeout in owned log directory {logs}"
     return runtime_errors + progress_timeouts
 
 
-def _wait_for_resident_timeout_evidence(logs, shape):
+def _wait_for_resident_timeout_evidence(logs, shape, *, graph=False, worker_count=None):
     started = time.monotonic()
     deadline = started + 5.0
     while True:
         try:
-            evidence = _resident_timeout_evidence(logs)
+            evidence = _resident_timeout_evidence(logs, graph=graph, worker_count=worker_count)
         except (AssertionError, FileNotFoundError):
             evidence = []
         remaining = deadline - time.monotonic()
@@ -269,6 +299,55 @@ def test_resident_timeout_accepts_its_owned_device_status(tmp_path, signature):
     status = signature.removesuffix(r"(?!\d)")
     (tmp_path / "device.log").write_text(f"{status}\n{_RESIDENT_PROGRESS_TIMEOUT_LOG}\n")
     assert len(_resident_timeout_evidence(tmp_path)) == 2
+
+
+@pytest.mark.parametrize(
+    "worker_count,observed,target,outstanding,qualified",
+    [
+        (108, 107, 108, 0, True),
+        (96, 95, 96, 0, True),
+        (72, 71, 72, 0, True),
+        (3, 2, 3, 0, True),
+        (108, 71, 72, 0, False),
+        (108, 0, 1, 0, False),
+        (108, 0, 108, 0, False),
+        (108, 106, 108, 0, False),
+        (108, 108, 108, 0, False),
+        (108, 1, 110, 0, False),
+        (108, 2, 110, 0, False),
+        (108, 107, 108, 1, False),
+    ],
+)
+def test_graph_timeout_requires_its_boundary_and_lane_credit_evidence(
+    tmp_path, worker_count, observed, target, outstanding, qualified
+):
+    (tmp_path / "device.log").write_text(
+        "aicpu_execute: runtime failed with rc=-100\n"
+        f"A5 HBG calendar: no progress; {observed} of {target} completion credits observed, "
+        f"{outstanding} deferred completions outstanding\n"
+    )
+    if qualified:
+        assert len(_resident_timeout_evidence(tmp_path, graph=True, worker_count=worker_count)) == 2
+        with pytest.raises(AssertionError, match="No calendar progress timeout"):
+            _resident_timeout_evidence(tmp_path)
+    else:
+        with pytest.raises(AssertionError, match="No calendar progress timeout"):
+            _resident_timeout_evidence(tmp_path, graph=True, worker_count=worker_count)
+
+
+def test_launched_a5_worker_count_follows_stream_limits_and_platform_cap(tmp_path):
+    def fake_lib(rc0, cube, rc1, vector):
+        def get_limit(_s, kind, out):
+            out._obj.value = cube if kind == 0 else vector
+            return rc0 if kind == 0 else rc1
+
+        return SimpleNamespace(aclrtGetStreamResLimit=get_limit)
+
+    for args, expected in (((0, 36, 0, 72), 108), ((0, 32, 0, 64), 96), ((0, 20, 0, 72), 60), ((1, 0, 0, 72), 108)):
+        assert _launched_a5_worker_count(fake_lib(*args), None) == expected
+    for bad in (None, 110):
+        with pytest.raises(ValueError, match="launched A5 worker_count"):
+            _resident_timeout_evidence(tmp_path, graph=True, worker_count=bad)
 
 
 @pytest.mark.parametrize(
@@ -714,7 +793,16 @@ def _resident_failure_context(logs, stdout, stderr, records):
 @pytest.mark.runtime("host_build_graph")
 @pytest.mark.parametrize("shape", _RESIDENT_SHAPES, ids=["aiv", "aic", "mix-aic", "mix-aiv"])
 def test_resident_timeout_reaches_the_first_caller_observer(st_device_ids, tmp_path, shape):
-    fixture = _compile_resident_fixture(tmp_path)
+    if (prepared := os.environ.get("SIMPLER_UT_FIXTURE_DIR")) is not None:
+        binaries = Path(prepared) / "resident"
+        fixture = json.loads((binaries / "resident-fixture.json").read_text())
+        assert (
+            hashlib.sha256((binaries / "callable.bin").read_bytes()).hexdigest()
+            == fixture["artifact_sha256"]["callable.bin"]
+        )
+    else:
+        binaries = tmp_path
+        fixture = _compile_resident_fixture(tmp_path)
     for failure in (False, True):
         output = tmp_path / ("bounded-timeout" if failure else "success")
         output.mkdir()
@@ -728,7 +816,7 @@ def test_resident_timeout_reaches_the_first_caller_observer(st_device_ids, tmp_p
                 "resident-timeout",
                 str(st_device_ids[0]),
                 str(int(failure)),
-                str(tmp_path),
+                str(binaries),
                 str(shape[0]),
                 str(shape[1]),
             ],
@@ -866,6 +954,7 @@ def _probe_resident_timeout(device, failure, output, shape=(4, 2)):  # noqa: PLR
     from tests.ut.py.hardware.test_kernel_mode_c_api import (  # noqa: PLC0415
         CallConfig,
         NativeRunDescriptor,
+        RuntimeEnv,
         _binaries,
         _load,
         _native_run_storage,
@@ -889,12 +978,13 @@ def _probe_resident_timeout(device, failure, output, shape=(4, 2)):  # noqa: PLR
         assert lib.aclrtMemset(backing, size, 0, size) == 0
     ctx = lib.create_device_context()
     assert ctx
+    env = RuntimeEnv()
     config = CallConfig()
-    config.aicpu_thread_num = 2
+    config.has_outer_calendar_hash = 1
     aicpu, aicore, dispatcher = _binaries("a5", "host_build_graph")
     assert (
         lib.simpler_kernel_mode_init(
-            ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(config), 1
+            ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(env), 1
         )
         == 0
     )
@@ -909,7 +999,7 @@ def _probe_resident_timeout(device, failure, output, shape=(4, 2)):  # noqa: PLR
         )
     for scalar in (1, *shape, fixture["stall_ms"] if failure else 0):
         args.add_scalar(scalar)
-    descriptor = NativeRunDescriptor(generation=1, dispatch_id=1, run_epoch=1)
+    descriptor = NativeRunDescriptor(generation=1, dispatch_id=1)
     observed = _observe_resident_entry(
         lib,
         ctx,
@@ -1001,9 +1091,12 @@ def test_kernel_error_reaches_caller_stream(runtime, error_origin, failure, requ
     if arch == "a5" and runtime == "host_build_graph":
         assert observed["scheduler_runtime_mode"] == 5, observed
         assert observed["scheduler_mode_publish_count"] > 0, observed
+        assert observed["launched_worker_count"] >= 3 and observed["launched_worker_count"] % 3 == 0, observed
         if failure:
-            assert observed["resident_timeout_evidence"], observed
-            _resident_timeout_evidence(logs)
+            assert observed["resident_timeout_evidence"], _resident_failure_context(
+                logs, result.stdout, result.stderr, records
+            )
+            _resident_timeout_evidence(logs, graph=True, worker_count=observed["launched_worker_count"])
 
 
 @pytest.mark.requires_hardware
@@ -1052,6 +1145,18 @@ def test_completed_public_handle_observes_later_caller_error(runtime, request, t
 
 
 def _callable(arch, runtime, error_origin, failure, output):
+    if (prepared := os.environ.get("SIMPLER_UT_FIXTURE_DIR")) is not None:
+        from simpler.task_interface import ChipCallable  # noqa: PLC0415
+
+        directory = Path(prepared) / arch / runtime / f"{error_origin}-{int(failure)}"
+        raw = (directory / "callable.bin").read_bytes()
+        hashes = json.loads((directory / "hashes.json").read_text())
+        assert hashes["callable_image_sha256"] == hashlib.sha256(raw).hexdigest()
+        return ChipCallable.from_bytes(raw), hashes
+    return _build_stream_callable(arch, runtime, error_origin, failure, output)
+
+
+def _build_stream_callable(arch, runtime, error_origin, failure, output):
     from simpler.task_interface import ArgDirection, ChipCallable, CoreCallable  # noqa: PLC0415
 
     from simpler_setup.elf_parser import extract_text_section  # noqa: PLC0415
@@ -1064,8 +1169,9 @@ def _callable(arch, runtime, error_origin, failure, output):
     kernel_source = None
     kernel_binary = None
     if error_origin == "aicore":
+        graph_source = "kernel_stream_graph.cpp" if arch == "a2a3" else "kernel_stream_graph_calendar.cpp"
         source = (Path(__file__).resolve().parents[1] / "support") / (
-            "kernel_stream_graph.cpp" if runtime == "host_build_graph" else "kernel_stream_task.cpp"
+            graph_source if runtime == "host_build_graph" else "kernel_stream_task.cpp"
         )
         kernel_source = (
             _ROOT / "tests/st/runtime_fatal_codes/kernels/aiv" / "kernel_async_completion_invalid.cpp"
@@ -1115,9 +1221,11 @@ def _probe(arch, runtime, error_origin, device, failure, output):
     from tests.ut.py.hardware.test_kernel_mode_c_api import (  # noqa: PLC0415
         CallConfig,
         NativeRunDescriptor,
+        RuntimeEnv,
         _binaries,
         _load,
         _native_run_storage,
+        _reset_caller_device,
     )
 
     calendar_graph = arch == "a5" and runtime == "host_build_graph"
@@ -1154,12 +1262,13 @@ def _probe(arch, runtime, error_origin, device, failure, output):
         lib.aclrtMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
         assert lib.aclrtMalloc(ctypes.byref(device_tensor), 4, 0) == 0
         assert lib.aclrtMemset(device_tensor, 4, 0, 4) == 0
+    env = RuntimeEnv()
     config = CallConfig()
-    config.aicpu_thread_num = 3 if arch == "a2a3" and runtime == "host_build_graph" else 2
+    config.has_outer_calendar_hash = 1
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
     assert (
         lib.simpler_kernel_mode_init(
-            ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(config), 1
+            ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(env), 1
         )
         == 0
     )
@@ -1168,7 +1277,7 @@ def _probe(arch, runtime, error_origin, device, failure, output):
     args = ChipStorageTaskArgs()
     if device_tensor.value is not None:
         args.add_tensor(ChipTensor.make(device_tensor.value, (1,), DataType.INT32, address_space=AddressSpace.DEVICE))
-    descriptor = NativeRunDescriptor(generation=1, run_epoch=1)
+    descriptor = NativeRunDescriptor(generation=1)
     assert lib.simpler_prepare_run(ctx, run, 0, args.__ptr__(), ctypes.byref(config), ctypes.byref(descriptor)) == 0
     assert lib.simpler_launch_run_on_stream(ctx, run, caller, None) == 0
     # This is the first execution observer: neither native wait nor finalize ran.
@@ -1176,8 +1285,11 @@ def _probe(arch, runtime, error_origin, device, failure, output):
     started = time.monotonic()
     rc = lib.aclrtSynchronizeStreamWithTimeout(caller, 60000)
     elapsed = time.monotonic() - started
+    worker_count = _launched_a5_worker_count(lib, caller) if calendar_graph else 0
     evidence = (
-        _wait_for_resident_timeout_evidence(Path(os.environ["ASCEND_PROCESS_LOG_PATH"]), (4, 2))
+        _wait_for_resident_timeout_evidence(
+            Path(os.environ["ASCEND_PROCESS_LOG_PATH"]), (4, 2), graph=True, worker_count=worker_count
+        )
         if calendar_graph and failure
         else []
     )
@@ -1200,6 +1312,7 @@ def _probe(arch, runtime, error_origin, device, failure, output):
                 "error_origin": error_origin,
                 "scheduler_runtime_mode": mode,
                 "scheduler_mode_publish_count": count,
+                "launched_worker_count": worker_count,
                 "output_marker": marker.value,
                 "observer_seconds": elapsed,
                 "failure": failure,
@@ -1222,11 +1335,13 @@ def _probe(arch, runtime, error_origin, device, failure, output):
     assert lib.aclrtDestroyStream(caller) == 0
     if device_tensor.value is not None:
         assert lib.aclrtFree(device_tensor) == 0
+    _reset_caller_device(lib, device)
     assert storage is not None
 
 
 def _public_observer_probe(arch, runtime, device, output):
     from simpler.buffer import Buffer  # noqa: PLC0415
+    from simpler.task_interface import CallConfig as RunConfig  # noqa: PLC0415
     from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
@@ -1266,11 +1381,13 @@ def _public_observer_probe(arch, runtime, device, output):
         args = TaskArgs()
         args.add_tensor(Tensor(buffer, shapes=(1,), dtype=DataType.INT32), TensorArgType.INOUT)
         task_args.append(args)
-    first = worker.submit(handles[0], task_args[0], caller_stream=caller.value)
+    config = RunConfig()
+    config.outer_calendar_hash = 0
+    first = worker.submit(handles[0], task_args[0], config, caller_stream=caller.value)
     deadline = time.monotonic() + 30
     while not first.done:
         assert time.monotonic() < deadline, "Healthy run did not reach its own completion boundary"
-    second = worker.submit(handles[1], task_args[1], caller_stream=caller.value)
+    second = worker.submit(handles[1], task_args[1], config, caller_stream=caller.value)
     mode, count = worker.scheduler_runtime_mode, worker.scheduler_mode_publish_count
     peek_before = lib.aclrtPeekAtLastError(0)
     observed_errors = []
@@ -1307,14 +1424,18 @@ def _public_observer_probe(arch, runtime, device, output):
     os._exit(0)
 
 
-if __name__ == "__main__" and sys.argv[1] == "resident-timeout":
-    _probe_resident_timeout(
-        int(sys.argv[2]),
-        bool(int(sys.argv[3])),
-        Path(sys.argv[4]),
-        (int(sys.argv[5]), int(sys.argv[6])) if len(sys.argv) == 7 else (4, 2),
-    )
-elif __name__ == "__main__" and sys.argv[1] == "public-late-observer":
-    _public_observer_probe(sys.argv[2], sys.argv[3], int(sys.argv[4]), Path(sys.argv[5]))
-elif __name__ == "__main__":
-    _probe(sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), bool(int(sys.argv[5])), Path(sys.argv[6]))
+if __name__ == "__main__":
+    from tests.ut.py.hardware.test_kernel_mode_c_api import _require_assertions_enabled  # noqa: PLC0415
+
+    _require_assertions_enabled()
+    if sys.argv[1] == "resident-timeout":
+        _probe_resident_timeout(
+            int(sys.argv[2]),
+            bool(int(sys.argv[3])),
+            Path(sys.argv[4]),
+            (int(sys.argv[5]), int(sys.argv[6])) if len(sys.argv) == 7 else (4, 2),
+        )
+    elif sys.argv[1] == "public-late-observer":
+        _public_observer_probe(sys.argv[2], sys.argv[3], int(sys.argv[4]), Path(sys.argv[5]))
+    else:
+        _probe(sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), bool(int(sys.argv[5])), Path(sys.argv[6]))

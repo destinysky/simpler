@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Prebuilt CPU kernels are admitted only by a matching simulator family."""
 
+import ctypes
 import json
 import subprocess
 import sys
@@ -18,7 +19,7 @@ import pytest
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.host_build_graph.scene_helpers import convert_swimlane
+from tests.st.wse.host_build_graph.scene_helpers import build_callable, convert_swimlane
 
 _ROOT = Path(__file__).resolve().parents[4]
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph")]
@@ -62,10 +63,10 @@ def admission_artifacts(tmp_path_factory):
     source = path / "kernel.cpp"
     # Rejected artifacts must never register hooks or execute their kernel entry.
     source.write_text(
-        "#include <cstdio>\n"
+        "#include <cstdio>\n#include <cstdint>\n"
         f'static void record() {{ if (auto *f = std::fopen({json.dumps(str(marker))}, "a")) '
         '{ std::fputs("called", f); std::fclose(f); } }\n'
-        'extern "C" void kernel_entry() { record(); }\n'
+        'extern "C" void kernel_entry(int64_t*) { record(); }\n'
         'extern "C" void pto_sim_register_hooks(void*, void*) { record(); }\n'
     )
     isa_root = ensure_pto_isa_root()
@@ -86,9 +87,14 @@ def admission_artifacts(tmp_path_factory):
         missing = path / f"missing-{arch}.cpp"
         missing.write_text(f'extern "C" const char *simpler_cpu_sim_target() {{ return "{target}"; }}\n')
         subprocess.run(["c++", "-shared", "-fPIC", str(missing), "-o", str(path / f"missing-{arch}.so")], check=True)
+    subprocess.run(
+        ["c++", "-shared", "-fPIC", str(source), str(path / "missing-wse.cpp"), "-o", str(path / "legacy-wse.so")],
+        check=True,
+    )
     return path, marker
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize(
     "arch",
     [
@@ -101,6 +107,7 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
     runtime = _ROOT / "build/lib" / arch / "sim/host_build_graph/libhost_runtime.so"
     assert runtime.exists(), f"required runtime not built: {runtime}"
     opposite = "a5" if arch == "wse" else "wse"
+    invalid = [opposite, "untagged", "unknown", f"missing-{arch}", "legacy-wse"]
     marker.unlink(missing_ok=True)
     result = subprocess.run(
         [
@@ -111,31 +118,30 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
             arch,
             str(path / f"orch-{arch}.so"),
             str(marker),
-            *(str(path / f"{kind}.so") for kind in (opposite, "untagged", "unknown", f"missing-{arch}", arch, arch)),
+            *(str(path / f"{kind}.so") for kind in (*invalid, arch, arch)),
         ],
         capture_output=True,
         text=True,
         timeout=60,
         check=True,
     )
-    # Rejections precede hooks; a subsequent good image registers once and deduplicates.
+    marker_after_registration = "called" if arch == "a5" else ""
     assert json.loads(result.stdout.splitlines()[-1]) == [
-        [-1000, ""],
-        [-1000, ""],
-        [-1000, ""],
-        [-1000, ""],
-        [0, "called"],
-        [0, "called"],
+        *([[-1000, ""]] * len(invalid)),
+        [0, marker_after_registration],
+        [0, marker_after_registration],
     ]
 
 
-def build_pe_probe(tmp_path, st_platform, source, extra_includes, *, with_swimlane=False):
+def build_pe_probe(tmp_path, st_platform, source, extra_includes, *, with_host=False):
     compiler = KernelCompiler(st_platform)
     binaries = RuntimeBuilder(st_platform).get_binaries("host_build_graph")
     assert binaries.sim_context_path is not None
-    libraries = [binaries.aicore_path, binaries.sim_context_path]
-    if with_swimlane:
+    libraries = [binaries.aicore_path]
+    if with_host:
         libraries.append(binaries.host_path)
+    # With --as-needed, the context library must follow the libraries that reference it.
+    libraries.append(binaries.sim_context_path)
     probe = tmp_path / source.removesuffix(".cpp")
     subprocess.run(
         [
@@ -154,6 +160,16 @@ def build_pe_probe(tmp_path, st_platform, source, extra_includes, *, with_swimla
         timeout=60,
     )
     return probe
+
+
+@pytest.mark.device_count(1)
+def test_retired_executions_keep_context_open_until_finalization(tmp_path, st_platform):
+    chip = build_callable(st_platform, Path(__file__).parent, "direct_launch/kernels/empty_orch.cpp", [], [])
+    image = tmp_path / "empty.bin"
+    image.write_bytes(ctypes.string_at(chip.buffer_ptr(), chip.buffer_size()))
+    binaries = RuntimeBuilder(st_platform).get_binaries("host_build_graph")
+    probe = build_pe_probe(tmp_path, st_platform, "retired_execution.cpp", ["src/common/worker"], with_host=True)
+    subprocess.run([str(probe), str(image), str(binaries.aicore_path)], check=True, timeout=60)
 
 
 def test_pe_requires_explicit_core_matching_calendar_row(tmp_path, st_platform):
@@ -183,13 +199,13 @@ def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_pla
         st_platform,
         "pe_sync_wait.cpp",
         ["src/wse/runtime/host_build_graph/pe", "src/common/platform/sim/sim_context", "src/wse/platform/sim/host"],
-        with_swimlane=True,
+        with_host=True,
     )
-    for mode in ("independent", "sync_start", "fail"):
+    for mode in ("independent", "sync_start", "fail", "cancel"):
         output = tmp_path / mode
         output.mkdir()
         subprocess.run([str(probe), mode, str(output)], check=True, timeout=20)
-        if mode == "fail":
+        if mode in ("fail", "cancel"):
             assert not (output / "chip_swimlane_records.json").exists()
             continue
         trace = convert_swimlane(output)["traceEvents"]

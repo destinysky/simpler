@@ -44,18 +44,18 @@ def collect_instances(tasks, scheduler_phases):
             outer = TaskId.parse(record.get("task_id"))
             if outer is None or outer.space() != Space.GLOBAL or outer.raw >> TaskId.PARENT_SHIFT:
                 continue
-            group = instances[(record["run_epoch"], outer.local_id())]
+            group = instances[(record["execution_sequence"], outer.local_id())]
             group["phases"][record["phase"]].append(dict(record, scheduler_thread=thread))
-            if record["phase"] in {"graph_prepare", "graph_publish"}:
+            if record["phase"] in {"graph_localize", "graph_prepare", "graph_publish"}:
                 group["prepare_actors"].add(thread)
             if record["phase"] in {"graph_complete", "graph_external_ready"}:
                 group["completion_actors"].add(thread)
     for task in tasks:
         parsed = TaskId.parse(task.get("task_id"))
         if parsed is not None and parsed.space() == Space.SUB_TASK:
-            instances[(task["run_epoch"], parsed.parent_id())]["rows"].append(task)
-    for (epoch, outer), group in instances.items():
-        group.update(epoch=epoch, outer=outer)
+            instances[(task["execution_sequence"], parsed.parent_id())]["rows"].append(task)
+    for (sequence, outer), group in instances.items():
+        group.update(sequence=sequence, outer=outer)
         for records in group["phases"].values():
             records.sort(key=lambda r: r["start_time_us"])
         if group["rows"]:
@@ -68,14 +68,14 @@ def collect_instances(tasks, scheduler_phases):
             group["preparation"] = (prepare[0]["start_time_us"], max(r["end_time_us"] for r in prepare))
     by_run = defaultdict(list)
     for group in instances.values():
-        by_run[group["epoch"]].append(group)
+        by_run[group["sequence"]].append(group)
     for groups in by_run.values():
         groups.sort(
             key=lambda g: (0, g["execution"][0], g["outer"]) if "execution" in g else (1, g["outer"], g["outer"])
         )
         for index, group in enumerate(groups):
             group["index"] = index
-    return sorted(instances.values(), key=lambda g: (str(g["epoch"]), g["index"]))
+    return sorted(instances.values(), key=lambda g: (str(g["sequence"]), g["index"]))
 
 
 def _group_args(group):
@@ -85,7 +85,10 @@ def _group_args(group):
     ready = p["graph_external_ready"]
     execution = group.get("execution")
     prepared = group.get("preparation")
-    preparation_start = min([prepared[0]] + [r["start_time_us"] for r in localize]) if prepared else None
+    initialization_start = min((r["start_time_us"] for r in localize), default=None)
+    initialization_end = max((r["end_time_us"] for r in localize), default=None)
+    preparation_starts = [r["start_time_us"] for r in localize] + ([prepared[0]] if prepared else [])
+    preparation_start = min(preparation_starts, default=None)
     finish = p["graph_complete"]
     return dict(
         dependencies_ready_us=ready[0]["start_time_us"] if ready else None,
@@ -105,7 +108,9 @@ def _group_args(group):
         ),
         first_prepare_us=prepared[0] if prepared else None,
         first_preparation_us=preparation_start,
-        run_epoch=group["epoch"],
+        initialization_start_us=initialization_start,
+        initialization_end_us=initialization_end,
+        execution_sequence=group["sequence"],
         outer_task_id=group["outer"],
         graph_index=group["index"],
         graph_index_basis=(
@@ -148,18 +153,18 @@ def _preparation_bursts(groups):
     for group in groups:
         for record in group["phases"]["graph_prepare"]:
             preparation_order[record["scheduler_thread"]].append(
-                (record["start_time_us"], record["end_time_us"], group["epoch"], group["outer"])
+                (record["start_time_us"], record["end_time_us"], group["sequence"], group["outer"])
             )
     context_ids = {}
     for thread, records in preparation_order.items():
         previous = None
         burst = -1
-        for start, end, epoch, outer in sorted(records):
-            identity = epoch, outer
+        for start, end, sequence, outer in sorted(records):
+            identity = sequence, outer
             if identity != previous:
                 burst += 1
                 previous = identity
-            context_ids[thread, epoch, outer, start, end] = burst
+            context_ids[thread, sequence, outer, start, end] = burst
     return context_ids
 
 
@@ -211,7 +216,7 @@ def integrate_graph_scheduler(
             if thread < len(streams) and streams[thread].get("producer") == "aicore":
                 continue
             start, end = record["start_time_us"], record["end_time_us"]
-            burst = context_ids[thread, group["epoch"], group["outer"], start, end]
+            burst = context_ids[thread, group["sequence"], group["outer"], start, end]
             prepared_by_thread[thread, burst].append(record)
         for phase, (stage, label, override) in labels.items():
             for record in group["phases"][phase]:
@@ -284,7 +289,7 @@ def integrate_graph_scheduler(
     scheduler.sort(key=lambda e: (e["ts"], -e["dur"], e.get("args", {}).get("stage") != "prepare_context"))
     trace["traceEvents"] = [e for e in existing if not (e.get("pid") == 2 and e.get("ph") == "X")] + scheduler
     trace.setdefault("metadata", {})["graph_scheduler"] = dict(
-        identity="run_epoch, outer_task_id",
+        identity="execution_sequence, outer_task_id",
         instances=summaries,
         layout="Graph Init and Prepare & Publish on the recorded scheduler thread",
         interval_accounting="inclusive nesting; parent and child durations are not additive",

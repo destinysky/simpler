@@ -320,6 +320,9 @@ extern "C" int dma_workspace_release(void *handle) {
     return 0;
 }
 
+// The simulator owns only Host scratch. No device handles survive a reset.
+extern "C" void dma_workspace_abandon_after_reset(void *handle) { std::free(handle); }
+
 extern "C" int comm_alloc_windows(CommHandle h, size_t win_size, uint64_t *device_ctx_out) try {
     if (h == nullptr || device_ctx_out == nullptr) return -1;
 
@@ -999,6 +1002,8 @@ extern "C" int comm_global_domain_release(uint64_t domain_id) try {
     std::fprintf(stderr, "[comm_sim] global_domain_release: unknown exception\n");
     return -1;
 }
+
+extern "C" void comm_notify_cleanup_failed(CommHandle) {}
 
 extern "C" int comm_destroy(CommHandle h) try {
     if (h == nullptr) return -1;

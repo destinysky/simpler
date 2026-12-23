@@ -73,11 +73,12 @@ def test_l1_rotates_and_reuses_buffers(st_platform, st_device_ids, tmp_path):
             args = TaskArgs()
             args.add_tensor(buffer.tensor(shapes=(EXECUTIONS * STRIDE,), dtype=DataType.FLOAT32), TensorArgType.INOUT)
             args.add_scalar(BLOCKS)
-            epochs = set()
+            previous_sequence = 0
             for run, level in enumerate((1, 0, 1)):
                 host.zero_()
                 worker.copy_to(buffer, host)
                 config = CallConfig()
+                config.outer_calendar_hash = 0
                 config.enable_chip_swimlane = level
                 output = tmp_path / f"run{run}"
                 output.mkdir()
@@ -96,40 +97,60 @@ def test_l1_rotates_and_reuses_buffers(st_platform, st_device_ids, tmp_path):
                 assert capture["chip_swimlane_level"] == 1
                 rows = capture["aicore_tasks"]
                 assert len(rows) == EXECUTIONS
-                assert len({(r[0], r[2], r[6]) for r in rows}) == EXECUTIONS
+                assert len({(r[0], r[2]) for r in rows}) == EXECUTIONS
                 assert Counter(r[1] for r in rows) == {0: BLOCKS, 1: BLOCKS, 2: BLOCKS}
-                assert all(r[4] >= r[3] > 0 and r[8] == BLOCKS for r in rows)
-                assert {r[7] for r in rows if r[1] == 0} == set(range(BLOCKS))
+                assert all(r[4] >= r[3] > 0 and r[7] == BLOCKS for r in rows)
+                assert {r[6] for r in rows if r[1] == 0} == set(range(BLOCKS))
                 assert max(Counter(r[0] for r in rows).values()) > 1024
-                current_epochs = {r[6] for r in rows}
-                assert len(current_epochs) == 1 and not epochs.intersection(current_epochs)
-                epochs.update(current_epochs)
+                end = capture["metadata"]["collection"]["execution_end"]
+                assert end["sequence"] > previous_sequence and end["status"] == end["dropped_records"] == 0, end
+                assert all(len(row) == 8 for row in rows)
+                assert all(end["start_cycle"] <= row[3] <= row[4] <= end["end_cycle"] for row in rows), end
+                previous_sequence = end["sequence"]
         finally:
             memory.free(buffer)
     finally:
         worker.close()
 
 
-def _check_task_milestones(milestones, blocks):
+def _check_task_milestones(milestones, blocks, level):
     assert milestones["dropped"] == milestones["unmatched_deferred_updates"] == 0
+    boundary_records = milestones["boundary_records"]
+    assert all(record["cycles"] > 0 for record in boundary_records)
     per_block = defaultdict(list)
     for event in milestones["records"]:
+        if event["kind"] in (
+            "handoff_load_binding",
+            "handoff_wait_barrier",
+            "handoff_prefetch_binding",
+            "handoff_signal_barrier",
+            "handoff_relay_barrier",
+            "handoff_spill_row",
+            "handoff_mix_arrival",
+        ):
+            assert level == 2 and 0 < event["cycles"] <= event["end_cycles"]
+            continue
         per_block[(event["task_id"], event["block_index"])].append(event)
     assert len(per_block) == blocks * TASKS
     for events in per_block.values():
         by_kind = {e["kind"]: e for e in events}
-        expected = {"row_begin", "inputs_ready", "ready", "kernel_end", "completion_issue", "local_retired"}
+        expected = {"kernel_end", "completion_issue"}
+        if level >= 3:
+            expected.update(("row_begin", "inputs_ready", "ready", "local_retired"))
         assert len(events) == len(expected) and by_kind.keys() == expected
-        begin, inputs, ready, kernel, completion, retired = (
-            by_kind[k]
-            for k in ("row_begin", "inputs_ready", "ready", "kernel_end", "completion_issue", "local_retired")
-        )
-        assert begin["cycles"] <= inputs["cycles"] <= ready["cycles"] <= kernel["dispatch_cycles"]
-        assert kernel["dispatch_cycles"] <= kernel["kernel_start_cycles"] <= kernel["cycles"]
-        assert kernel["cycles"] <= kernel["finish_cycles"] <= completion["cycles"] <= retired["cycles"]
+        kernel, completion = by_kind["kernel_end"], by_kind["completion_issue"]
+        assert 0 < kernel["dispatch_cycles"] <= kernel["kernel_start_cycles"] <= kernel["cycles"]
+        assert kernel["cycles"] <= kernel["finish_cycles"] <= completion["cycles"]
+        if level == 2:
+            assert kernel["finish_cycles"] == kernel["cycles"]
+            assert kernel["row_index"] >= 0 and 0 < kernel["row_begin_cycles"] <= kernel["dispatch_cycles"]
+        if level >= 3:
+            assert by_kind["row_begin"]["cycles"] <= by_kind["inputs_ready"]["cycles"] <= by_kind["ready"]["cycles"]
+            assert by_kind["ready"]["cycles"] <= kernel["dispatch_cycles"]
+            assert completion["cycles"] <= by_kind["local_retired"]["cycles"]
         assert completion["contribution"] == 1
         assert all(e["block_count"] == blocks for e in events)
-        assert len({(e["worker_id"], e["run_epoch"]) for e in events}) == 1
+        assert len({e["worker_id"] for e in events}) == 1
 
 
 @pytest.mark.parametrize(
@@ -161,6 +182,7 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
             for run, level in enumerate(levels):
                 worker.copy_to(buffer, torch.zeros_like(host))
                 config = CallConfig()
+                config.outer_calendar_hash = 0
                 config.enable_chip_swimlane = level
                 output = tmp_path / f"run{run}"
                 output.mkdir()
@@ -182,9 +204,13 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
                 if level >= 2:
                     timing = raw["scheduler_tasks"]
                     assert timing["producer"] == "aicore"
-                    assert {(r[0], r[1], r[4]) for r in timing["records"]} == {(r[0], r[2], r[6]) for r in rows}
-                    _check_task_milestones(raw["calendar_task_events"], blocks)
-                    assert raw["calendar_task_events"]["range_records"]
+                    assert timing["finish_boundary"] == ("kernel_return" if level == 2 else "output_fence")
+                    assert {(r[0], r[1]) for r in timing["records"]} == {(r[0], r[2]) for r in rows}
+                    _check_task_milestones(raw["calendar_task_events"], blocks, level)
+                    assert all(
+                        event["kind"] == "calendar_exit_wait" and event["boundary"] == 0
+                        for event in raw["calendar_task_events"]["boundary_records"]
+                    )
                     assert any(
                         0 < r["ready_publish_start_cycles"] <= r["ready_publish_end_cycles"]
                         for r in raw["aicpu_lifecycle_records"]
@@ -212,8 +238,15 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
                         "scalar_dcci_",
                     )
                     if level == 4:
+                        binding_tasks = {
+                            r["task_id"]
+                            for stream in streams
+                            for r in stream["records"]
+                            if r["kind"] == "scalar_percounter_load_calendar_binding"
+                        }
+                        assert binding_tasks and binding_tasks <= {row[1] for row in rows}
                         assert {
-                            "scalar_percounter_run_task",
+                            "scalar_percounter_calendar_execute_lane",
                             "scalar_soc_sram_add_issue",
                             "scalar_ssbuf_store",
                         } <= kinds
@@ -257,7 +290,10 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
                     assert any(e.get("pid") == 2 and e.get("name") == "trace_finish" for e in events) == (level >= 3)
                     if level == 2:
                         starts = [e for e in events if e["ph"] == "X" and e["cat"] == "calendar_task_timing"]
-                        assert starts and not any("Kernel execution" in e["name"] for e in starts)
+                        assert all(
+                            "Kernel execution" not in e["name"] and e["args"].get("kind") != "output_fence"
+                            for e in starts
+                        )
                         workers = [
                             e for e in events if e["pid"] == 4 and e["ph"] == "X" and "kernel-duration-us" in e["args"]
                         ]
@@ -281,7 +317,9 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
                             assert bar[:2] == kernel[:2]
                             assert bar[2:] == pytest.approx(kernel[2:], rel=0, abs=1e-8)
                     milestones = Counter(e["args"]["kind"] for e in events if e.get("pid") == 3 and e.get("ph") == "i")
-                    assert milestones["row_begin"] == milestones["local_retired"] == blocks * TASKS
+                    assert milestones["kernel_end"] == blocks * TASKS
+                    if level >= 3:
+                        assert milestones["row_begin"] == milestones["local_retired"] == blocks * TASKS
                 assert bool(raw.get("host_orchestrator_phases")) == (level == 4)
         finally:
             memory.free(buffer)

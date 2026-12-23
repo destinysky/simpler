@@ -21,6 +21,7 @@ struct Config : simpler::hbg::ConfigBase {
 };
 TaskId wait(const View &signal, const TaskId *dependency) {
     CoreTaskArgs args;
+    args.launch_spec.set_may_defer(true);
     args.add_no_dep(signal);
     if (dependency != nullptr) args.set_dependencies(dependency, 1);
     return rt_submit_aiv_task(2, args).task_id();
@@ -94,7 +95,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
             call.add_input(signal, predicate, payload);
             call.add_inout(out);
             call.add_scalar(static_cast<int64_t>(instance * 2 + target));
-            consumed = rt_submit_graph(&graph_body, call, Config{core}).task_id;
+            consumed = rt_submit_graph(&graph_body, call, Config{core}, simpler::hbg::GraphSubmitOptions{0}).task_id;
         } else {
             const auto waited = wait(signal, &warmed);
             publish(signal, predicate, payload, static_cast<int64_t>(instance * 2 + target), &warmed);

@@ -32,9 +32,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <new>
 #include <string>
 #include <thread>
@@ -122,7 +124,7 @@ int supports_successor(void *) { return 1; }
 /**
  * Joined launch, declined.
  *
- * A worker whose contract and launch depth both exceed one is asked this on
+ * A worker granted more than one slot is asked this on
  * every scheduling round, through a call with no null guard. Zero is this
  * fixture's answer: the stubs here implement the ordinary launch path only, and
  * `launch_run_joined_fn_` is reached only once this answers non-zero.
@@ -169,7 +171,7 @@ void finalize_worker(ChipWorker &worker) {
     EXPECT_EQ(worker.device_ctx_, nullptr);
 }
 
-void prime_worker(ChipWorker &worker, unsigned launch_depth = 2) {
+void prime_worker(ChipWorker &worker) {
     g_slots.clear();
     g_complete = {};
     g_launch_rc = {};
@@ -181,15 +183,13 @@ void prime_worker(ChipWorker &worker, unsigned launch_depth = 2) {
     g_finalize_throws = false;
     g_validate_rc = 0;
     g_destroy_calls = 0;
-    worker.launch_depth_ = launch_depth;
     worker.initialized_ = true;
     worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 2, {}};
     // Sized the way `init` sizes it from the resolved contract. Unsized, every
     // lease names a slot the filter has no row for and is refused as stale, so
     // no run in this case would reach the backend at all.
     worker.pipeline_generations_.resize(worker.pipeline_contract_.pipeline_depth);
-    worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
-    worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
+    worker.configure_runtime_storage(worker.pipeline_contract_.pipeline_depth, 64, alignof(std::max_align_t));
     worker.prepare_run_fn_ = prepare_run;
     worker.launch_run_fn_ = launch_run;
     worker.poll_run_fn_ = poll_run;
@@ -374,6 +374,97 @@ TEST(ChipRunLaneCreditBlockTest, TheDeadlineIsFixedOnceAndNotRenewedByPolling) {
     lane.close();
     finalize_worker(worker);
 }
+
+#if defined(__linux__)
+namespace {
+
+// Only the successor's clock advances on the first contended relock after credit returns.
+enum class CreditWaitPhase { Idle, Waiting, Relocking, Expired };
+thread_local CreditWaitPhase credit_phase = CreditWaitPhase::Idle;
+thread_local ChipRun::Deadline credit_now;
+constexpr auto kCallerBudget = std::chrono::milliseconds(100);
+
+}  // namespace
+
+extern "C" int __real_pthread_mutex_trylock(pthread_mutex_t *);
+extern "C" int __wrap_pthread_mutex_trylock(pthread_mutex_t *mutex) {
+    const int rc = __real_pthread_mutex_trylock(mutex);
+    if (rc == EBUSY && credit_phase == CreditWaitPhase::Relocking) {
+        credit_phase = CreditWaitPhase::Expired;
+        credit_now += kCallerBudget;
+    }
+    return rc;
+}
+
+#if defined(__GLIBCXX__)
+extern "C" ChipRun::Deadline __real__ZNSt6chrono3_V212steady_clock3nowEv() noexcept;
+extern "C" ChipRun::Deadline __wrap__ZNSt6chrono3_V212steady_clock3nowEv() noexcept {
+    if (credit_phase == CreditWaitPhase::Idle) return __real__ZNSt6chrono3_V212steady_clock3nowEv();
+    return credit_now;
+}
+
+TEST(ChipRunLaneCreditBlockTest, CallerDeadlineBoundsRelockAfterCreditWait) {
+    ChipWorker worker;
+    prime_worker(worker);
+    struct Gates {
+        std::promise<void> credit_entered;
+        std::promise<void> native_entered;
+        std::promise<void> return_credit;
+        std::promise<void> release_native;
+    } gates;
+    static thread_local Gates *active;
+    worker.credit_wait_fn_ = [](void *, uint64_t, int32_t ms) {
+        EXPECT_EQ(ms, kCallerBudget.count());
+        active->credit_entered.set_value();
+        active->return_credit.get_future().wait();
+        credit_phase = CreditWaitPhase::Relocking;
+        return 1;
+    };
+    worker.wait_run_fn_ = [](void *ctx, void *runtime) {
+        if (active && slot_of(runtime) == 0) {
+            active->native_entered.set_value();
+            active->release_native.get_future().wait();
+        }
+        return wait_run(ctx, runtime);
+    };
+    ChipRunLane lane(worker);
+    g_launch_rc[1] = SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+    ChipRun first = submit(lane, 304, 0, true, diagnostic_config());
+    ChipRun second = submit(lane, 305, 1, true, diagnostic_config());
+    g_complete[0] = true;
+    ASSERT_TRUE(first.done());
+    const auto admission_deadline = second.credit_deadline_for_test();
+    ASSERT_NE(admission_deadline, ChipRun::Deadline{});
+    auto bounded = std::async(std::launch::async, [&] {
+        active = &gates;
+        credit_now = admission_deadline - 2 * kCallerBudget;
+        credit_phase = CreditWaitPhase::Waiting;
+        const bool done = second.wait_until(credit_now + kCallerBudget);
+        EXPECT_EQ(credit_phase, CreditWaitPhase::Expired);
+        return done;
+    });
+    constexpr auto watchdog = std::chrono::seconds(5);
+    EXPECT_EQ(gates.credit_entered.get_future().wait_for(watchdog), std::future_status::ready);
+    auto observer = std::async(std::launch::async, [&] {
+        active = &gates;
+        return first.wait_until(ChipRun::Deadline::max());
+    });
+    EXPECT_EQ(gates.native_entered.get_future().wait_for(watchdog), std::future_status::ready);
+    gates.return_credit.set_value();
+    EXPECT_EQ(bounded.wait_for(watchdog), std::future_status::ready);
+    gates.release_native.set_value();
+    EXPECT_FALSE(bounded.get());
+    EXPECT_TRUE(observer.get());
+    EXPECT_EQ(second.credit_deadline_for_test(), admission_deadline);
+    EXPECT_FALSE(second.launched());
+    g_launch_rc[1] = 0;
+    g_generation.fetch_add(1);
+    EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    lane.close();
+    finalize_worker(worker);
+}
+#endif  // __GLIBCXX__
+#endif  // __linux__
 
 TEST(ChipRunLaneCreditBlockTest, AnExpiredDeadlineFailsOnlyThatRun) {
     ChipWorker worker;

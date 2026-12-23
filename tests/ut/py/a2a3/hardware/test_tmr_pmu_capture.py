@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Actual native TMR cold replay publishes PMU samples and honest aggregate quality."""
+"""Actual native TMR cold replay publishes independently settled PMU samples."""
 
 from __future__ import annotations
 
@@ -18,10 +18,12 @@ from pathlib import Path
 
 import pytest
 
+from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
 from simpler_setup.tools.pmu_samples import read_pmu_samples
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
     CallConfig,
+    RuntimeEnv,
     _binaries,
     _CallerContexts,
     _load,
@@ -55,31 +57,35 @@ def _run(device, root, replays):
     assert ctx
     assert lib.aclrtCreateStream(ctypes.byref(caller)) == 0
     cpu, core, dispatcher = _binaries("a2a3", _RUNTIME)
-    config = CallConfig(aicpu_thread_num=2, enable_pmu=2, output_prefix=str(root).encode())
+    env = RuntimeEnv()
+    config = CallConfig(enable_pmu=2, output_prefix=str(root).encode())
     assert (
         lib.simpler_kernel_mode_init(
-            ctx, device, cpu, len(cpu), core, len(core), dispatcher, len(dispatcher), ctypes.byref(config), 1
+            ctx, device, cpu, len(cpu), core, len(core), dispatcher, len(dispatcher), ctypes.byref(env), 1
         )
         == 0
     )
     prepare_rc = lib.simpler_kernel_mode_prepare_callable(ctx, 0, image, len(image))
     assert prepare_rc == 0, f"prepare_callable failed with rc={prepare_rc}"
     model = _Model(lib, ctx, caller, config, (_EPOCH,))
-    assert not (root / "pmu.collection.json").exists(), "capture published execution samples"
+    assert not execution_directories(root), "capture published execution samples"
     assert lib.simpler_unregister_callable(ctx, 0) != 0
     for value in (2, 7, 19)[:replays]:
         model.replay(value)
     model.close()
     _flush(lib, ctx)
-    recorded = read_pmu_samples(root / "pmu.csv", recorded=True)
-    assert recorded["collection"]["event_type"] == 2
-    assert recorded["collection"]["run_epoch"] == _EPOCH
-    assert all(int(row["pmu_total_cycles"]) > 0 for row in recorded["records"]), recorded
-    if replays:
-        counts = Counter(row["task_id"] for row in recorded["records"])
-        assert max(counts.values()) >= replays, counts
-    else:
-        assert not recorded["records"], recorded
+    archives = [directory / "pmu.csv" for directory in execution_directories(root)]
+    assert len(archives) == replays, archives
+    assert not (root / "pmu.csv").exists()
+    recorded = [read_pmu_samples(path, recorded=True) for path in archives]
+    sequences = [report["collection"]["execution_end"]["sequence"] for report in recorded]
+    if sequences:
+        assert sequences == list(range(sequences[0], sequences[0] + replays))
+        keys = {report["collection"]["recording_key"] for report in recorded}
+        assert len(keys) == 1 and _EPOCH not in keys
+    for report in recorded:
+        assert report["collection"]["event_type"] == 2
+        assert all(int(row["pmu_total_cycles"]) > 0 for row in report["records"]), report
 
     eager_root = root / "eager"
     eager_root.mkdir()
@@ -94,27 +100,27 @@ def _run(device, root, replays):
     assert lib.simpler_wait_run(ctx, eager.run) == 0
     eager.close()
     _flush(lib, ctx)
-    ordinary = read_pmu_samples(eager_root / "pmu.csv")
+    ordinary = read_pmu_samples(single_execution_directory(eager_root) / "pmu.csv")
     assert ordinary["records"] and {int(row["event_type"]) for row in ordinary["records"]} == {4}, ordinary
+    [eager_sequence] = {int(row["execution_sequence"]) for row in ordinary["records"]}
+    assert eager_sequence > 0
     assert all(int(row["pmu_total_cycles"]) > 0 for row in ordinary["records"]), ordinary
-    # This fixed fixture executes the same DAG each time; the assertion does not
-    # turn fixed-window PMU counters into a general completeness guarantee.
-    assert len(recorded["records"]) == replays * len(ordinary["records"]), (recorded, ordinary)
     assert len({row["task_id"] for row in ordinary["records"]}) == 5
     assert Counter(int(row["func_id"]) for row in ordinary["records"]) == Counter({0: 2, 1: 2, 2: 1})
-    assert Counter((row["task_id"], row["func_id"]) for row in recorded["records"]) == Counter(
-        {
-            key: count * replays
-            for key, count in Counter((row["task_id"], row["func_id"]) for row in ordinary["records"]).items()
-        }
-    )
+    eager_tasks = Counter((row["task_id"], row["func_id"]) for row in ordinary["records"])
+    for report in recorded:
+        assert report["collection"]["execution_end"]["sequence"] < eager_sequence
+        assert Counter((row["task_id"], row["func_id"]) for row in report["records"]) == eager_tasks
     assert lib.simpler_unregister_callable(ctx, 0) == 0
     assert lib.finalize_device(ctx) == 0
     lib.destroy_device_context(ctx)
     assert lib.aclrtDestroyStream(caller) == 0
     contexts.close()
     _reset_caller_device(lib, device)
-    print(f"TMR_PMU_CAPTURE_PASS replays={replays} samples={len(recorded['records'])}", flush=True)
+    print(
+        f"TMR_PMU_CAPTURE_PASS replays={replays} samples={sum(len(report['records']) for report in recorded)}",
+        flush=True,
+    )
 
 
 @pytest.mark.requires_hardware

@@ -54,6 +54,7 @@ import _task_interface as _ti_module  # pyright: ignore[reportMissingImports]
 from _task_interface import (  # pyright: ignore[reportMissingImports]
     COMM_CONTEXT_ABI,
     MAILBOX_ARGS_CAPACITY,
+    MAILBOX_ERROR_DEFERRED,
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_FRAME_SIZE,
     MAILBOX_OFF_ERROR_MSG,
@@ -78,7 +79,10 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     ChipCallable,
     ChipStorageTaskArgs,
     ChipTensor,
+    CommMarkerCleanupError,
+    CommTeardownDeferred,
     CoreCallable,
+    CoreSwimlaneCaptureFailed,
     DataType,
     DeviceMemoryInfo,
     ExecutionContextRefused,
@@ -86,6 +90,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     RunPreparationRefused,
     RuntimeEnv,
     TaskArgs,
+    TaskCompletion,
     TaskHandle,
     TaskState,
     TensorArgType,
@@ -134,13 +139,10 @@ from .comm_endpoints import DEVICE_AICPU
 
 def _validate_host_control_access(target: ChipCallable | None, args: TaskArgs) -> None:
     """Check callable-side host access before descriptors become address-only PODs."""
-    for i in range(args.tensor_count()):
+    if not args._has_host_control():
+        return
+    for i in args._host_control_slots():
         buffer = args.tensor(i).buffer
-        if buffer.address_space != AddressSpace.HOST or args.transfer(i) not in (
-            TensorTransfer.NONE,
-            TensorTransfer.MAP,
-        ):
-            continue
         direction = target.sig(i) if target is not None and i < target.sig_count else None
         needed = {
             ArgDirection.IN: AccessMode.READ,
@@ -175,10 +177,7 @@ def _assert_bindings_match_source_tree() -> None:
     (``editable.rebuild = false``) while this file is read live, so switching
     branches or rebasing moves the Python source out from under a fixed binary.
     Nothing then rebuilds, and a changed struct layout — `CallConfig` losing a
-    field, say — makes attributes read as 0 with no error at all. That surfaces
-    much later as a plausible-looking runtime rejection
-    (``launch_aicpu_num (1) must be 0 (auto) or in range [2, 4]``) and reads as a product
-    bug, so it is worth one git call at import to stop.
+    field, say — makes attributes read as 0 with no error at all.
 
     Only source-tree installs are checked: a wheel has no ``.git`` to compare
     against, and a build with no git available carries an empty stamp.
@@ -239,6 +238,8 @@ __all__ = [
     "DataType",
     "DeviceMemoryInfo",
     "ExecutionContextRefused",
+    "CoreSwimlaneCaptureFailed",
+    "CommMarkerCleanupError",
     "RunPreparationRefused",
     "get_element_size",
     "get_dtype_name",
@@ -249,6 +250,7 @@ __all__ = [
     "TensorArgType",
     "TensorTransfer",
     "TaskArgs",
+    "TaskCompletion",
     "TaskHandle",
     "RemoteAddressSpace",
     "RemoteBufferHandle",
@@ -279,6 +281,7 @@ __all__ = [
     "mailbox_run_entry_count",
     "MAILBOX_FRAME_SIZE",
     "MAILBOX_OFF_ERROR_MSG",
+    "MAILBOX_ERROR_DEFERRED",
     "MAILBOX_ERROR_MSG_SIZE",
     "MAILBOX_STATE_VALUES",
     "MAILBOX_PREPARATION_DISPOSITION_VALUES",
@@ -292,6 +295,7 @@ __all__ = [
     "CommBufferSpec",
     "ChipDomainContext",
     "CommDomainHandle",
+    "CommTeardownDeferred",
     "CommDomainRef",
     "CommDomainMember",
     "GlobalCommDomainHandle",
@@ -802,6 +806,8 @@ class _RemoteTaskArgsSidecar:
     inline_payload: bytes = b""
     domain_contexts: tuple[_DomainContextBinding, ...] = ()
     host_directions: tuple[ArgDirection, ...] = ()
+    host_socket: int = -1
+    host_fds: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -876,6 +882,7 @@ class _RemoteTaskArgsStorage:
 
 _TASK_ARGS_ADD_TENSOR = TaskArgs.add_tensor
 _TASK_ARGS_CLEAR = TaskArgs.clear
+_TASK_ARGS_SNAPSHOT_FOR_REPLAY = TaskArgs.snapshot_for_replay
 _REMOTE_TASK_ARGS_STORAGE: weakref.WeakKeyDictionary[TaskArgs, _RemoteTaskArgsStorage] = weakref.WeakKeyDictionary()
 _REMOTE_TASK_ARGS_STORAGE_LOCK = threading.Lock()
 
@@ -929,9 +936,10 @@ def _storage_for_remote_task_args(args: TaskArgs) -> _RemoteTaskArgsStorage:
 def _task_args_add_tensor(
     self: TaskArgs, tensor, tag: TensorArgType = TensorArgType.INPUT, *, transfer: TensorTransfer | None = None
 ) -> None:
-    """Add a task arg. ``tensor`` is a ``simpler.buffer.Tensor`` (packable) or its packed
-    bytes. A RemoteTensorRef (arg destined for a remote worker) is rewritten to a REMOTE_SIDECAR
-    ``Tensor`` (no local backing) with its remote descriptor tracked in the sidecar."""
+    """Append a ``Tensor`` or a ``RemoteTensorRef``.
+
+    A remote reference adds a placeholder Tensor and stores the remote descriptor in the sidecar.
+    """
     if isinstance(tensor, RemoteTensorRef):
         from .buffer import AddressSpace, remote_sidecar_tensor
 
@@ -966,6 +974,19 @@ def _task_args_clear(self: TaskArgs) -> None:
         _REMOTE_TASK_ARGS_STORAGE.pop(self, None)
 
 
+def _task_args_snapshot_for_replay(self: TaskArgs) -> TaskArgs | None:
+    """Copy local argument descriptors or return None for unsupported bindings.
+
+    Keep buffers and resources named by scalars alive until the last replay
+    completes. A snapshot does not retain them. Never reuse orch.alloc() or
+    worker.alloc_shared_tensor() intermediates across runs, even with FORK_SHM.
+    """
+    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+        if self in _REMOTE_TASK_ARGS_STORAGE:
+            return None
+        return _TASK_ARGS_SNAPSHOT_FOR_REPLAY(self)
+
+
 def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank: int) -> None:
     """Append a domain context scalar, resolved on the target chip at submission."""
     if not isinstance(domain, CommDomainHandle):
@@ -985,6 +1006,7 @@ def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank
 TaskArgs.add_domain_context = _task_args_add_domain_context
 TaskArgs.add_tensor = _task_args_add_tensor
 TaskArgs.clear = _task_args_clear
+TaskArgs.snapshot_for_replay = _task_args_snapshot_for_replay
 
 
 def _remote_tensor_nbytes(shape: tuple[int, ...], dtype: DataType) -> int:
@@ -997,6 +1019,8 @@ def _empty_remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar:
 
 
 def _remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar | None:
+    if not _REMOTE_TASK_ARGS_STORAGE:
+        return None
     with _REMOTE_TASK_ARGS_STORAGE_LOCK:
         storage = _REMOTE_TASK_ARGS_STORAGE.get(args)
         if storage is None:
@@ -1158,12 +1182,24 @@ class ChipDomainContext:
     device_ctx: int
     local_window_base: int
     actual_window_size: int
-    # Each named window slice as a device ``VMM_WINDOW`` Buffer owned by this chip. Name a task
-    # arg with ``buffers[name].tensor(shapes, dtype)`` and dispatch it only to this chip (``domain_rank``).
+    # Named slices for this chip only. The controller sees a Host mapping, a mailbox
+    # VMM_WINDOW descriptor or an MPI REMOTE_SIDECAR reference to a chip-owned window.
     buffers: dict[str, Buffer]
 
 
 CommDomainMember = GlobalDomainMember
+
+
+class _DomainReleaseAttempt:
+    """One in-flight domain release attempt with its own immutable completion outcome."""
+
+    __slots__ = ("done", "join_interrupt", "outcome", "owner_thread_id")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.outcome: BaseException | None = None
+        self.owner_thread_id = threading.get_ident()
+        self.join_interrupt: KeyboardInterrupt | None = None
 
 
 class CommDomainHandle:
@@ -1207,12 +1243,18 @@ class CommDomainHandle:
         "_initializing",
         "_initialization_failed",
         "_domain_ranks",
+        "_borrowed",
         "_release_fn",
         "_run_use_lock",
         "_run_uses",
         "_release_scope",
         "_use_fn",
         "_released",
+        "_release_deferred",
+        "_release_state_cv",
+        "_release_state_epoch",
+        "_active_release_attempt",
+        "_release_complete",
         "_freed",
         "members",
         "buffers",
@@ -1226,6 +1268,8 @@ class CommDomainHandle:
         "requested_window_size",
         "memory_source",
         "_host_mappings",
+        "_backend_release",
+        "_fabric_windows",
         "_ccu_register_fn",
         "_ccu_registrations",
         "_ccu_registration_lock",
@@ -1263,6 +1307,8 @@ class CommDomainHandle:
         self.name = name
         self.memory_source = memory_source
         self._host_mappings = []
+        self._backend_release = None
+        self._fabric_windows: tuple[tuple[bytes, int, int], ...] = ()
         self._ccu_register_fn = None
         self._ccu_registrations = {}
         self._ccu_registration_lock = threading.RLock()
@@ -1285,6 +1331,7 @@ class CommDomainHandle:
         )
         self._run_use_lock = threading.RLock()
         self._run_uses: dict[int, Any] = {}
+        self._borrowed = _release_fn is None
         self._release_fn = _release_fn
         self._release_scope = _release_scope
         self._use_fn = _use_fn
@@ -1297,6 +1344,11 @@ class CommDomainHandle:
         self.attachments = tuple(attachments)
         self._config = None
         self._released = False
+        self._release_deferred = False
+        self._release_state_cv = threading.Condition()
+        self._release_state_epoch = 0
+        self._active_release_attempt: _DomainReleaseAttempt | None = None
+        self._release_complete = False
         self._freed = False
         self._ref = ref
         self.requested_window_size = self.mapping_size if requested_window_size is None else int(requested_window_size)
@@ -1334,8 +1386,8 @@ class CommDomainHandle:
     def device_context(self, worker: int, *, workspace_engines=()) -> int:
         """Return a live context requiring the named communication engines.
 
-        Engine selection is immutable for the domain's lifetime. A2/A3 SDMA
-        uses the Worker's workspace with the domain's peer mappings.
+        Engine selection is immutable for the domain's lifetime. SDMA domains
+        use the Worker's workspace with the domain's peer mappings.
         This method records scalar-only context use in the orchestration run.
         """
         self._require_ready()
@@ -1391,7 +1443,7 @@ class CommDomainHandle:
 
     @property
     def borrowed(self) -> bool:
-        return self._release_fn is None
+        return self._borrowed
 
     def buffer_range(self, name: str) -> tuple[int, int]:
         self._require_live()
@@ -1423,8 +1475,66 @@ class CommDomainHandle:
         """
         return self._freed
 
+    def _mark_freed(self) -> None:
+        with self._release_state_cv:
+            self._freed = True
+            self._release_complete = True
+            self._release_deferred = False
+            self._release_state_epoch += 1
+
+    def _mark_release_deferred(self) -> None:
+        with self._release_state_cv:
+            self._release_complete = False
+            self._release_deferred = True
+            self._release_state_epoch += 1
+
+    def _mark_release_terminal(self) -> None:
+        with self._release_state_cv:
+            self._release_complete = True
+            self._release_deferred = False
+            self._release_state_epoch += 1
+
+    def _finish_release_attempt(
+        self,
+        attempt: _DomainReleaseAttempt,
+        outcome: BaseException | None,
+        entered_backend: bool,
+        prev_deferred: bool,
+        start_epoch: int,
+    ) -> None:
+        interrupt: BaseException | None = None
+        published = False
+        while True:
+            try:
+                with self._release_state_cv:
+                    if self._active_release_attempt is not attempt:
+                        return
+                    if not published:
+                        attempt.outcome = outcome
+                        if outcome is None:
+                            if self._release_state_epoch == start_epoch:
+                                self._release_complete = True
+                                self._release_deferred = False
+                                self._release_state_epoch += 1
+                        elif isinstance(outcome, CommTeardownDeferred):
+                            self._release_complete = False
+                            self._release_deferred = True
+                            self._release_state_epoch += 1
+                        else:
+                            self._release_complete = entered_backend
+                            self._release_deferred = prev_deferred if not entered_backend else False
+                            self._release_state_epoch += 1
+                        published = True
+                    attempt.done.set()
+                    self._active_release_attempt = None
+                break
+            except BaseException as exc:  # noqa: BLE001 -- preserve async interrupt while finishing publication
+                interrupt = exc
+        if interrupt is not None:
+            raise interrupt
+
     def release(self) -> None:
-        """Mark this handle for collective release.  Idempotent.
+        """Mark this handle for collective release.
 
         Inside an orch function, this is a non-blocking mark — the actual
         backend ``comm_release_domain_windows`` runs after
@@ -1435,24 +1545,66 @@ class CommDomainHandle:
         raise ``BufferError`` without marking the domain released; retry after
         dropping them. Accepted release prevents new CPU exports immediately.
 
-        After this returns, the handle is treated as released for the
-        user's purposes: ``__getitem__`` raises, repeated ``release()`` is
-        a no-op, and the orch function must not pass it to further
-        ``submit_*`` calls.
+        Once release is accepted, indexing raises and the handle cannot be
+        used for new submissions. If all ranks defer release
+        (``CommTeardownDeferred``), views stay revoked; retry ``release()`` or
+        ``worker.close()`` after active uses retire. Repeated ``release()`` is a
+        no-op after successful reclamation or an accepted in-callback mark, and
+        after a terminal cleanup failure it returns without re-running backend
+        teardown; check ``freed`` for physical reclamation, while unconfirmed
+        cleanup obligations remain tracked for ``Worker.close()``.
         """
         if self._initializing:
             raise RuntimeError("cannot release a domain from its initializer")
         if self.borrowed:
             raise RuntimeError("borrowed domain handles cannot release their owner")
-        if self._released:
-            return
-        with self._release_scope(self):
-            if self._released:
+        with self._release_state_cv:
+            if self._freed or (self._release_complete and not self._release_deferred):
                 return
-            seal_host_mappings(self._host_mappings)
-            self._released = True
-            assert self._release_fn is not None
-            self._release_fn(self)
+            active = self._active_release_attempt
+        if active is not None:
+            active.done.wait()
+            if active.outcome is not None:
+                raise active.outcome
+            return
+        attempt: _DomainReleaseAttempt | None = None
+        joined: _DomainReleaseAttempt | None = None
+        prev_deferred = False
+        start_epoch = 0
+        outcome: BaseException | None = None
+        entered_backend = False
+        with self._release_scope(self):
+            try:
+                with self._release_state_cv:
+                    if self._freed or (self._release_complete and not self._release_deferred):
+                        return
+                    if self._active_release_attempt is not None:
+                        joined = self._active_release_attempt
+                    else:
+                        prev_deferred = self._release_deferred
+                        start_epoch = self._release_state_epoch
+                        attempt = _DomainReleaseAttempt()
+                        self._active_release_attempt = attempt
+                if joined is None:
+                    assert attempt is not None
+                    seal_host_mappings(self._host_mappings)
+                    self._released = True
+                    assert self._release_fn is not None
+                    entered_backend = True
+                    self._release_fn(self)
+                    return
+            except BaseException as exc:  # noqa: BLE001
+                outcome = exc
+                if isinstance(exc, CommTeardownDeferred) and attempt is not None and attempt.join_interrupt is not None:
+                    raise attempt.join_interrupt from exc
+                raise
+            finally:
+                if attempt is not None:
+                    self._finish_release_attempt(attempt, outcome, entered_backend, prev_deferred, start_epoch)
+        joined.done.wait()
+        if joined.outcome is not None:
+            raise joined.outcome
+        return
 
     def __enter__(self) -> CommDomainHandle:
         if self.borrowed:
@@ -1639,21 +1791,26 @@ def _resolve_collect_across_runs(collect_across_runs: bool | None, dfx_session: 
     return bool(dfx_session)
 
 
+# One 64 KiB mailbox table holds the run identities and in-flight handoffs.
+# The device allocates storage on demand as these identities are leased.
+_AUTOMATIC_IDENTITY_DIRECTORY_SETS = (64 * 1024) // MAILBOX_RUN_ENTRY_STRIDE - MAILBOX_REQUEST_FRAMES
+
+
 def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and environment options initialize one native owner
     impl: _ChipWorker,
     device_id: int,
     bins: RuntimeBinaries,
     *,
     log_level: int | None = None,
-    prewarm_config: CallConfig | None = None,
-    enable_sdma: bool = False,
+    runtime_env: RuntimeEnv | None = None,
     collect_across_runs: bool = False,
     workspace_budget_bytes: int = 0,
     manage_workspace: bool = False,
-    requested_pipeline_depth: int = 0,
+    automatic_admission: bool = False,
     borrowed_context_generation: int | None = None,
+    disable_pgo: bool = False,
     opretry_enabled: bool = False,
-) -> None:
+) -> bool:
     """Bind one native chip runtime from binary paths and initialize its host logger.
 
     The caller owns lifecycle admission, callable slots and cleanup after failure.
@@ -1662,13 +1819,18 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     dispatcher_path = getattr(bins, "dispatcher_path", None)
     sim_context_path = getattr(bins, "sim_context_path", None)
     sdma_warmup_path = getattr(bins, "sdma_warmup_path", None)
-    init_options = {}
+    init_options: dict[str, Any] = {}
+    if disable_pgo:
+        init_options["disable_pgo"] = True
     if opretry_enabled:
         init_options["opretry_enabled"] = True
     if borrowed_context_generation is not None:
         init_options["borrowed_context_generation"] = borrowed_context_generation
         # Borrowed bootstrap takes no Program-owned SDMA warmup ELF.
         sdma_warmup_path = None
+    required_a5_calendar_host_contract = getattr(bins, "a5_calendar_host_contract_version", None)
+    if required_a5_calendar_host_contract is not None:
+        init_options["required_a5_calendar_host_contract"] = int(required_a5_calendar_host_contract)
     # C++ retains libcpu_sim_context.so in the sim process registry. Sim has
     # no dispatcher; onboard bootstrap consumes its actual binary path.
     impl.init(
@@ -1677,16 +1839,18 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
         str(bins.aicore_path),
         "" if dispatcher_path is None else str(dispatcher_path),
         int(device_id),
-        prewarm_config,
-        bool(enable_sdma),
+        runtime_env,
         "" if sim_context_path is None else str(sim_context_path),
         "" if sdma_warmup_path is None else str(sdma_warmup_path),
         bool(collect_across_runs),
         int(workspace_budget_bytes),
         bool(manage_workspace),
-        int(requested_pipeline_depth),
+        _AUTOMATIC_IDENTITY_DIRECTORY_SETS if automatic_admission else 0,
         **init_options,
     )
+    # The runtime installs its workspace owner during init. Only endpoints
+    # that can measure their resources publish updates to the orchestrator.
+    return automatic_admission and bool(impl.automatic_admission)
 
 
 class ChipWorker:
@@ -1721,7 +1885,7 @@ class ChipWorker:
         self._run_lock = threading.Lock()
         self._argument_imports: ImportRegistry | None = None
 
-    def init(
+    def init(  # noqa: PLR0913 -- one-time configuration for this chip context
         self,
         device_id: int,
         # Structurally typed: any object exposing the *_path attributes below.
@@ -1729,13 +1893,13 @@ class ChipWorker:
         # must not depend on.
         bins: Any,
         log_level: int | None = None,
-        prewarm_config: CallConfig | None = None,
-        enable_sdma: bool = False,
+        runtime_env: RuntimeEnv | None = None,
+        *,
         collect_across_runs: bool | None = None,
         dfx_session: bool | None = None,
         workspace_budget_bytes: int = 0,
         manage_workspace: bool = False,
-        requested_pipeline_depth: int = 0,
+        disable_pgo: bool = False,
     ):
         """Attach the calling thread to ``device_id``, load the host runtime
         library, and cache platform binaries.
@@ -1753,7 +1917,8 @@ class ChipWorker:
             device_id: NPU device ID to attach the calling thread to.
             bins: A `simpler_setup.runtime_builder.RuntimeBinaries` (or any
                 object exposing host_path / aicpu_path / aicore_path /
-                sim_context_path / dispatcher_path / sdma_warmup_path).
+                sim_context_path / dispatcher_path / sdma_warmup_path, plus
+                optional ``a5_calendar_host_contract_version``).
                 ``dispatcher_path`` is required for onboard platforms and
                 ignored on sim (set to None). ``sdma_warmup_path`` is optional
                 everywhere: without it the first TPREFETCH_ASYNC pays the cold
@@ -1761,6 +1926,8 @@ class ChipWorker:
             log_level: Threshold (10=DEBUG, 20=INFO, 25=TIMING, 30=WARN,
                 40=ERROR, 60=NUL). Defaults to a snapshot of the simpler
                 logger via `_log.get_current_config()`.
+            runtime_env: Runtime capacities copied at initialization. The worker
+                provisions storage as needed within the declared capacities.
             workspace_budget_bytes: Finite byte budget for this context's
                 workspace regions — the per-slot retained temporary buffer and
                 the three pooled arena regions. 0 (the default) enforces no
@@ -1780,16 +1947,6 @@ class ChipWorker:
                 instead of discarded. Kept so existing callers keep working. A
                 simulated backend manages no device workspace and is
                 unchanged.
-            requested_pipeline_depth: How many native run-resource sets this
-                context may hold at once, or 0 for the standing default of
-                two — which is what every runtime granted before this
-                argument existed, so a caller who asks for nothing keeps that
-                capacity and that footprint however high the runtime's
-                published maximum goes. The granted count is the smaller of
-                what is asked and the runtime's supported maximum, and it is
-                latched here — before any per-slot storage is built or
-                prewarmed — because nothing can resize those pools
-                afterwards. `pipeline_depth` reports what was granted.
             collect_across_runs: Let a run's records outlive its own boundary,
                 so the sealing and the file write happen while the next run
                 executes instead of at the boundary. Off when neither this nor
@@ -1826,24 +1983,32 @@ class ChipWorker:
                 be published for a run that never launched or that later failed
                 on the device.
 
-                With args dump enabled this also moves that run's argument
-                *content*: its payload file and its manifest are finished in
-                the background, so the payload file may still be growing when a
-                reader opens it, and the manifest is what publication produces.
-                Each run owns an exclusive `args.e<epoch>.bin`, the manifest
-                names it through the `bin_file` field readers already use, and
-                nothing is deleted — a reused output prefix accumulates files. A
-                run that dies without an observed device fence is **not**
-                recovered on this path, which the default path does do; see
-                docs/dfx/args-dump.md.
+                Device collectors share `recording_N/execution_M/` under the
+                output prefix. Args Dump finishes writing the payload in the
+                background before publishing `args_dump/args_dump.json`.
+                Read the published manifest's `bin_file` field to locate the
+                optional `args.bin` in the same directory.
+                Reusing a prefix preserves earlier executions. A run that dies
+                without an observed device fence cannot be recovered on this
+                path. See docs/dfx/args-dump.md for the default path.
             dfx_session: The name this option shipped under, accepted as an
                 alias. Giving both spellings different values is an error.
+            disable_pgo: Defaults to False. Set True to bypass online Calendar
+                PGO for A5 host_build_graph. Other runtimes reject True.
+                Temporary DFX option for cache investigation. Its use is
+                discouraged in production releases.
 
         For tests that need to drive the binding directly with arbitrary path
         strings (e.g. to assert dlopen failure on `/nonexistent/foo.so`), call
         `_ChipWorker.init(...)` from `_task_interface` instead of going
         through this wrapper.
         """
+        if not isinstance(disable_pgo, bool):
+            raise TypeError("disable_pgo must be a bool")
+        if runtime_env is not None:
+            snapshot = RuntimeEnv(runtime_env)
+            snapshot.validate()
+            runtime_env = snapshot
         with self._lifecycle_lock:
             if self._init_in_progress:
                 raise RuntimeError("ChipWorker.init() is already in progress")
@@ -1858,12 +2023,12 @@ class ChipWorker:
                 device_id,
                 bins,
                 log_level=log_level,
-                prewarm_config=prewarm_config,
-                enable_sdma=enable_sdma,
+                runtime_env=runtime_env,
                 collect_across_runs=_resolve_collect_across_runs(collect_across_runs, dfx_session),
                 workspace_budget_bytes=workspace_budget_bytes,
                 manage_workspace=manage_workspace,
-                requested_pipeline_depth=requested_pipeline_depth,
+                automatic_admission=getattr(bins, "dispatcher_path", None) is not None,
+                disable_pgo=disable_pgo,
             )
             for slot_id, callable_obj in list(self._callable_registry.items()):
                 self._impl.register_callable(int(slot_id), callable_obj)
@@ -2036,18 +2201,18 @@ class ChipWorker:
                 their live source registration. ChipStorageTaskArgs is accepted
                 for compatibility with callers supplying resolved addresses.
             config: Optional CallConfig. If None, a default is created.
-            **kwargs: Overrides applied to config (e.g.
-                ``aicpu_thread_num=2``). A run always takes the whole device;
+            **kwargs: Overrides applied to config, such as ``output_prefix``.
+                A run always takes the whole device;
                 orchestration reads the resulting width back through
                 ``rt_available_cluster_count()``.
 
         Returns ``None``. Per-stage run timing is emitted as ``[STRACE]`` log
         markers by the platform — see ``docs/dfx/host-trace.md``.
 
-        Keep tensor backing storage alive through return. TaskArgs imports are
-        released after native success; a native-call error retains them and
-        refuses further public runs until finalize() succeeds. This retains
-        mappings, not ownership of the caller's allocation.
+        Keep tensor backing storage alive through return. Success,
+        RunPreparationRefused and CoreSwimlaneCaptureFailed release TaskArgs imports.
+        Other native errors retain the mappings and require successful
+        finalize() before another public run.
         """
         with self._run_lock:
             state = self._resolve_handle(handle)
@@ -2074,7 +2239,7 @@ class ChipWorker:
                     expected = 1
                     shapes, strides = tensor.shapes, tensor.strides
                     for dim in range(len(shapes) - 1, -1, -1):
-                        if strides[dim] != expected:
+                        if shapes[dim] != 1 and strides[dim] != expected:
                             raise ValueError(f"ChipWorker.run: argument {i} requires contiguous H2D storage")
                         expected *= shapes[dim]
                 registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU))
@@ -2084,11 +2249,9 @@ class ChipWorker:
                 except BaseException:
                     self._close_argument_imports()
                     raise
-            # Only a proven pre-execution refusal releases imports on an error;
-            # other native exceptions keep them through successful teardown.
             try:
                 self._impl.run(int(state.slot_id), args, config)
-            except RunPreparationRefused:
+            except (RunPreparationRefused, CoreSwimlaneCaptureFailed):
                 self._close_argument_imports()
                 raise
             self._close_argument_imports()
@@ -2145,9 +2308,9 @@ class ChipWorker:
     def _prepare_native_run_with_pipeline_lease(self, callable_id, args, slot_id, generation, config=None, **kwargs):
         """Prepare one native run without crossing its device launch fence.
 
-        The lease generation is validated during admission. The returned
-        token's unique prepare epoch is authoritative for subsequent
-        launch/poll/wait/finalize calls on this ChipWorker.
+        Admission validates the lease generation. Pass the returned handle
+        to launch, poll, wait and finalize on this ChipWorker. Its read-only
+        identity remains available for diagnostics after finalization.
         Keep every tensor backing buffer referenced by ``args`` alive until
         finalize returns.
         """
@@ -2214,7 +2377,7 @@ class ChipWorker:
 
     @property
     def run_stream_set_create_count(self):
-        """Number of AICore run streams the bound runner has created."""
+        """Successful AICore stream creations in the runner's pool, including replacements."""
         return self._impl.run_stream_set_create_count
 
     @property
@@ -2238,55 +2401,9 @@ class ChipWorker:
         return self._impl.unobserved_completed_run_high_water
 
     @property
-    def pipeline_depth(self):
-        return self._impl.pipeline_depth
-
-    @property
-    def launch_depth(self):
-        """How many runs this worker may have launched at once, after its request was resolved."""
-        return self._impl.launch_depth
-
-    def enable_automatic_admission(self) -> bool:
-        """Let this worker's device context size its own run concurrency.
-
-        Asked once, after init, by a caller that specified no depth and no byte budget. Returns
-        False when the loaded module or the context cannot — a simulated backend, a borrowed
-        context, or a module without the entry — and the worker then admits exactly what it was
-        granted, as it did before.
-        """
-        return bool(self._impl._enable_automatic_admission())  # noqa: SLF001 -- no public equivalent
-
-    @property
     def automatic_admission(self) -> bool:
         """Whether this worker's context sizes its own run concurrency."""
         return bool(self._impl.automatic_admission)
-
-    @property
-    def admissible_run_resource_sets(self) -> int:
-        """Run-resource sets this context reports it can hold right now.
-
-        A count of identities, never a byte figure: it is one until a run has completed its
-        resource commit, grows with what this context has proved it can hold, and falls when those
-        resources are reclaimed or become unprovable. The granted count on a context that does not
-        size itself.
-        """
-        return int(self._impl.admissible_run_resource_sets)
-
-    def configure_launch_depth(self, depth):
-        """Ask, before init, for a launch depth.
-
-        Depth 1 is the serial path: nothing is ordered behind anything, and no run constructs the
-        boundary that would let it be.
-
-        Rejected rather than coerced: ``int(1.9)`` is 1 and ``int(True)`` is 1, so coercion would
-        silently pick a device-work capacity the caller did not ask for. ``bool`` is an ``int``
-        subclass, hence the exact type test.
-        """
-        if type(depth) is not int:
-            raise TypeError(f"launch_depth must be an int, got {type(depth).__name__}")
-        if depth < 1:
-            raise ValueError(f"launch_depth must be >= 1, got {depth}")
-        self._impl.configure_launch_depth(depth)
 
     @property
     def supports_joined_native_launch(self):
@@ -2301,14 +2418,13 @@ class ChipWorker:
         """
         self._impl.set_exported_device_regions_live(bool(live))
 
-    @property
-    def runtime_slot_count(self):
-        return self._impl.runtime_slot_count
+    def runtime_buffer_addr(self, run):
+        """Return this native run's host storage address, or zero when unavailable.
 
-    @property
-    def runtime_buffer_addrs(self):
-        """Address of each opaque host native-run storage buffer, in slot order."""
-        return list(self._impl.runtime_buffer_addrs)
+        The diagnostic snapshot does not retain the storage. Keep the run
+        alive and exclude finalization while using the address.
+        """
+        return int(self._impl.runtime_buffer_addr(run))
 
     def arena_bank_gm_heap_base(self, bank_id):
         """Committed GM heap base of one arena bank, or 0 when uncommitted."""
@@ -2323,9 +2439,9 @@ class ChipWorker:
         """Whether this runtime exposes platform-owned device address windows."""
         return self._impl.has_fixed_memory_windows
 
-    def get_fixed_memory_window(self, core_id: int) -> tuple[int, int]:
+    def get_fixed_memory_window(self, core_id: int, device_id: int = -1) -> tuple[int, int]:
         """Return (device address, size in bytes) for local SRAM or global memory (-1)."""
-        return self._impl.get_fixed_memory_window(core_id)
+        return self._impl.get_fixed_memory_window(core_id, device_id)
 
     def malloc(self, size):
         """Allocate memory. Returns a pointer (uint64)."""

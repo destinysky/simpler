@@ -15,8 +15,8 @@
 
 // One attempt's stop request. Storage remains owned until execution has stopped.
 struct OpRetryControl {
-    uint64_t run_epoch{0};
-    volatile uint64_t requested_epoch{0};
+    uint64_t dispatch_id{0};
+    volatile uint64_t requested_dispatch_id{0};
 };
 inline constexpr uint32_t OPRETRY_STOP_POLL_INTERVAL = 64;
 static_assert(sizeof(OpRetryControl) == 16);

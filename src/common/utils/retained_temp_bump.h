@@ -17,15 +17,14 @@
 #include "common/host_api.h"
 
 /**
- * Per-run bump allocator over the runner's retained temporary buffer, shared by
- * every host runtime that gives its device arguments a buffer.
+ * Bump allocator over a staging buffer that receives a run's device arguments,
+ * shared by every host runtime that gives its arguments one. The buffer is the
+ * runner's retained temporary buffer, or a run's execution-input block on
+ * A2/A3 HBG.
  *
- * This is the whole temporary-buffer mechanism: the platform only remembers a
- * {addr, size} slot across runs (HostApi get/set_retained_temp_buffer); the
- * grow and slice logic lives here. A bind packs its own device arguments to a
- * required size, calls begin() to grow the slot to it, and acquire()s one slice
- * per tensor. The slot is per pipeline slot, so two runs holding different slot
- * leases never share a temporary buffer.
+ * begin() acquires staging for a nonempty request. The platform can reuse a
+ * retained block or grow it, keeping outstanding uses alive. Each bind starts
+ * a fresh cursor and borrows one slice per nonempty HOST/H2D tensor.
  *
  * Kernels require 1024-byte-aligned device pointers, and this class is what
  * makes every slice one. It does not assume the backend returns an aligned
@@ -62,37 +61,31 @@ public:
      *
      * @param required  packed size of this run's slices, each aligned up to
      *                  kAlignment by the caller
-     * @return false only if the grow failed, in which case the slot still names
-     *         the block it had; a run needing 0 bytes leaves the slot untouched
-     *         and succeeds
+     * @return false if growth fails. The platform may have relinquished an idle
+     *         block to make room. A zero-byte request leaves the slot untouched.
      */
     bool begin(const HostApi *api, size_t required) { return begin_status(api, required) == 0; }
 
     // Preserve a managed resource wait or exhaustion for the prepare caller.
     int begin_status(const HostApi *api, size_t required) {
+        begin_buffer(nullptr, 0);
+        if (required == 0) return 0;
+
+        // Even a warm block must be acquired to register this run as a consumer.
+        void *raw = nullptr;
+        size_t size = 0;
+        const int rc = api->acquire_retained_temp(allocation_bytes(required), &raw, &size);
+        if (rc != 0) return rc;
+        begin_buffer(raw, size);
+        return 0;
+    }
+
+    void begin_buffer(void *raw, size_t size) {
+        backing_ = raw;
         offset_ = 0;
         base_ = nullptr;
         capacity_ = 0;
-
-        void *raw = nullptr;
-        size_t size = 0;
-        api->get_retained_temp_buffer(&raw, &size);
-
-        if (required != 0) {
-            // The extra kAlignment - 1 is the headroom the base alignment below
-            // may consume, so a buffer of this size yields `required` usable
-            // bytes whatever address the backend returns.
-            const size_t wanted = allocation_bytes(required);
-            // Acquiring also references warm storage for this attempt. The
-            // platform grows only when the retained block is too small.
-            if (const int rc = api->acquire_retained_temp(wanted, &raw, &size); rc != 0) {
-                return rc;
-            }
-        }
-        if (raw == nullptr) {
-            return 0;  // nothing retained, and this run needs nothing
-        }
-
+        if (raw == nullptr) return;
         // Align inside the allocation rather than trusting the backend to have
         // aligned it. The slot keeps `raw` — that is the pointer device_free
         // must get — and the aligned base is re-derived on every begin().
@@ -103,7 +96,6 @@ public:
             base_ = reinterpret_cast<void *>(base_addr);
             capacity_ = size - head;
         }
-        return 0;
     }
 
     /**
@@ -131,9 +123,14 @@ public:
 
     /** Offset the next acquire() would slice at; names the miss in a caller's diagnostic. */
     size_t next_offset() const { return align_up(offset_); }
+    // A retained HBG plan checks the original allocation address on retry.
+    void *backing() const { return backing_; }
+    // Aligned usable base inside backing() where every slice is placed.
+    void *base() const { return base_; }
     size_t capacity() const { return capacity_; }
 
 private:
+    void *backing_ = nullptr;
     void *base_ = nullptr;
     size_t capacity_ = 0;
     size_t offset_ = 0;

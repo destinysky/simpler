@@ -35,6 +35,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -129,8 +130,8 @@ static constexpr RunId INVALID_RUN_ID = 0;
 using TaskSlot = int32_t;
 
 // Admission reserves a generation-safe pipeline slot before graph construction.
-// Closing the graph publishes PREPARED; only the whole-run FIFO head may enter
-// EXECUTING and reach a device endpoint.
+// Closing the graph publishes PREPARED. The FIFO head enters EXECUTING; eligible
+// prepared successors may join its native stream after resource admission.
 enum class RunPhase : int32_t {
     RESERVED = 0,
     BUILDING = 1,
@@ -144,6 +145,25 @@ struct RunState {
     RunState(RunId run_id, PipelineSlotLease slot_lease) :
         id(run_id),
         lease(slot_lease) {}
+
+    // Protected by runs_mu_; immutable after resource_sealed. Rank is diagnostic:
+    // aliases on different endpoints still name the same canonical backing.
+    struct TensorResource {
+        TensorByteRange bytes{};
+        int32_t rank{-1};
+        bool write{true};
+    };
+    // Per-backing envelope bounds repeated authorization checks linearly in
+    // the number of backings, not the number of submitted argument pairs.
+    std::unordered_map<CanonicalIdentity, TensorResource, CanonicalIdentityHash> tensor_resources;
+    std::vector<uint64_t> domain_resources;
+    // Nonempty only for retained runs with one eligible callable per participating chip.
+    std::vector<int32_t> ordered_chips;
+    bool activation_held{false};
+    bool enqueue_before_success{false};
+    bool resource_sealed{false};
+    bool resources_complete{false};
+    bool native_resources_complete{true};
 
     RunId id{INVALID_RUN_ID};
     // Written only while holding both the Orchestrator's `runs_mu_` and this
@@ -161,6 +181,7 @@ struct RunState {
     mutable std::mutex completion_mu;
     std::condition_variable completion_cv;
     std::exception_ptr first_error;
+    std::exception_ptr submit_build_error;
     std::vector<TaskSlot> task_slots;
     bool submission_closed{false};
     bool submission_failed{false};
@@ -327,6 +348,13 @@ struct RemoteTaskArgsSidecar {
     std::vector<DomainContextBinding> domain_contexts;
     // Local CHIP signature for Direct MPI staging. Dependency tags stay on TaskArgs.
     std::vector<ArgDirection> host_directions;
+    // Sender-local only. Run pins keep these descriptors valid through dispatch.
+    int host_socket{-1};
+    std::vector<int> host_fds;
+    // The first member carries the whole group's reservation, consumed once by Scheduler.
+    bool prepare_host{false};
+    size_t stage_bytes{0};
+    static constexpr size_t STAGE_BUDGET = 2ULL * 1024 * 1024 * 1024;
 
     bool empty() const {
         if (!inline_payload.empty() || !domain_contexts.empty()) return false;
@@ -341,6 +369,10 @@ struct RemoteTaskArgsSidecar {
         inline_payload.clear();
         domain_contexts.clear();
         host_directions.clear();
+        host_socket = -1;
+        host_fds.clear();
+        prepare_host = false;
+        stage_bytes = 0;
     }
 };
 
@@ -367,6 +399,32 @@ struct WorkerCompletion {
      * transfers ownership of the entry and its final capacity report.
      */
     uint32_t admissible_run_resource_sets{0};
+    // Route loss wakes waiters but cannot return the run's physical lease.
+    bool execution_unconfirmed{false};
+    // This endpoint's share of the reservation still held until tree teardown.
+    size_t retained_stage_bytes{0};
+    // Returns transport ownership without completing the logical TaskSlot.
+    bool opretry_withdrawn{false};
+};
+
+// One task's terminal result, independent of its ring slot's lifetime.
+class TaskCompletion {
+public:
+    void attach();
+    bool done() const;
+    bool wait(std::optional<double> timeout) const;
+    void succeed();
+    void fail(const std::string &message);
+    void fail(std::exception_ptr error);
+
+private:
+    void publish(std::exception_ptr error);
+
+    mutable std::mutex mutex_;
+    mutable std::condition_variable ready_;
+    bool attached_{false};
+    bool done_{false};
+    std::exception_ptr error_;
 };
 
 // =============================================================================
@@ -410,8 +468,7 @@ struct TaskSlotState {
     // --- TensorMap keys registered by this task (for cleanup on CONSUMED) ---
     std::vector<TensorKey> output_keys;
 
-    // Exact stable NEXT_LEVEL worker id for each task/group member. SUB slots
-    // leave this empty because SUB has no worker-selection API.
+    // Exact worker id for each member, or empty for an untargeted SUB task.
     std::vector<int32_t> target_worker_ids;
     // Populated only for opretry; identities survive a member's early completion.
     std::vector<uint64_t> opretry_dispatch_ids;
@@ -432,13 +489,14 @@ struct TaskSlotState {
     // and reads the consumer list under one acquisition, so a consumer that
     // sees FAILED while wiring itself in also sees the reason.
     std::string failure_message;
+    std::shared_ptr<TaskCompletion> completion;
 
     // --- Task data (stored on parent heap, lives until slot CONSUMED) ---
     WorkerType worker_type{WorkerType::NEXT_LEVEL};
     // Stable callable identity submitted by the parent. Child-local integer
     // execution slots stay private to the target process.
     CallableIdentity callable{};
-    CallConfig config{};  // NEXT_LEVEL config (block_dim, aicpu_thread_num, diagnostics sub-features)
+    CallConfig config{};  // NEXT_LEVEL diagnostics and calendar PGO mode
 
     // Unified task-args storage: `task_args` is the single-task builder;
     // when `is_group_` is true, `task_args_list` carries one TaskArgs per
@@ -468,6 +526,8 @@ struct TaskSlotState {
     std::vector<GroupMemberState> group_member_states;
     std::vector<EndpointOutcome> group_member_outcomes;
     std::atomic<int32_t> group_terminal_count{0};
+    int32_t pending_host_prepares{0};
+    size_t retained_stage_bytes{0};
     bool group_failed{false};
     int32_t group_first_failure_index{-1};
     std::string group_first_failure_message;
@@ -555,6 +615,7 @@ public:
     // Non-blocking: returns false immediately if empty.
     bool try_pop(TaskSlot &out);
     bool try_pop(RunId run_id, TaskSlot &out);
+    bool pop_if_front(std::optional<RunId> run, TaskSlot expected);
 
     bool empty() const;
     bool empty(RunId run_id) const;
@@ -580,6 +641,10 @@ public:
     void push_single(int32_t worker_id, RunId run_id, TaskSlot slot);
     bool try_pop_single(int32_t worker_id, TaskSlot &out);
     bool try_pop_single(int32_t worker_id, RunId run_id, TaskSlot &out);
+    bool pop_single_if_front(int32_t worker_id, std::optional<RunId> run, TaskSlot expected);
+    bool pop_group_if_front(std::optional<RunId> run, TaskSlot expected) {
+        return group_queue_.pop_if_front(run, expected);
+    }
     bool try_front_single(int32_t worker_id, TaskSlot &out);
     bool try_front_single(int32_t worker_id, RunId run_id, TaskSlot &out);
     void push_group(TaskSlot slot);
@@ -601,4 +666,16 @@ private:
     std::vector<int32_t> worker_ids_;
     std::vector<std::unique_ptr<ReadyQueue>> queues_;
     ReadyQueue group_queue_;
+};
+
+class DirectedSubReadyQueues {
+public:
+    void push_single(int32_t worker_id, RunId run_id, TaskSlot slot);
+    bool try_pop_single(int32_t worker_id, std::optional<RunId> run_id, TaskSlot &out);
+    std::vector<int32_t> pending_worker_ids() const;
+    void erase_run(RunId run_id);
+
+private:
+    mutable std::mutex mutex_;
+    std::map<int32_t, ReadyQueue> pending_;
 };

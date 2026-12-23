@@ -20,7 +20,7 @@ inline bool opretry_checkpoint(RuntimeContext *rt) {
     if (rt == nullptr || rt->opretry_control == 0) return false;
     auto *control = reinterpret_cast<OpRetryControl *>(rt->opretry_control);
     cache_invalidate_range(control, sizeof(*control));
-    if (control->run_epoch != rt->opretry_epoch || control->requested_epoch != rt->opretry_epoch) return false;
+    if (control->dispatch_id == 0 || control->requested_dispatch_id != control->dispatch_id) return false;
     auto *header = rt->orchestrator.sm_header;
     if (header->sched_error_code.load(std::memory_order_acquire) == SIMPLER_ERROR_NONE) {
         int32_t expected = SIMPLER_ERROR_NONE;

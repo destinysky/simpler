@@ -217,13 +217,18 @@ def _dma_tracks(events, records, origin, cores, pes, dma_lanes):
         tid = _pe_tid(1, cores, pes, core, pe) if phase == "submit" else dma_lanes[core]
         where = {"pid": 1, "tid": tid, "ts": (r["monotonic_ns"] - origin) / 1000}
         source = f"GM {args['src_gm_domain_id']}" if "src_gm_domain_id" in args else f"Core {args['src_core']}"
+        if "src_device_id" in args:
+            source = f"Device {args['src_device_id']} / {source}"
+        destination = f"Core {args.get('dst_core', core)}"
+        if "dst_device_id" in args:
+            destination = f"Device {args['dst_device_id']} / {destination}"
         events.append(
             {
                 **where,
                 "ph": "i",
                 "s": "t",
                 "cat": "wse.dma",
-                "name": f"DMA {phase} · #{r['request_id']} · {source} → Core {core} · {args['bytes']} B",
+                "name": f"DMA {phase} · #{r['request_id']} · {source} → {destination} · {args['bytes']} B",
                 "args": {**args, "phase": phase},
             }
         )
@@ -280,7 +285,7 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
             continue
         core, pe = row["core_id"], row["pe_id"]
         task_id = row["task_id"]
-        args = {"seq": seq, "epoch": metadata["run_epoch"], "task": task_id}
+        args = {"seq": seq, "task": task_id}
         pid = _event_level(kind)
         if core is None and pe is None and kind == "TASK_DONE":
             tid = _HOST_TID
@@ -300,9 +305,18 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
             if duration < 0:
                 raise ValueError(f"negative duration for WSE phase {seq}")
             event = {"ph": "X", "cat": "wse.scheduler.detail", "name": _PHASES[kind], "dur": duration / 1000}
+            if "observations" in row:
+                event = {"ph": "i", "s": "t", "cat": "wse.scheduler.detail", "name": _PHASES[kind]}
+                args.update(
+                    observations=row["observations"],
+                    total_duration_ns=row["total_duration_ns"],
+                    last_observation_end_monotonic_ns=row["last_end_ns"],
+                )
         elif kind == "KERNEL_BEGIN":
             end = ends[seq]
             args["end_seq"] = end["seq"]
+            if metadata.get("barrier_files"):
+                (args["barrier_file"],) = metadata["barrier_files"]
             default_label = "Group" if tasks[task_id]["block_num"] > 1 else "SS"
             label = task_names.get(str(task_id), default_label)
             category = "wse.skipped" if version == 1 and (task_id, row["block_idx"]) in skipped else "wse.kernel"

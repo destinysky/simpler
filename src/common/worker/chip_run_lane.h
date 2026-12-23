@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <new>
+#include <stdexcept>
 #include <functional>
 #include <utility>
 #include <string>
@@ -26,6 +28,19 @@
 class ChipWorker;
 struct ChipRunLaneState;
 struct ChipRunState;
+
+// The lane observed a peer cancellation before launch. Callers must still
+// verify retirement before acknowledging the command.
+class ChipRunCancelledBeforeLaunch : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// A leased submission failed to allocate before the FIFO acquired it. No device borrow or preparation began.
+class UnadmittedAllocationError : public std::bad_alloc {
+public:
+    const char *what() const noexcept override { return "chip run admission allocation failed before device borrow"; }
+};
 
 enum class ChipRunPreparationDisposition : int32_t {
     VALIDATED_ONLY = 1,
@@ -53,7 +68,12 @@ public:
     bool progress_observation();
     bool retire_framework(bool wait_for_own_completion, Deadline deadline = Deadline::max());
     bool framework_transferred() const;
+    // A finite successor wait cannot perform a predecessor's blocking observation
+    // or failure cleanup. Its owner or an unbounded waiter must drive that step.
     bool wait_until(Deadline deadline);
+    void prepare_front();
+    // Submit behind a device gate without granting execution. Only activation can release it.
+    bool enqueue_held();
     void activate();
     void abandon();
     // Release a caller-owned submission after its last possible execution.
@@ -66,6 +86,8 @@ public:
     bool stop_opretry(int timeout_ms);
     // Physical END awaiting result observation, distinct from cached TERMINAL.
     bool execution_ended() const;
+    /// Snapshot of this submission's native storage, or zero when unavailable.
+    uint64_t runtime_buffer_addr() const;
 
     /**
      * This run's diagnostic admission deadline, or a default-constructed
@@ -116,7 +138,7 @@ public:
         int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
         volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0, void *caller_stream = nullptr,
         ChipRun *prepared_out = nullptr, ChipRunOwner owner = ChipRunOwner::Lane,
-        std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr
+        std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr, bool defer_launch = false
     );
 
     void drain();

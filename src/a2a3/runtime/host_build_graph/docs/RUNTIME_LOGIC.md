@@ -102,17 +102,25 @@ An orchestration fatal stops this sequence before the upload. The orchestrator
 runs on the host, so its code is latched in `OrchestratorState::fatal_code` and
 never reaches shared memory; the bind maps it onto the status the caller sees.
 
-Step 1 gives each caller tensor a slice of the runner's retained temporary buffer
-rather than a per-run `device_malloc` / `device_free` pair: bind packs the run's
-HOST/H2D tensors to a 1024-aligned required size, grows the buffer only when a
-run needs more than is currently retained, and bump-slices each tensor from it,
-so a steady-state workload performs no temporary device allocation at all. The
-slices are recorded as `BufferNoop` leases — validate copies the written ones
-back and releases none, and the buffer itself is freed once at Worker finalize.
-The buffer is per pipeline slot; a run holds its slot from bind through validate
-and a concurrent reservation is admitted only on a distinct slot, so no other
-run can re-slice a buffer whose slices are still live. The mechanism
-(`RetainedTempBump`, `src/common/utils/retained_temp_bump.h`) is shared with
+Step 1 packs nonempty `HOST/H2D` tensors into 1024-byte-aligned slices.
+A saved plan keeps the bound entry arguments across commit attempts.
+The successful attempt borrows the accepted descriptors until finalization.
+Output delivery pairs the bound address with the host destination at the
+same tensor index. The platform manages the storage lifetime.
+
+A bind with only device arguments skips the retained slot lookup. For a
+nonempty retained block the prepare plan saves the original allocation
+address returned by the platform. A retry verifies the address and capacity
+before reusing a graph with embedded device pointers.
+
+On A2/A3 onboard HBG Program runs with a managed workspace and diagnostics
+disabled, read-only `IN` H2D tensors take slices of a separate workspace
+`ExecutionInput` block, and the retained buffer carries only the remaining H2D
+tensors. The input block belongs to the workspace ledger, is retained until the
+run's device execution is proved retired, and can then be reused by a prepare
+on any pipeline slot. A saved graph keeps the block across a prepare retry; an
+abandoned attempt returns the reference. The mechanism (`RetainedTempBump`,
+`src/common/utils/retained_temp_bump.h`) is shared with
 `tensormap_and_ringbuffer`; that runtime's `RUNTIME_LOGIC.md` §2.4 carries the
 grow/slice details.
 
@@ -533,11 +541,12 @@ tests check lane eligibility and placement.
 
 ## Graph preparation threads
 
-A run with a Graph image section reserves a dedicated materialization thread M,
-in addition to completion resolution P. With five active AICPU threads, three
+A run with a recorded Graph requires five active AICPU threads. Three
 S threads own AICore clusters, P resolves completed tasks and external Graph
-gates, and M prepares Graph bodies. Explicit counts of three and four allocate
-one and two S threads respectively. Runs without Graph keep the S+P layout.
+gates, and M prepares Graph bodies. Runs without recorded Graphs use
+`min(4, usable)` active threads, reserving one for P and the rest for S.
+The host rejects pools with fewer than five usable CPUs for recorded Graphs
+or fewer than two otherwise.
 
 `HbgThreadPlan` defines the active participant count and derives the S/P/M
 indices for both Host validation and device initialization. The platform maps

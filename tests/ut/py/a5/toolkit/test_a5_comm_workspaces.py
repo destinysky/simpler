@@ -20,34 +20,9 @@ from simpler_setup.pto_isa import ensure_pto_isa_root
 ROOT = Path(__file__).resolve().parents[5]
 
 
-@pytest.mark.parametrize("rdma", [False, True])
-def test_a5_host_options_select_rdma(tmp_path, rdma):
-    source = (ROOT / "src/a5/platform/onboard/host/CMakeLists.txt").read_text()
-    selection = source[: source.index("# Pin-resolved checkout path")]
-    (tmp_path / "CMakeLists.txt").write_text(
-        selection + '\nfile(WRITE "${CMAKE_BINARY_DIR}/selected" "${SIMPLER_ENABLE_PTO_RDMA_WORKSPACE}")\n'
-    )
-    subprocess.run(
-        [
-            "cmake",
-            "-S",
-            str(tmp_path),
-            "-B",
-            str(tmp_path / "build"),
-            f"-DSIMPLER_CMAKE_DIR={ROOT / 'cmake'}",
-            f"-DCUSTOM_INCLUDE_DIRS={ROOT / 'src/common'}",
-            f"-DSIMPLER_ENABLE_PTO_RDMA_WORKSPACE={'ON' if rdma else 'OFF'}",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert (tmp_path / "build/selected").read_text() == ("ON" if rdma else "OFF")
-
-
-@pytest.fixture(scope="module", params=[False, True])
-def host_resource_binary(request, tmp_path_factory):
-    return build_host_resource_binary(tmp_path_factory.mktemp("comm_workspace_host"), request.param)
+@pytest.fixture(scope="module")
+def host_resource_binary(tmp_path_factory):
+    return build_host_resource_binary(tmp_path_factory.mktemp("comm_workspace_host"))
 
 
 def _ccu_sdk_environment(cann):
@@ -62,7 +37,7 @@ def _ccu_sdk_environment(cann):
     return env
 
 
-def build_host_resource_binary(build, rdma, *, ccu_backend=False):
+def build_host_resource_binary(build, *, ccu_backend=False):
     cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/cann"))
     if not (cann / "include/hccl/hccl_comm.h").exists():
         pytest.skip("production host ownership fixture requires CANN headers, no device")
@@ -76,7 +51,10 @@ def build_host_resource_binary(build, rdma, *, ccu_backend=False):
         "#pragma once\n"
         + "".join(f"#define LOG_{level}(...) ((void)0)\n" for level in ("ERROR", "WARN", "INFO", "DEBUG"))
     )
-    defines = []
+    defines = [
+        "-DPTO_COMM_WORKSPACE_RDMA_SUPPORTED=1",
+        "-Wl,--export-dynamic-symbol=GetRoceIpFromXml",
+    ]
     backend_sources = []
     backend_libraries = []
     backend_env = None
@@ -93,14 +71,14 @@ def build_host_resource_binary(build, rdma, *, ccu_backend=False):
             f"-I{cann}/pkg_inc",
         ]
         host = ROOT / "src/a5/platform/onboard/host"
-        common = ROOT / "src/common/platform_comm/ccu"
+        ccu_host = ROOT / "src/a5/platform/shared/host/ccu"
         backend_sources = [
             str(host / name)
             for name in (
                 "ccu_domain_registration_hcomm.cpp",
                 "ccu_run_lifecycle_hcomm.cpp",
             )
-        ] + [str(common / name) for name in ("ccu_native_module.cpp", "ccu_domain_registration.cpp")]
+        ] + [str(ccu_host / name) for name in ("ccu_native_module.cpp", "ccu_domain_registration.cpp")]
         backend_libraries = [
             f"-L{cann}/lib64",
             f"-Wl,-rpath,{cann}/lib64",
@@ -111,10 +89,6 @@ def build_host_resource_binary(build, rdma, *, ccu_backend=False):
             "-lruntime",
             "-lc_sec",
         ]
-    if rdma:
-        defines.append("-DSIMPLER_ENABLE_PTO_RDMA_WORKSPACE=1")
-        defines.append("-DPTO_COMM_WORKSPACE_RDMA_SUPPORTED=1")
-        defines.append("-Wl,--export-dynamic-symbol=GetRoceIpFromXml")
     isa = Path(ensure_pto_isa_root())
     binary = build / "host_resources"
     result = subprocess.run(
@@ -137,8 +111,8 @@ def build_host_resource_binary(build, rdma, *, ccu_backend=False):
             f"-I{ROOT}/src/a5/platform/onboard/host",
             f"-I{ROOT}/tests/ut/py/support",
             str(Path(__file__).with_name("comm_workspaces_host.cpp")),
-            str(ROOT / "src/common/platform_comm/ccu/ccu_domain_owner.cpp"),
-            str(ROOT / "src/common/platform_comm/ccu/ccu_run_lifecycle.cpp"),
+            str(ROOT / "src/a5/platform/shared/host/ccu/ccu_domain_owner.cpp"),
+            str(ROOT / "src/a5/platform/shared/host/ccu/ccu_run_lifecycle.cpp"),
             *backend_sources,
             *backend_libraries,
             "-ldl",
@@ -171,7 +145,7 @@ def test_host_fixture_reports_compiler_diagnostics(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(compiler_dir) + os.pathsep + os.environ["PATH"])
     monkeypatch.setattr(sys.modules[__name__], "ensure_pto_isa_root", lambda: str(tmp_path))
     with pytest.raises(pytest.fail.Exception, match="fixture compiler diagnostic"):
-        build_host_resource_binary(build, False)
+        build_host_resource_binary(build)
 
 
 @pytest.mark.requires_toolkit
@@ -248,6 +222,9 @@ def test_host_domain_backing_and_native_failure_ownership(host_resource_binary, 
         "host_mte_context",
         "host_mte_throw",
         "host_mte_unregister",
+        "host_mte_ring",
+        "host_mte_ring_midfail",
+        "host_mte_ring_nohugepage_fail",
     ],
 )
 def test_host_mte_peer_windows_and_failure_ownership(host_resource_binary, scenario):
@@ -263,14 +240,12 @@ def test_workspace_cleanup_failure_retains_owner(host_resource_binary, scenario)
 
 @pytest.mark.requires_toolkit
 @pytest.mark.platforms(["a5"])
-@pytest.mark.parametrize("host_resource_binary", [True], indirect=True)
 def test_rdma_workspace_free_failure_retains_owner(host_resource_binary):
     subprocess.run([str(host_resource_binary), "rdma_release"], check=True, timeout=20)
 
 
 @pytest.mark.requires_toolkit
 @pytest.mark.platforms(["a5"])
-@pytest.mark.parametrize("host_resource_binary", [True], indirect=True)
 @pytest.mark.parametrize("engine", ["sdma", "urma", "rdma"])
 @pytest.mark.parametrize("failure", ["return", "throw"])
 def test_init_rollback_free_failure_retains_owner(host_resource_binary, engine, failure):
@@ -279,27 +254,15 @@ def test_init_rollback_free_failure_retains_owner(host_resource_binary, engine, 
 
 @pytest.mark.requires_toolkit
 @pytest.mark.platforms(["a5"])
-@pytest.mark.parametrize("host_resource_binary", [True], indirect=True)
 @pytest.mark.parametrize("scenario", ["init_rdma_dbcos_fail", "init_urma_alloc_fail"])
 def test_init_partial_failure_retains_owner(host_resource_binary, scenario):
     subprocess.run([str(host_resource_binary), scenario], check=True, timeout=20)
 
 
-@pytest.mark.parametrize("ambient", [None, "ON", "OFF"])
-def test_a5_urma_has_no_build_selection(ambient, monkeypatch):
-    from simpler_setup.runtime_builder import _a5_async_workspace_overlay_defines  # noqa: PLC0415
-
-    if ambient is None:
-        monkeypatch.delenv("SIMPLER_ENABLE_PTO_URMA_WORKSPACE", raising=False)
-    else:
-        monkeypatch.setenv("SIMPLER_ENABLE_PTO_URMA_WORKSPACE", ambient)
-    assert "SIMPLER_ENABLE_PTO_URMA_WORKSPACE" not in _a5_async_workspace_overlay_defines()
-
-
 @pytest.fixture(scope="module")
 def ccu_failure_binary(tmp_path_factory):
     build = tmp_path_factory.mktemp("comm_ccu_failure")
-    binary = build_host_resource_binary(build, False, ccu_backend=True)
+    binary = build_host_resource_binary(build, ccu_backend=True)
     module = build / "native_module.so"
     subprocess.run(
         [
@@ -307,8 +270,9 @@ def ccu_failure_binary(tmp_path_factory):
             "-std=c++17",
             "-shared",
             "-fPIC",
+            f"-I{ROOT}/src/a5/platform/include",
             f"-I{ROOT}/src/common",
-            str(ROOT / "tests/ut/cpp/common/platform/support/ccu_native_test_module.cpp"),
+            str(ROOT / "tests/ut/cpp/a5/platform/support/ccu_native_test_module.cpp"),
             "-o",
             str(module),
         ],

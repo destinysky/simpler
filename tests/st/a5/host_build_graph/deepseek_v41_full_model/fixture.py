@@ -79,8 +79,6 @@ class Fixture:
     def __init__(self, worker, case_dir):
         fixture = json.loads((case_dir / "fixture.json").read_text())
         self.plan = json.loads((case_dir / "dispatch.json").read_text())
-        self.ring_heap = fixture["ring_heap"]
-        self.ring_dep_pool = fixture["ring_dep_pool"]
         self.specs = {spec["name"]: spec for spec in fixture["data"]}
         self.random = Random(3367)
         for name in ("target_embedding_weight", "draft_embedding_weight"):
@@ -157,16 +155,27 @@ class Fixture:
                 seeds[index] = seed
                 self.expected_bonus.append(_uniform_bonus_id(seed, positions[index], self.vocab))
 
-    def config(self, *, output_prefix=None, graph=False, trace_level=0, dump_args=0, pmu=0):
+    def config(
+        self,
+        *,
+        output_prefix=None,
+        graph=False,
+        trace_level=0,
+        dump_args=0,
+        pmu=0,
+        core_swimlane=False,
+        core_swimlane_ring_size_mib=0,
+    ):
         config = CallConfig()
-        config.runtime_env.ring_heap = self.ring_heap
-        config.runtime_env.ring_dep_pool = self.ring_dep_pool
+        config.outer_calendar_hash = 0
         if output_prefix is not None:
             config.output_prefix = str(output_prefix)
             config.enable_dep_gen = graph
             config.enable_chip_swimlane = trace_level
             config.enable_dump_args = dump_args
             config.enable_pmu = pmu
+            config.enable_core_swimlane = core_swimlane
+            config.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
         return config
 
     def _tensor(self, domains, rank, descriptor):

@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 #include "aicpu/cache_maintenance.h"
@@ -53,6 +54,11 @@ inline bool collect_calendar_pmu_records(Runtime *runtime, int32_t thread_idx, u
     if (indices == nullptr || ranges == nullptr || indices[0] != 0 || indices[workers] != calendar->range_count)
         return false;
 
+    const auto *graphs = calendar_pmu_table<PercounterGraphInvocation>(
+        reinterpret_cast<const uint8_t *>(control), calendar_offset, control->graph_invocations_offset,
+        control->graph_invocation_count
+    );
+    if (control->graph_invocation_count != 0 && graphs == nullptr) return false;
     const uint32_t cubes = workers / PLATFORM_CORES_PER_BLOCKDIM;
     for (uint32_t worker = 0; worker < workers; ++worker) {
         const uint32_t begin = indices[worker];
@@ -78,16 +84,26 @@ inline bool collect_calendar_pmu_records(Runtime *runtime, int32_t thread_idx, u
                     continue;
                 }
                 const uint64_t binding = range.binding_offset;
-                const auto *dispatch =
-                    calendar_pmu_table<CalendarDispatch>(image, bytes, binding + row.dispatch_offset, 1);
+                const auto *dispatch = calendar_pmu_table<CalendarDispatch>(
+                    image, bytes, binding + calendar_dispatch_offset(row.dispatch_and_barriers), 1
+                );
                 if (dispatch == nullptr) return false;
-                const auto *extra =
-                    calendar_pmu_table<CalendarExecutionExtra>(image, bytes, binding + dispatch->extra_offset, 1);
-                if (extra == nullptr) return false;
-                const TaskId task = extra->shell_task_id < 0 ?
-                                        TaskId::make_global(static_cast<int32_t>(extra->task_id)) :
-                                        TaskId::make_sub_task(extra->shell_task_id, extra->local_task_id);
-                if (!task.is_valid()) return false;
+                const auto *extra = calendar_pmu_table<CalendarExecutionExtra>(image, bytes, dispatch->extra_offset, 1);
+                if (extra == nullptr || extra->task_id >= control->task_count) return false;
+                const auto id = static_cast<int32_t>(extra->task_id);
+                TaskId task = TaskId::make_global(id);
+                if (extra->task_id >= control->table_task_count) {
+                    if (graphs == nullptr) return false;
+                    const auto *next = std::upper_bound(
+                        graphs, graphs + control->graph_invocation_count, uint64_t{extra->task_id},
+                        [](uint64_t id, const PercounterGraphInvocation &graph) {
+                            return id < graph.body_base;
+                        }
+                    );
+                    if (next == graphs) return false;
+                    const auto &graph = next[-1];
+                    task = TaskId::make_sub_task(static_cast<int32_t>(graph.shell_task_id), id - graph.body_base);
+                }
                 pmu_aicpu_record_staged_task(
                     static_cast<int>(worker), thread_idx, task, cell.kernel_id, core_type, cell.total_cycles,
                     cell.counters

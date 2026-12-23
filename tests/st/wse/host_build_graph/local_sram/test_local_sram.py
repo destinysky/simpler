@@ -14,18 +14,24 @@ from pathlib import Path
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import _bound_host_logs
 from tests.st.wse.host_build_graph.counter import test_counter as counter
 from tests.st.wse.host_build_graph.fixed_sram_layout import copy_from, copy_to, layout_view, release_view
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import (
+    DEFAULT_CORES,
+    DEFAULT_PES_PER_CORE,
+    DEFAULT_TOTAL_PES,
+    build_callable,
+)
 from tests.st.wse.host_build_graph.test_fixed_sram import fixed_layout
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 
+@pytest.mark.manual(["wsesim"])
 def test_fixed_sram_bounds_and_backing_lifetime(st_platform):
     capacities, sizes, global_bytes = fixed_layout()
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
@@ -76,13 +82,14 @@ def test_fixed_sram_bounds_and_backing_lifetime(st_platform):
         worker.copy_from(out, local)
 
 
+@pytest.mark.manual(["wsesim"])
 def test_sram_counter_replay_and_residency(tmp_path, st_platform):
-    counter.test_counter_graph_rebind_and_reuse(tmp_path, st_platform, 40, True)
+    counter.test_counter_graph_rebind_and_reuse(tmp_path, st_platform, True)
     records = list(tmp_path.rglob("wse_sram.json"))
     assert len(records) == 4
     for path in records:
         record = json.loads(path.read_text())
-        assert record["configuration"][:2] == [40, 4]
+        assert record["configuration"][:2] == [DEFAULT_CORES, DEFAULT_PES_PER_CORE]
         names = {s["name"] for s in record["sections"]}
         assert names == {
             "local_task",
@@ -141,14 +148,16 @@ def memory_args(worker, blocks, owner, stride=1, *, native=True, skew=False):
     return args, buffers, tensors
 
 
-@pytest.mark.parametrize("blocks", [5, 40, 160, 163])
+@pytest.mark.manual(["wsesim"])
+@pytest.mark.parametrize("blocks", [5, DEFAULT_CORES, DEFAULT_TOTAL_PES, DEFAULT_TOTAL_PES + 3])
 def test_sram_remote_owner_and_cross_kernel(tmp_path, st_platform, blocks):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()
     try:
         handle = worker.register(build_memory_probe(st_platform))
-        stride = 2 if blocks == 160 else 1
-        args, windows, tensors = memory_args(worker, blocks, 39, stride)
+        owner = DEFAULT_CORES - 1
+        stride = 2 if blocks == DEFAULT_TOTAL_PES else 1
+        args, windows, tensors = memory_args(worker, blocks, owner, stride)
         worker.run(handle, args, counter.config_for(tmp_path))
         for window, tensor in zip(windows, tensors, strict=True):
             copy_from(worker, tensor, window)
@@ -158,7 +167,7 @@ def test_sram_remote_owner_and_cross_kernel(tmp_path, st_platform, blocks):
                 expected[1 + block * stride] = 100 + index + block
             assert tensors[index].tolist() == expected
         rows = tensors[2].reshape(blocks, 2, 4).tolist()
-        assert rows == [[[39, 0, block % 40, 0]] * 2 for block in range(blocks)]
+        assert rows == [[[owner, 0, block % DEFAULT_CORES, 0]] * 2 for block in range(blocks)]
         for window in windows:
             release_view(worker, window)
         worker.unregister(handle)
@@ -166,6 +175,7 @@ def test_sram_remote_owner_and_cross_kernel(tmp_path, st_platform, blocks):
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 def test_sram_runtime_capacity_rejects_before_go_and_recovers(tmp_path, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()
@@ -189,5 +199,47 @@ def test_sram_runtime_capacity_rejects_before_go_and_recovers(tmp_path, st_platf
         assert tensors[1].tolist() == [999, 101, 999]
         for window in windows:
             release_view(worker, window)
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_direct_l2_rejects_fixed_window_allocation_aliases(tmp_path, st_platform, st_device_ids, reverse):
+    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
+    signature = [D.INOUT, D.INOUT]
+    compiled = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "alias_outputs_orch.cpp",
+        signature,
+        [("alias_outputs.cpp", signature)],
+    )
+    entry = worker.register(compiled)
+    try:
+        worker.init()
+        memory = worker.device_memory()
+        allocation = memory.alloc_local([2], shape=(128,), dtype=DataType.UINT32)
+        raw = memory.get_base_addr(coreid=2)
+        assert allocation[0].base == raw.base
+        endpoints = [allocation[0], raw]
+        if reverse:
+            endpoints.reverse()
+        arguments = TaskArgs()
+        for address in endpoints:
+            arguments.add_tensor(address.tensor(shapes=(128,), dtype=DataType.UINT32), TensorArgType.INOUT)
+        config = CallConfig()
+        config.enable_chip_swimlane = 1
+        config.output_prefix = str(tmp_path / "rejected")
+        with pytest.raises(ValueError, match="overlapping bytes"):
+            worker.run(entry, arguments, config)
+        assert not list(tmp_path.rglob("wse_events.jsonl"))
+        valid = TaskArgs()
+        for address in (raw, raw + 4096):
+            valid.add_tensor(address.tensor(shapes=(128,), dtype=DataType.UINT32), TensorArgType.INOUT)
+        worker.run(entry, valid)
+        observed = bytearray(512)
+        worker.copy_from(observed, raw)
+        assert observed == (17).to_bytes(4, "little") * 128
+        memory.free_local(allocation)
     finally:
         worker.close()

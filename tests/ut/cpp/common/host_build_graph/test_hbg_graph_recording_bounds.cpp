@@ -29,6 +29,7 @@
 
 #include "graph_execution.h"
 #include "graph_host_state.h"
+#include "graph_recording.h"
 #include "graph_submit.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
@@ -71,6 +72,35 @@ protected:
         sm_arena.release();
     }
 };
+
+TEST_F(HbgGraphRecordingBoundsTest, PackedImageIsIndependentOfPreviousBufferContents) {
+    std::array<uint32_t, 16> storage{};
+    uint32_t shape[] = {static_cast<uint32_t>(storage.size())};
+    auto boundary = simpler::hbg::make_tensor_external(storage.data(), shape, 1);
+
+    orch.begin_scope();
+    GraphTaskArgs boundary_args;
+    boundary_args.add_input(boundary);
+    const auto graph = orch.graph_begin(0x6B0D5A22, boundary_args);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary_args));
+
+    CoreTaskArgs task_args;
+    task_args.add_input(graph.params->tensor(0).ref());
+    ASSERT_TRUE(orch.submit_dummy_task(task_args).task_id().is_valid());
+
+    const auto *recording = active_graph_recording(&orch);
+    ASSERT_NE(recording, nullptr);
+    const auto layout = graph_layout_image(*recording);
+    ASSERT_TRUE(layout.has_value());
+    std::vector<std::byte> first(layout->total_bytes, std::byte{0x2A});
+    std::vector<std::byte> second(layout->total_bytes, std::byte{0x7F});
+    ASSERT_TRUE(graph_pack_image(*recording, *layout, first.data()));
+    ASSERT_TRUE(graph_pack_image(*recording, *layout, second.data()));
+    ASSERT_TRUE(orch.graph_end());
+
+    EXPECT_TRUE(std::equal(first.begin(), first.end(), second.begin()));
+}
 
 // A Graph recorded after SUB_TASK_MAX_NUM ordinary tasks. Its recorded task registers
 // its outputs in the recording hazard map keyed on its own id, so that id decides
@@ -251,7 +281,7 @@ TEST_F(HbgGraphRecordingBoundsTest, ABoundaryOfNoTensorsRecordsAndPublishes) {
     EXPECT_EQ(recorded_graph->task_count, 1u);
 }
 
-TEST_F(HbgGraphRecordingBoundsTest, PublishesTheHeapObservationFlagsInTheGraph) {
+TEST_F(HbgGraphRecordingBoundsTest, PublishesReusedHeapOffsetsInTheGraph) {
     orch.begin_scope();
     GraphTaskArgs boundary;
     const auto graph = orch.graph_begin(0x20E50A12, boundary);
@@ -276,6 +306,7 @@ TEST_F(HbgGraphRecordingBoundsTest, PublishesTheHeapObservationFlagsInTheGraph) 
     CoreTaskArgs last_args;
     last_args.add_input(middle.get_ref(0));
     last_args.add_output(output);
+    last_args.add_output(output);
     ASSERT_TRUE(orch.submit_task(kernel, last_args).task_id().is_valid());
     ASSERT_TRUE(orch.graph_end());
 
@@ -284,10 +315,9 @@ TEST_F(HbgGraphRecordingBoundsTest, PublishesTheHeapObservationFlagsInTheGraph) 
     const auto *base = graph_staging.data() + images.front().object_offset + sizeof(GraphImageHeader);
     const auto &recorded_graph = *reinterpret_cast<const Graph *>(base);
     ASSERT_EQ(recorded_graph.task_count, 3U);
-    const auto *tasks = reinterpret_cast<const GraphSubTask *>(base + recorded_graph.off_sub_tasks);
-    EXPECT_EQ(tasks[0].heap_flags, 0U);
-    EXPECT_EQ(tasks[1].heap_flags, 0U);
-    EXPECT_EQ(tasks[2].heap_flags, GRAPH_SUBTASK_OBSERVE_CACHE);
+    const auto *offsets = reinterpret_cast<const uint64_t *>(base + recorded_graph.off_sub_task_offsets);
+    EXPECT_EQ(offsets[0], offsets[2]);
+    EXPECT_NE(offsets[0], offsets[1]);
 }
 
 // A manual-scope producer has no tensor-map output edge. The Graph shell must

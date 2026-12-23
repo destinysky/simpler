@@ -35,8 +35,9 @@ from simpler.buffer import (
     remote_sidecar_tensor,
     wrap_vmm_window,
 )
+from simpler.callable_identity import build_python_serialized_descriptor, compute_callable_hashid, hashid_to_digest
 from simpler.task_interface import CallConfig, DataType, TaskArgs
-from simpler.worker import RunHandle, Worker, _RunResources, _SharedExclusiveLock
+from simpler.worker import RunHandle, Worker, _pack_py_callable_payload, _RunResources, _SharedExclusiveLock
 
 
 def _manifest(**extra):
@@ -53,6 +54,64 @@ def _manifest(**extra):
     }
     manifest.update(extra)
     return manifest
+
+
+@pytest.mark.parametrize("duplicate_committed", [False, True])
+def test_nested_python_register_rollback_preserves_previous_registration(monkeypatch, duplicate_committed):
+    payload = _pack_py_callable_payload(lambda: None)
+    digest = hashid_to_digest(compute_callable_hashid(build_python_serialized_descriptor(payload)))
+    registry = wire.RemoteRegistryTarget.INNER_L3_WORKER
+    kind = wire.CallableKind.PYTHON_SERIALIZED
+    reference = wire.encode_digest_callable_command(registry, kind, digest)
+    register = wire.encode_register_callable_command(registry, kind, digest, 1, payload)
+    operations = [
+        (wire.ControlName.PREPARE_REGISTER_CALLABLE, register),
+        (wire.ControlName.COMMIT_REGISTER_CALLABLE, reference),
+        (wire.ControlName.PREPARE_REGISTER_CALLABLE, register),
+    ]
+    if duplicate_committed:
+        operations.append((wire.ControlName.COMMIT_REGISTER_CALLABLE, reference))
+    operations.append((wire.ControlName.UNREGISTER_CALLABLE, reference))
+    requests = iter(
+        [
+            SimpleNamespace(header=wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, seq), payload=(name, payload))
+            for seq, (name, payload) in enumerate(operations, 1)
+        ]
+        + [SimpleNamespace(header=wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0))]
+    )
+    first, duplicate = object(), object()
+    worker = Mock(level=3)
+    worker._register_child_mpi_python.side_effect = [first, duplicate]
+    replies = Mock()
+    monkeypatch.setattr(remote_l3_session, "_publish_inner_handle", Mock())
+    monkeypatch.setattr(remote_l3_session, "_unpublish_inner_handle", Mock())
+    monkeypatch.setattr(remote_l3_session, "send_frame", Mock())
+    monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(requests))
+    monkeypatch.setattr(remote_l3_session, "_control_reply", replies)
+    monkeypatch.setattr(
+        remote_l3_session,
+        "decode_control",
+        lambda command: SimpleNamespace(control_name=command[0], command_bytes=command[1], control_version=1),
+    )
+    remote_l3_session._run_command_loop(Mock(), _manifest(mpi_nested_python_subworkers=True), worker)
+
+    assert replies.call_count == len(operations)
+    assert all(reply.args[-2] == 0 for reply in replies.call_args_list)
+    if duplicate_committed:
+        worker.unregister.assert_called_once_with(duplicate)
+    else:
+        worker.unregister.assert_not_called()
+
+
+@pytest.mark.parametrize("malformed_payload", [True, False])
+def test_prepare_nested_serialized_callable_rejects_invalid_descriptor(malformed_payload):
+    valid_payload = _pack_py_callable_payload(lambda: None)
+    payload = b"callable" if malformed_payload else valid_payload
+    command = wire.encode_register_callable_command(
+        wire.RemoteRegistryTarget.INNER_L3_WORKER, wire.CallableKind.PYTHON_SERIALIZED, bytes(32), 1, payload
+    )
+    with pytest.raises(ValueError, match="payload too small" if malformed_payload else "canonical descriptor"):
+        remote_l3_session._prepare_register_callable(command, _manifest(mpi_nested_python_subworkers=True))
 
 
 @pytest.mark.parametrize("command_fails", [False, True])
@@ -470,6 +529,7 @@ def test_run_session_bounds_subtree_by_startup_remaining_not_session_timeout(mon
 
         def init(self, *args, _startup_deadline=None, **kwargs):
             captured["deadline"] = _startup_deadline
+            captured["runtime_env"] = kwargs["runtime_env"]
             captured["at"] = time.monotonic()
 
         def close(self):
@@ -505,10 +565,12 @@ def test_run_session_bounds_subtree_by_startup_remaining_not_session_timeout(mon
     monkeypatch.setattr(remote_l3_session, "_health_loop", lambda *args: None)
 
     try:
-        remote_l3_session.run_session(_manifest(session_timeout_s=0.01, startup_remaining_s=50.0), ready_w)
+        manifest = _manifest(session_timeout_s=0.01, startup_remaining_s=50.0, runtime_env={"ring_heap": 4096})
+        remote_l3_session.run_session(manifest, ready_w)
     finally:
         os.close(ready_r)
 
+    assert captured["runtime_env"].ring_heap == [4096] * 4
     budget = captured["deadline"] - captured["at"]
     # ~50s startup budget, not the 0.01s runtime command timeout.
     assert 40.0 < budget <= 50.0
@@ -1441,3 +1503,75 @@ def test_borrowed_session_commit_and_revocation(monkeypatch, scenario):
                 error and ("borrowed" in message or "differs" in message)
                 for error, message, _ in results[1:repeated] + results[repeated + 1 :]
             )
+
+
+@pytest.mark.parametrize("failure", ["borrow", "before-free", "after-free"])
+def test_session_cleanup_after_device_free_failure(monkeypatch, failure):
+    from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
+
+    try:
+        RuntimeBuilder(platform="a2a3sim").get_binaries("tensormap_and_ringbuffer")
+    except FileNotFoundError as exc:
+        pytest.skip(f"a2a3sim runtime binaries unavailable: {exc}")
+    with Worker(level=2, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_id=0) as worker:
+        worker.init()
+        baseline = worker.committed_device_memory()
+        chip = worker._chip_worker
+        assert chip is not None
+        native_free = type(chip).free
+        releases = []
+        token = 1 << 63
+
+        def fail_once(chip, ptr):
+            releases.append(ptr)
+            if len(releases) == 1:
+                if failure == "borrow":
+                    chip._vmm_borrow(ptr, 128, token, True)
+                    try:
+                        return native_free(chip, ptr)
+                    finally:
+                        chip._vmm_borrow(ptr, 128, token, False)
+                if failure == "after-free":
+                    native_free(chip, ptr)
+                raise RuntimeError("unknown native release outcome")
+            return native_free(chip, ptr)
+
+        free = (wire.ControlName.FREE_REMOTE_BUFFER, struct.pack("<iQQ", 0, 1, 1))
+        controls = [
+            (wire.ControlName.ALLOC_L2_DEVICE_BUFFER, struct.pack("<Q", 128)),
+            free,
+            (wire.ControlName.COPY_FROM_REMOTE, struct.pack("<iQQQQ", 0, 1, 1, 0, 1)),
+            free,
+            free,
+        ]
+        frames = [
+            wire.Frame(
+                wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, seq), struct.pack("<III", name, 1, len(raw)) + raw
+            )
+            for seq, (name, raw) in enumerate(controls, 1)
+        ]
+        frames.append(wire.Frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 6), b""))
+        replies = []
+
+        def send(_conn, header, payload):
+            if header.frame_type is wire.FrameType.CONTROL_REPLY:
+                _, _, _, error, size = struct.unpack_from("<QIIiI", payload)
+                replies.append((error, payload[24 : 24 + size].decode(), worker.committed_device_memory()))
+
+        requests = iter(frames)
+        monkeypatch.setattr(type(chip), "free", fail_once)
+        monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(requests))
+        monkeypatch.setattr(remote_l3_session, "send_frame", send)
+        remote_l3_session._run_command_loop(cast(Any, None), _manifest(remote_worker_level=2), worker)
+        assert replies[0][0] == 0 and replies[0][2] == baseline + 128
+        assert replies[2][0] and "released buffer" in replies[2][1]
+        if failure == "borrow":
+            assert replies[1][0] and "still in use" in replies[1][1]
+            assert releases == [releases[0], releases[0]]
+            assert replies[3:] == [(0, "", baseline), (0, "", baseline)]
+        else:
+            assert replies[1][0] and "unknown native release outcome" in replies[1][1]
+            assert all(error and "not a live device allocation" in msg for error, msg, _ in replies[3:])
+            assert len(releases) == 1
+            assert worker.committed_device_memory() == baseline + (128 if failure == "before-free" else 0)
+    assert not chip.initialized

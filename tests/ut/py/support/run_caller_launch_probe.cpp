@@ -12,6 +12,7 @@
 #include <acl/acl.h>
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,7 @@
 #include <sstream>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <tuple>
 #include <utility>
@@ -30,6 +32,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include "native_run_context.h"
+#include "host/kernel_pipeline_contract.h"
 #include "task_args.h"
 #include "common/support/native_run_execution_peer.h"
 #include "support/calendar_notification_lease.h"
@@ -54,7 +57,6 @@ prepare_test_packet(KernelArgsHelper &helper, Runtime &runtime, MemoryAllocator 
         if (rc != 0) return rc;
     }
     if (runtime.get_active_callable_id() < 0) runtime.set_active_callable_id(0);
-    if (helper.args.run_result_epoch == 0) helper.args.run_result_epoch = 1;
     const int rc = helper.prepare_runtime_args(runtime, allocator, slot);
     if (rc != 0) return rc;
     const auto plan = runtime_launch_entry_args_plan(runtime);
@@ -100,6 +102,10 @@ static void *event_query_error_event;
 static void *sync_error_stream;
 static bool observation_probe;
 static uint32_t observation_mode;
+static uint32_t last_task_id;
+static const void *calendar_record;
+static std::promise<void> calendar_read;
+extern "C" void simpler_bind_device_fault_monitor(void *);
 static void *observation_record, *observation_output_host, *observation_core_stream;
 static int private_copy_error, output_copy_error, private_reads, output_reads;
 static std::vector<std::pair<void *, size_t>> observation_outputs;
@@ -193,8 +199,7 @@ static bool complete_proof(
     std::ostringstream expected_hash;
     expected_hash << std::hex << hash;
     const auto same_identity = [&](const ProofFields &row) {
-        return row.at("ep") == std::to_string(identity.run_epoch) &&
-               row.at("gen") == std::to_string(identity.generation) &&
+        return row.at("gen") == std::to_string(identity.generation) &&
                row.at("disp") == std::to_string(identity.dispatch_id) &&
                row.at("slot") == std::to_string(identity.pipeline_slot);
     };
@@ -224,10 +229,9 @@ static bool complete_proof(
                 const auto &sdk = raw->second;
                 const auto &bound = binding->second;
                 if (sdk.at("e") != row.at("e") || sdk.at("rc") != row.at("rc") || sdk.at("fresh") != "1" ||
-                    row.at("ep") != bound.at("ep") || row.at("gen") != bound.at("gen") ||
-                    row.at("disp") != bound.at("disp") || row.at("slot") != bound.at("slot") ||
-                    row.at("role") != bound.at("role") || row.at("f") != bound.at("f") ||
-                    row.at("pid") != bound.at("pid"))
+                    row.at("gen") != bound.at("gen") || row.at("disp") != bound.at("disp") ||
+                    row.at("slot") != bound.at("slot") || row.at("role") != bound.at("role") ||
+                    row.at("f") != bound.at("f") || row.at("pid") != bound.at("pid"))
                     return false;
                 const bool query = row.at("op") == "query";
                 if (!query && row.at("op") != "wait") return false;
@@ -261,13 +265,12 @@ static void check_completion_proof_records(
         constexpr size_t limit = 64;
         std::fprintf(
             stderr,
-            "COMPLETION_PROOF_READER_FAILURE ep=%llu gen=%llu disp=%llu slot=%u inv=%llu hid=%llx "
+            "COMPLETION_PROOF_READER_FAILURE gen=%llu disp=%llu slot=%u inv=%llu hid=%llx "
             "aicore=%p aicpu=%p waited=%d host_strace=%d sdk_complete=%d sdk_pending=%d "
             "threshold=%d producer=%llu pending=%llu dropped=%llu records=%zu truncated=%d\n",
-            static_cast<unsigned long long>(identity.run_epoch), static_cast<unsigned long long>(identity.generation),
-            static_cast<unsigned long long>(identity.dispatch_id), identity.pipeline_slot,
-            static_cast<unsigned long long>(invocation), static_cast<unsigned long long>(hash), aicore, aicpu,
-            waited ? 1 : 0, SIMPLER_HOST_STRACE, static_cast<int>(ACL_EVENT_RECORDED_STATUS_COMPLETE),
+            static_cast<unsigned long long>(identity.generation), static_cast<unsigned long long>(identity.dispatch_id),
+            identity.pipeline_slot, static_cast<unsigned long long>(invocation), static_cast<unsigned long long>(hash),
+            aicore, aicpu, waited ? 1 : 0, SIMPLER_HOST_STRACE, static_cast<int>(ACL_EVENT_RECORDED_STATUS_COMPLETE),
             static_cast<int>(ACL_EVENT_RECORDED_STATUS_NOT_READY), runtime_log_state.threshold,
             static_cast<unsigned long long>(runtime_log_state.sink_producer_state),
             static_cast<unsigned long long>(runtime_log_state.pending_record_count),
@@ -302,7 +305,7 @@ static void check_completion_proof_records(
         missing.erase(found);
         assert(!complete_proof(missing, identity, invocation, hash, aicore, aicpu));
     }
-    for (const char *key : {"ep", "gen", "disp", "slot", "role", "f", "e", "s", "inv", "hid", "pid"}) {
+    for (const char *key : {"gen", "disp", "slot", "role", "f", "e", "s", "inv", "hid", "pid"}) {
         auto changed = runtime_diagnostics;
         const auto found = std::find_if(changed.begin(), changed.end(), [](const auto &line) {
             return line.find("name=chip.run.proof.record ") != std::string::npos;
@@ -359,7 +362,6 @@ static void check_stream_proof(const NativeRunIdentity &identity, void *aicore, 
         if (row.at("name") == "chip.run.proof.observe_return") result = row;
     }
     assert(!result.empty());
-    assert(result.at("ep") == std::to_string(identity.run_epoch));
     assert(result.at("gen") == std::to_string(identity.generation));
     assert(result.at("disp") == std::to_string(identity.dispatch_id));
     assert(result.at("slot") == std::to_string(identity.pipeline_slot));
@@ -402,7 +404,7 @@ static void check_proof_identity_widths() {
         return 0;
     };
     RunCompletionFence fence(std::move(ops));
-    const NativeRunIdentity identity{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT32_MAX};
+    const NativeRunIdentity identity{UINT64_MAX, UINT64_MAX, UINT32_MAX};
     assert(fence.arm(identity) == 0);
     for (auto role : {RunCompletionFence::StreamRole::Aicore, RunCompletionFence::StreamRole::Aicpu}) {
         fence.note_kernel_submitted(identity, role);
@@ -414,7 +416,7 @@ static void check_proof_identity_widths() {
         const auto row = proof_fields(runtime_diagnostics[index]);
         assert(row.at("name") != "chip.run.proof.invalid");
         assert(std::stoul(row.at("depth")) > 0);
-        assert(row.at("ep") == "18446744073709551615");
+        assert(row.count("ep") == 0);
         assert(row.at("gen") == "18446744073709551615");
         assert(row.at("disp") == "18446744073709551615");
         assert(row.at("slot") == "4294967295");
@@ -431,12 +433,14 @@ static uint64_t acl_init_refs;
 static int acl_deinit_calls;
 static std::vector<void *> reset_allocations, reset_streams, reset_events;
 static std::vector<void *> destroyed_streams, observed_streams;
+static std::vector<void *> private_upload_streams;
 static void *timing_target;
 static const void *timing_source;
 static size_t timing_bytes;
 static void *result_target;
 static const void *result_source;
 static bool fail_result_initialization;
+static void *fail_cancel_after_write;
 bool device_phase_capture_enabled() { return true; }
 extern "C" const char *get_platform();
 extern "C" bool publish_runtime_chip_swimlane_extensions(Runtime *) noexcept {
@@ -525,6 +529,10 @@ extern "C" rtError_t rtMemcpy(void *dst, uint64_t, const void *src, uint64_t byt
     if (fail_result_initialization && kind == RT_MEMCPY_HOST_TO_DEVICE &&
         bytes == sizeof(NativeInvocationResultStorage))
         return -785;
+    if (kind == RT_MEMCPY_HOST_TO_DEVICE && dst == fail_cancel_after_write) {
+        std::memcpy(dst, src, bytes);
+        return -786;
+    }
     if (observation_probe && kind == RT_MEMCPY_DEVICE_TO_HOST) {
         if (src == observation_record) {
             ++private_reads;
@@ -538,6 +546,8 @@ extern "C" rtError_t rtMemcpy(void *dst, uint64_t, const void *src, uint64_t byt
         }
     }
     std::memcpy(dst, src, bytes);
+    if (calendar_record && src == calendar_record && kind == RT_MEMCPY_DEVICE_TO_HOST && bytes == sizeof(uint32_t))
+        calendar_read.set_value();
     return 0;
 }
 extern "C" rtError_t
@@ -603,8 +613,12 @@ extern "C" aclError aclrtEventGetTimestamp(aclrtEvent, uint64_t *timestamp) {
     *timestamp = 1000;
     return 0;
 }
-extern "C" aclError aclrtStreamGetId(aclrtStream, int32_t *out) {
-    *out = 1;
+extern "C" aclError aclrtGetThreadLastTaskId(uint32_t *out) {
+    *out = ++last_task_id;
+    return 0;
+}
+extern "C" aclError aclrtStreamGetId(aclrtStream stream, int32_t *out) {
+    *out = static_cast<int32_t>(reinterpret_cast<uintptr_t>(stream) & INT32_MAX);
     return 0;
 }
 extern "C" aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_t) {
@@ -706,6 +720,15 @@ extern "C" aclError aclrtMemsetAsync(void *dst, size_t capacity, int32_t value, 
     std::memset(dst, value, bytes);
     return 0;
 }
+extern "C" aclError
+aclrtMemcpyAsync(void *dst, size_t capacity, const void *src, size_t bytes, aclrtMemcpyKind kind, aclrtStream stream) {
+    // The registration stream is a test token. Keep its upload separate from
+    // the caller's recorded publication steps and their fault indices.
+    assert(stream != nullptr && !stale_stream(stream));
+    assert(kind == ACL_MEMCPY_HOST_TO_DEVICE && bytes > 0 && bytes <= capacity);
+    private_upload_streams.push_back(stream);
+    return rtMemcpy(dst, capacity, src, bytes, RT_MEMCPY_HOST_TO_DEVICE);
+}
 extern "C" aclError aclrtResetDevice(int32_t) {
     assert(owned_close_active);
     ++normal_reset_calls;
@@ -755,7 +778,11 @@ int DeviceRunnerBase::launch_aicore_kernel(rtStream_t stream, const KernelArgsHe
     if (observation_probe) observation_core_stream = stream;
     return step("core", stream);
 }
-int host::LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t bytes, int, const std::string &) {
+int host::LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t bytes, int, const std::string &name) {
+    if (name == host::KernelNames::InitInstanceName) {
+        assert(args && bytes > 0);
+        return 0;
+    }
     if (capture && capture_kernel_packet) {
         assert(bytes >= sizeof(KernelArgs));
         const auto &header = *static_cast<const KernelArgs *>(args);
@@ -772,9 +799,15 @@ int host::LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t byt
     }
     return rc;
 }
+static void latch_test_kernel(DeviceRunnerBase &runner) {
+    PipelineContract contract{};
+    assert(build_kernel_pipeline_contract_impl(&runner.runtime_env(), &contract) == 0);
+    assert(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL) == 0);
+    runner.initialize_kernel_capacity(runner.runtime_env(), contract);
+}
 static void initialize_borrowed_context(DeviceRunnerBase &runner) {
     current_rts_context = &tokens[61];
-    assert(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL) == 0);
+    latch_test_kernel(runner);
     KernelContextOps ops;
     ops.get_current_device = [](void *, int *out) noexcept {
         *out = 0;
@@ -808,6 +841,14 @@ static DfxRunConfig requested_native_result() {
 }
 class CpuTransportRunner : public DeviceRunner {
 public:
+    CpuTransportRunner() {
+        const bool tmr = std::strcmp(SIMPLER_RUNTIME_NAME, "tensormap_and_ringbuffer") == 0;
+        for (int ring = 0; ring < (tmr ? RUNTIME_ENV_RING_COUNT : 1); ++ring) {
+            runtime_env_.ring_task_window[ring] = 4;
+            runtime_env_.ring_heap[ring] = 1024;
+            if (tmr) runtime_env_.ring_dep_pool[ring] = 4;
+        }
+    }
     int acquire_scheduler_notifications(
         uint32_t, SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
     ) override {
@@ -844,6 +885,7 @@ public:
     bool check_late_health{false};
     int recovery_calls{0};
     int recovery_rc{0};
+    using DeviceRunnerBase::acquire_device_fault_monitor;
     using DeviceRunnerBase::prepare_submission_resources;
     void initialize(bool borrowed = true) {
         device_id_ = 0;
@@ -853,7 +895,7 @@ public:
             assert(rtStreamCreate(&stream_aicore_, 0) == 0);
             return;
         }
-        assert(execution_mode_latch().latch(SIMPLER_MODE_KERNEL) == 0);
+        latch_test_kernel(*this);
         current_rts_context = &tokens[61];
         KernelContextOps ops;
         ops.context = this;
@@ -883,12 +925,9 @@ public:
     }
     std::shared_ptr<PreparedSubmissionStorage> submission() { return submission_storage_[0]; }
     size_t pending_prepared_uses() const { return prepared_uses_.size(); }
+    using DeviceRunnerBase::discharge_boundary_waits;
     using DeviceRunnerBase::ensure_device_run_result_region;
     using DeviceRunnerBase::ensure_device_wall_buffer;
-    bool result_initialized(uint64_t epoch = 1) const { return result_region_snapshot(epoch, 0).initialized; }
-    void *result_region_ptr(uint64_t epoch = 1) const { return result_region_snapshot(epoch, 0).device_ptr; }
-    void release_result(uint64_t epoch = 1) { release_device_run_result(0, epoch, true); }
-    using DeviceRunnerBase::discharge_boundary_waits;
     using DeviceRunnerBase::slot_persistent_args;
     int finish_common() { return finalize_common(); }
     void *whole_event(const NativeRunIdentity &identity) {
@@ -900,7 +939,6 @@ public:
     void prepare_diagnostics(Runtime &runtime, int level, int pmu_event_type, int dump_level = 0) {
         max_block_dim_ = 1;
         CallConfig config;
-        config.aicpu_thread_num = 2;
         config.enable_chip_swimlane = level;
         config.enable_pmu = pmu_event_type;
         config.enable_dump_args = dump_level;
@@ -922,7 +960,7 @@ public:
         Runtime runtime;
         runtime.dev = {};
         runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&runtime.host_shared_state_);
-        const NativeRunIdentity id{1, 1, 1, 0};
+        const NativeRunIdentity id{1, 1, 0};
         PreparedExecution prepared(id, runtime, CallConfig{}, 0);
         prepared.caller_stream = caller;
         prepared.streams = borrowed_run_streams();
@@ -962,7 +1000,7 @@ static void check(int fault, bool capturing) {
     runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&runtime.host_shared_state_);
     MemoryAllocator allocator;
     SlotPersistentArgs slot;
-    NativeRunIdentity id{1, 1, 1, 0};
+    NativeRunIdentity id{1, 1, 0};
     auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
     prepared->caller_stream = caller;
     assert(prepare_test_packet(prepared->kernel_args, runtime, allocator, slot) == 0);
@@ -1026,7 +1064,7 @@ check_joined_callers(void *first_caller, void *second_caller, bool fail_proof = 
         assert(second_slot.staged_launch_metadata.prepare(&image, 1) == 0);
         image_source = 99;
     }
-    const NativeRunIdentity first_id{1, 1, 1, 0}, second_id{2, 1, 2, 1};
+    const NativeRunIdentity first_id{1, 1, 0}, second_id{1, 2, 1};
     auto first = std::make_unique<DeviceRunnerBase::PreparedExecution>(first_id, first_runtime, CallConfig{}, 0);
     first->caller_stream = first_caller;
     first->joinable_boundary = true;
@@ -1108,7 +1146,7 @@ public:
         max_block_dim_ = block_dim_ = 1;
         if (!borrowed) {
             assert(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM) == 0);
-            // Program's initializer owns its persistent pair, including A5's fixed pair.
+            // Program initialization owns the bootstrap streams.
             assert(rtStreamCreate(&stream_aicpu_, 0) == 0);
             assert(rtStreamCreate(&stream_aicore_, 0) == 0);
         }
@@ -1157,8 +1195,12 @@ public:
         if (observation_probe) {
             (*out)->scheduler_runtime_mode = observation_mode;
             observation_record = reinterpret_cast<void *>((*out)->kernel_args.args.run_result_data_base);
-            for (const auto &lease : runtime.tensor_leases())
-                if (lease.needs_copy_back) observation_outputs.emplace_back(lease.dev_ptr, lease.size);
+            if (runtime.has_pending_outputs()) {
+                const auto &args = runtime.get_orch_args();
+                assert(args.tensor_count() == 1);
+                const auto &output = args.tensor(0);
+                observation_outputs.emplace_back(output.data_as<void>(), output.nbytes());
+            }
         }
         return rc == 0 ? prepare_test_packet((*out)->kernel_args, runtime, mem_alloc_, slot_persistent_args(slot)) : rc;
     }
@@ -1178,7 +1220,9 @@ public:
     }
 };
 
-static void check_original_core_observation(uint32_t mode = 0, bool stream_fails = false, bool borrowed = true);
+static void check_original_core_observation(
+    uint32_t mode = 0, bool stream_fails = false, bool borrowed = true, bool joinable = false
+);
 
 template <class Header>
 static auto write_diagnostic_error_tail(DeviceRunResultRegion &region, int)
@@ -1209,12 +1253,7 @@ static void check_clock_export(uint32_t mode, const std::filesystem::path &direc
     std::memset(original, 0, get_runtime_size());
     std::memset(successor, 0, get_runtime_size());
     CallConfig config;
-    config.aicpu_thread_num = 2;
-    for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-        config.runtime_env.ring_task_window[ring] = 4;
-        config.runtime_env.ring_heap[ring] = 1024;
-        config.runtime_env.ring_dep_pool[ring] = 4;
-    }
+    config.set_outer_calendar_hash(0);
     const std::string prefix = directory.string();
     assert(prefix.size() < sizeof(config.output_prefix));
     std::memcpy(config.output_prefix, prefix.c_str(), prefix.size() + 1);
@@ -1225,7 +1264,7 @@ static void check_clock_export(uint32_t mode, const std::filesystem::path &direc
     tensor.init_external(output.data(), output.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
-    NativeRunDescriptor descriptor{0, 0, 1, 1, 1, 1};
+    NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     assert(simpler_prepare_run(&runner, original, 1, &args, &config, &descriptor) == 0);
     const auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(original);
     const uint64_t invocation = state->trace_inv;
@@ -1252,7 +1291,7 @@ static void check_clock_export(uint32_t mode, const std::filesystem::path &direc
     const auto target = directory / ("host_clock_alignment." + std::to_string(getpid()) + ".log");
     assert(!std::filesystem::exists(target));
 
-    descriptor.run_epoch = descriptor.run_id = descriptor.dispatch_id = 2;
+    descriptor.run_id = descriptor.dispatch_id = 2;
     assert(simpler_prepare_run(&runner, successor, 1, &args, &config, &descriptor) == 0);
     assert(!runner.host_clock_alignment_log_required(0));
     const uint64_t successor_invocation = static_cast<NativeRunContext<DeviceRunnerBase> *>(successor)->trace_inv;
@@ -1294,6 +1333,10 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
             check_original_core_observation(mode, false, borrowed);
             check_original_core_observation(mode, true, borrowed);
         }
+        if (std::strcmp(get_platform(), "a5") == 0) {
+            check_original_core_observation(mode, false, false, true);
+            check_original_core_observation(mode, true, false, true);
+        }
         std::puts("PASS: late error uses original retained streams after slot retirement");
         return;
     }
@@ -1320,13 +1363,8 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    config.aicpu_thread_num = 2;
-    for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-        config.runtime_env.ring_task_window[ring] = 4;
-        config.runtime_env.ring_heap[ring] = 1024;
-        config.runtime_env.ring_dep_pool[ring] = 4;
-    }
-    const NativeRunDescriptor descriptor{0, 0, 1, 1, 1, 1};
+    config.set_outer_calendar_hash(0);
+    const NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     const int prepare_rc = simpler_prepare_run(runner, storage, 1, &args, &config, &descriptor);
     std::fprintf(stderr, "observer scenario=%s mode=%u prepare_rc=%d\n", scenario.c_str(), mode, prepare_rc);
     assert(prepare_rc == 0);
@@ -1337,7 +1375,6 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     const uint64_t trace_inv = prepared_state->trace_inv;
     const uint64_t trace_hid = prepared_state->trace_hid;
     assert(trace_inv != 0);
-    observation_region.published = descriptor.run_epoch;
     observation_region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
     if (scenario == "failed-record-success" || scenario == "error-record-error" || retired_error) {
         observation_region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
@@ -1347,7 +1384,10 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     } else if (scenario == "missing-record-success" || scenario == "program-output" || scenario == "unknown-stop") {
         observation_region = DeviceRunResultRegion{};
     } else if (scenario == "stale-record-success") {
-        observation_region.published = descriptor.run_epoch + 1;
+        observation_region.verdict = static_cast<uint32_t>(DeviceRunVerdict::None);
+        observation_region.completion_code = -100;
+        observation_region.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
+        write_diagnostic_error_tail<SharedMemoryHeader>(observation_region, 0);
     } else if (scenario == "malformed-record-success") {
         observation_region.completion_code = -100;
     }
@@ -1356,9 +1396,7 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
                     simpler_launch_run(runner, storage)) == 0
     );
     const auto original_streams = prepared_state->active_execution->prepared->streams;
-    const NativeRunIdentity original_identity{
-        descriptor.run_epoch, descriptor.generation, descriptor.dispatch_id, descriptor.pipeline_slot
-    };
+    const NativeRunIdentity original_identity{descriptor.generation, descriptor.dispatch_id, descriptor.pipeline_slot};
     if (!borrowed) assert(host_output == std::vector<uint8_t>(host_output.size(), 0x71));
     assert(syncs == prepared_syncs && private_reads == 0 && output_reads == 0);
     if (completion_events_ready) {
@@ -1522,13 +1560,8 @@ static void check_owned_unknown_close(const std::string &scenario) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    config.aicpu_thread_num = 2;
-    for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-        config.runtime_env.ring_task_window[ring] = 4;
-        config.runtime_env.ring_heap[ring] = 1024;
-        config.runtime_env.ring_dep_pool[ring] = 4;
-    }
-    const NativeRunDescriptor descriptor{0, 0, 1, 1, 1, 1};
+    config.set_outer_calendar_hash(0);
+    const NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     const int prepare_rc = simpler_prepare_run(runner, storage, 1, &args, &config, &descriptor);
     std::fprintf(stderr, "owned-close scenario=%s prepare_rc=%d\n", scenario.c_str(), prepare_rc);
     assert(prepare_rc == 0);
@@ -1619,7 +1652,7 @@ static void check_owned_unknown_close(const std::string &scenario) {
 
 // The internal stale mark models code publication after physical retirement.
 // A public registration may still refuse while old observation owners exist.
-static void check_original_core_observation(uint32_t mode, bool stream_fails, bool borrowed) {
+static void check_original_core_observation(uint32_t mode, bool stream_fails, bool borrowed, bool joinable) {
     const size_t proof_start = runtime_diagnostics.size();
     const auto current_proof_records = [&]() {
         return std::vector<std::string>(runtime_diagnostics.begin() + proof_start, runtime_diagnostics.end());
@@ -1634,11 +1667,18 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     ProbeRunner runner;
     runner.initialize(borrowed);
     runner.check_late_health = true;
+    const bool check_calendar = joinable && stream_fails && mode == 5;
+    static DeviceFaultMonitor monitor({});
+    if (check_calendar) {
+        simpler_bind_device_fault_monitor(&monitor);
+        assert(runner.acquire_device_fault_monitor() == 0);
+        assert(runner.ensure_acl_ready(0) == 0);
+    }
     Runtime first_runtime, second_runtime;
     first_runtime.dev = second_runtime.dev = {};
     first_runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&first_runtime.host_shared_state_);
     second_runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&second_runtime.host_shared_state_);
-    const NativeRunIdentity first_id{1, 1, 1, 0}, second_id{2, 1, 2, 1};
+    const NativeRunIdentity first_id{1, 1, 0}, second_id{1, 2, 1};
     void *first_record = nullptr;
     auto launch = [&](Runtime &runtime, const NativeRunIdentity &identity) {
         auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(
@@ -1646,12 +1686,15 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         );
         prepared->caller_stream = borrowed ? caller : nullptr;
         prepared->resources_owned = true;
-        if (identity.run_epoch == first_id.run_epoch && stream_fails) {
-            prepared->scheduler_runtime_mode = mode;
+        prepared->joinable_boundary = joinable;
+        prepared->scheduler_runtime_mode = mode;
+        if ((identity == first_id && stream_fails) || (check_calendar && identity == second_id)) {
             assert(
                 runner.ensure_device_run_result_region(identity, prepared->kernel_args, requested_native_result()) == 0
             );
-            first_record = reinterpret_cast<void *>(prepared->kernel_args.args.run_result_data_base);
+            auto *record = reinterpret_cast<void *>(prepared->kernel_args.args.run_result_data_base);
+            if (identity == first_id) first_record = record;
+            else calendar_record = record;
         }
         assert(
             prepare_test_packet(
@@ -1662,9 +1705,10 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     };
     auto first = launch(first_runtime, first_id);
     assert(first.rc == 0 && first.active != nullptr);
+    if (joinable) assert(runner.run_stream_set_create_count() == 1);
+    if (check_calendar) assert(first.active->prepared->aicpu_fault_watch);
     if (stream_fails) {
         DeviceRunResultRegion region{};
-        region.published = first_id.run_epoch;
         region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
         std::memcpy(first_record, &region, sizeof(region));
     }
@@ -1672,22 +1716,40 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     const int reads_after_launch = copies;
     assert(runner.retire_completed_execution(*first.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     assert(syncs == 0 && copies == reads_after_launch);
-    runner.mark_run_streams_stale();
+    if (!joinable) runner.mark_run_streams_stale();
     auto second = launch(second_runtime, second_id);
     assert(second.rc == 0 && second.active != nullptr);
+    const uint32_t successor_task = last_task_id;
     const auto following = second.active->prepared->streams;
-    if (std::strcmp(get_platform(), "a2a3") == 0) assert(original.aicore != following.aicore);
-    else assert(original.aicore == following.aicore);
+    if (joinable) {
+        assert(runner.run_stream_set_create_count() == 2);
+        if (check_calendar) assert(second.active->prepared->aicpu_fault_watch && calendar_record != nullptr);
+        assert(original.aicpu != following.aicpu && original.aicore != following.aicore);
+    } else if (std::strcmp(get_platform(), "a2a3") == 0) {
+        assert(original.aicore != following.aicore);
+    } else {
+        assert(original.aicore == following.aicore);
+    }
     assert(std::find(destroyed_streams.begin(), destroyed_streams.end(), original.aicore) == destroyed_streams.end());
-    if (!stream_fails) assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    if (!stream_fails && !joinable)
+        assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     assert(syncs == 0);
     if (stream_fails) {
         Runtime reused_runtime;
         reused_runtime.dev = {};
         reused_runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&reused_runtime.host_shared_state_);
-        const NativeRunIdentity reused_id{3, 2, 3, first_id.pipeline_slot};
+        const NativeRunIdentity reused_id{2, 3, first_id.pipeline_slot};
         auto reused = launch(reused_runtime, reused_id);
         assert(reused.rc == 0 && reused.active != nullptr);
+        if (std::strcmp(get_platform(), "a5") == 0) {
+            // A late observer still sees the original proof after slot reuse.
+            if (joinable) {
+                const auto refill = reused.active->prepared->streams;
+                assert(refill.aicpu != original.aicpu && refill.aicore != original.aicore);
+            }
+            assert(runner.poll_execution(*first.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+            assert(reused.active->prepared->device_progress.state() == RunProgressState::Submitted);
+        }
         assert(runner.retire_completed_execution(*reused.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
         reused.active.reset();
         assert(complete_proof(current_proof_records(), first_id, 0, 0, original.aicore, original.aicpu));
@@ -1699,6 +1761,10 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     const int drains_before_observation = device_drains;
     assert(runner.can_accept_run());
     assert(runner.accepts_new_run());
+    if (joinable) {
+        completion_events_ready = false;
+        assert(runner.poll_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    }
     sync_error = stream_fails ? 507018 : 0;
     sync_error_stream = stream_fails ? original.aicore : nullptr;
     assert(runner.drain_execution(*first.active).combined() == sync_error);
@@ -1721,13 +1787,16 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         assert((observed_streams == std::vector<void *>{original.aicpu, original.aicore}));
         // Each successor publishes its own explicit test metadata, with no descriptor DMA.
         const int publications = 2;
-        assert(copies == reads_after_launch + publications + 1);  // Successor publications and private read.
+        const int record_initializations = check_calendar ? 1 : 0;
+        assert(copies == reads_after_launch + publications + record_initializations + 1);
         const auto own_proof = current_proof_records();
         assert(std::any_of(own_proof.begin(), own_proof.end(), [](const auto &line) {
             const auto row = proof_fields(line);
-            return row.count("name") && row.at("name") == "chip.run.proof.observe_return" && row.at("ep") == "1" &&
-                   row.at("gen") == "1" && row.at("disp") == "1" && row.at("slot") == "0" && row.at("cached") == "1" &&
-                   row.at("physical") == "1" && row.at("retained") == "0" && row.at("rc") == "507018";
+            return row.count("name") && row.at("name") == "chip.run.proof.observe_return" && row.at("gen") == "1" &&
+                   row.at("disp") == "1" && row.at("slot") == "0" && row.at("cached") == "1" &&
+                   row.at("physical") == "1" &&
+                   row.at("retained") == std::to_string(static_cast<int>(RunCompletionFence::Completion::Complete)) &&
+                   row.at("rc") == "507018";
         }));
         auto missing_old = own_proof;
         missing_old.erase(
@@ -1735,14 +1804,14 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
                 missing_old.begin(), missing_old.end(),
                 [](const auto &line) {
                     const auto row = proof_fields(line);
-                    return row.count("name") && row.at("name") == "chip.run.proof.consume" && row.at("ep") == "1";
+                    return row.count("name") && row.at("name") == "chip.run.proof.consume" && row.at("disp") == "1";
                 }
             ),
             missing_old.end()
         );
         assert(!complete_proof(missing_old, first_id, 0, 0, original.aicore, original.aicpu));
         std::fprintf(
-            stderr, "proof same_slot_reuse=1 old_fresh_proof=1 stale_slot_ledger=UNKNOWN missing_old=UNKNOWN\n"
+            stderr, "proof same_slot_reuse=1 old_fresh_proof=1 retained_boundary=complete missing_old=UNKNOWN\n"
         );
     } else {
         assert((observed_streams == std::vector<void *>{original.aicpu, original.aicore}));
@@ -1750,7 +1819,18 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     }
     sync_error = 0;
     sync_error_stream = nullptr;
-    if (stream_fails) assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    completion_events_ready = true;
+    if (check_calendar) {
+        int32_t stream_id = -1;
+        assert(aclrtStreamGetId(following.aicpu, &stream_id) == 0);
+        auto read = calendar_read.get_future();
+        monitor.report({0, static_cast<uint32_t>(stream_id), successor_task, ACL_ERROR_RT_AICPU_EXCEPTION, 0});
+        assert(read.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        assert(runner.wait_execution_proofs(*second.active) == 0);
+        calendar_record = nullptr;
+    }
+    if (stream_fails || joinable)
+        assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     assert(runner.drain_execution(*second.active).combined() == 0);
     assert(runner.recovery_calls == (stream_fails ? 1 : 0));
     if (stream_fails) assert(!runner.can_accept_run());
@@ -1778,7 +1858,7 @@ static void check_metadata_publication(int fault, bool drain_fails = false) {
     HostMetadataRegion region{&target, &source, sizeof(source)};
     assert(slot.staged_launch_metadata.prepare(&region, 1) == 0);
     source = 99;
-    NativeRunIdentity id{1, 1, 1, 0};
+    NativeRunIdentity id{1, 1, 0};
     auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
     prepared->caller_stream = caller;
     assert(prepare_test_packet(prepared->kernel_args, runtime, allocator, slot) == 0);
@@ -1811,9 +1891,21 @@ static void check_metadata_publication(int fault, bool drain_fails = false) {
     // exporter can be observed without replacing the drain's readiness check.
     if (std::strcmp(get_platform(), "a5") == 0) {
         outcome.active->prepared->resources_owned = true;
+        const auto &progress = outcome.active->prepared->device_progress;
+        assert(progress.state() == (fault == 0 ? RunProgressState::Submitted : RunProgressState::Enqueuing));
+        if (fault != 0) assert(runner.poll_execution(*outcome.active) == SIMPLER_NATIVE_RUN_POLL_ERROR);
         outcome.active->prepared->dfx.chip_swimlane_level = ChipSwimlaneLevel::TASK_TIMING;
         sync_error = drain_fails ? -779 : 0;
-        (void)runner.drain_execution(*outcome.active);
+        const auto drain = runner.drain_execution(*outcome.active);
+        assert(drain.device_rc == sync_error);
+        assert(progress.state() == RunProgressState::Drained);
+        // After a stream error only a full submission has a completed tail event.
+        const bool complete = !drain_fails || fault == 0;
+        assert(drain.physical_complete == complete);
+        assert(
+            runner.poll_execution(*outcome.active) ==
+            (complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_ERROR)
+        );
         sync_error = 0;
         assert(metadata_extensions == (fault == 0 ? 1 : 0));
     }
@@ -1884,12 +1976,12 @@ static void check_result_prepare_refusal() {
     ProbeRunner runner;
     runner.initialize();
     Runtime runtime;
-    const NativeRunIdentity id{1, 1, 1, 0};
+    const NativeRunIdentity id{1, 1, 0};
     DeviceRunnerBase::PreparedExecution prepared(id, runtime, CallConfig{}, 0);
     const int before = allocation_attempts;
     assert(
         runner.ensure_device_run_result_region(
-            NativeRunIdentity{0, 1, 1, 0}, prepared.kernel_args, requested_native_result()
+            NativeRunIdentity{1, 1, UINT32_MAX}, prepared.kernel_args, requested_native_result()
         ) != 0
     );
     assert(allocation_attempts == before);
@@ -1900,14 +1992,40 @@ static void check_result_prepare_refusal() {
     for (int retry = 0; retry < 2; ++retry) {
         prepared.resources_owned = true;
         assert(runner.ensure_device_run_result_region(id, prepared.kernel_args, requested_native_result()) == 0);
-        assert(runner.result_initialized());
+        assert(prepared.kernel_args.run_result->lease.initialized());
         assert(runner.slot_persistent_args(0).staged_launch_metadata.size() == 0);
         runner.abandon_prepared_execution(prepared);
         assert(runner.slot_persistent_args(0).staged_launch_metadata.size() == 0);
     }
-    runner.release_result();
+    assert(runner.release_device_run_result(prepared.kernel_args.run_result, true) == 0);
     runner.finish();
 }
+// A failed DMA may already have written the flag. Neither outcome may
+// leave a pending request in the next execution's result allocation.
+static void check_cancel_reuse(bool transfer_error) {
+    ProbeRunner runner;
+    runner.initialize();
+    Runtime runtime;
+    const NativeRunIdentity id{1, 1, 0};
+    auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
+    assert(runner.ensure_device_run_result_region(id, prepared->kernel_args, requested_native_result()) == 0);
+    auto *original = static_cast<NativeInvocationResultStorage *>(prepared->kernel_args.run_result->lease.device_ptr());
+    DeviceRunnerBase::ActiveExecution active(std::move(prepared), LaunchProgress::Complete);
+    if (transfer_error) fail_cancel_after_write = &original->peer_cancel_requested;
+    assert(runner.request_peer_cancel(active) == (transfer_error ? -786 : 0));
+    fail_cancel_after_write = nullptr;
+    assert(original->peer_cancel_requested != 0);
+    assert(runner.release_device_run_result(active.prepared->kernel_args.run_result, true) == 0);
+    KernelArgsHelper next;
+    assert(runner.ensure_device_run_result_region(NativeRunIdentity{1, 2, 0}, next, requested_native_result()) == 0);
+    auto *successor = static_cast<NativeInvocationResultStorage *>(next.run_result->lease.device_ptr());
+    assert(successor->peer_cancel_requested == 0);
+    assert(runner.request_peer_cancel(active) == PTO_RUNTIME_ERR_INVALID_STATE);
+    assert(successor->peer_cancel_requested == 0);
+    assert(runner.release_device_run_result(next.run_result, true) == 0);
+    runner.finish();
+}
+
 // Result backing is cold-initialized, never restored by a recorded Host DMA.
 // Failed initialization must not make allocator bytes observable as a result.
 static void check_result_publication(bool has_caller, int failure_step) {
@@ -1922,41 +2040,41 @@ static void check_result_publication(bool has_caller, int failure_step) {
     Runtime runtime;
     runtime.dev = {};
     runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&runtime.host_shared_state_);
-    const NativeRunIdentity id{1, 1, 1, 0};
+    const NativeRunIdentity id{1, 1, 0};
     auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
     if (has_caller) prepared->caller_stream = caller;
     auto &slot = runner.slot_persistent_args(0);
     fail_result_initialization = true;
     assert(runner.ensure_device_run_result_region(id, prepared->kernel_args, requested_native_result()) == -785);
     assert(prepared->kernel_args.args.run_result_data_base == 0);
-    assert(!runner.result_initialized());
+    const auto owner = prepared->kernel_args.run_result;
+    assert(owner && !owner->lease.initialized());
     // The allocator's uninitialized bytes can even forge success for this call.
     DeviceRunResultRegion forged{};
-    forged.published = id.run_epoch;
     forged.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
-    std::memcpy(runner.result_region_ptr(), &forged, sizeof(forged));
+    std::memcpy(owner->lease.device_ptr(), &forged, sizeof(forged));
     const int failed_copies = copies;
-    assert(runner.read_device_run_result(0, id.run_epoch) == 0);
+    assert(runner.read_device_run_result(owner) == 0);
     assert(copies == failed_copies);
-    assert(runner.device_run_result_read_status(0, id.run_epoch) == RunRecordRead::NotAttempted);
-    assert(runner.device_run_terminal(0, id.run_epoch).state == DeviceRunTerminalState::Undecided);
+    assert(runner.device_run_result_read_status(owner) == RunRecordRead::NotAttempted);
+    assert(runner.device_run_terminal(owner).state == DeviceRunTerminalState::Undecided);
     fail_result_initialization = false;
     assert(runner.ensure_device_run_result_region(id, prepared->kernel_args, requested_native_result()) == 0);
-    assert(runner.result_initialized());
+    assert(owner->lease.initialized());
     const auto *result =
         reinterpret_cast<const NativeInvocationResultStorage *>(prepared->kernel_args.args.run_result_data_base);
     const NativeInvocationResultStorage zero{};
     assert(std::memcmp(result, &zero, sizeof(zero)) == 0);
     assert(slot.staged_launch_metadata.size() == 0);
-    assert(runner.read_device_run_result(0, id.run_epoch) == 0);
-    assert(runner.device_run_result_read_status(0, id.run_epoch) == RunRecordRead::Ok);
-    assert(runner.device_run_terminal(0, id.run_epoch).state == DeviceRunTerminalState::Undecided);
+    assert(runner.read_device_run_result(owner) == 0);
+    assert(runner.device_run_result_read_status(owner) == RunRecordRead::Ok);
+    assert(runner.device_run_terminal(owner).state == DeviceRunTerminalState::Undecided);
     assert(prepare_test_packet(prepared->kernel_args, runtime, runner.allocator(), slot) == 0);
     auto outcome = runner.launch_execution(std::move(prepared), NativeRunExecutionTestPeer::mint(id));
     assert(syncs == 0);
     if (failure_step != 0) {
         assert(outcome.rc == -777 && outcome.progress == LaunchProgress::Partial);
-        assert(runner.result_initialized());
+        assert(owner->lease.initialized());
     } else {
         assert(outcome.rc == 0 && outcome.progress == LaunchProgress::Complete);
         assert(trace.front() == "publish");
@@ -1964,12 +2082,12 @@ static void check_result_publication(bool has_caller, int failure_step) {
     }
     if (outcome.active != nullptr) outcome.active->prepared->kernel_args.release_run_view();
     // Capacity reuse cannot overwrite an earlier call's unconsumed observation.
-    assert(runner.prepare_run_storage(0) == 0);
+    assert(runner.prepare_run_storage(0, /*caller_owned=*/false) == 0);
     KernelArgsHelper next;
-    assert(runner.ensure_device_run_result_region(NativeRunIdentity{2, 1, 2, 0}, next, requested_native_result()) == 0);
+    assert(runner.ensure_device_run_result_region(NativeRunIdentity{1, 2, 0}, next, requested_native_result()) == 0);
     assert(next.args.run_result_data_base != reinterpret_cast<uint64_t>(result));
-    runner.release_result(2);
-    runner.release_result();
+    assert(runner.release_device_run_result(next.run_result, true) == 0);
+    assert(runner.release_device_run_result(owner, true) == 0);
     runner.finish();
 }
 static void check_timing_prepare_refusal() {
@@ -1977,7 +2095,7 @@ static void check_timing_prepare_refusal() {
     ProbeRunner runner;
     runner.initialize();
     Runtime runtime;
-    const NativeRunIdentity id{1, 1, 1, 0};
+    const NativeRunIdentity id{1, 1, 0};
     DeviceRunnerBase::PreparedExecution prepared(id, runtime, CallConfig{}, 0);
     fail_allocation = allocation_attempts + 1;
     assert(runner.ensure_device_wall_buffer(0, prepared.kernel_args) == 0);
@@ -2011,7 +2129,7 @@ static void check_timing_publication(int fault) {
     Runtime runtime;
     runtime.dev = {};
     runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&runtime.host_shared_state_);
-    const NativeRunIdentity id{1, 1, 1, 0};
+    const NativeRunIdentity id{1, 1, 0};
     auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
     prepared->caller_stream = caller;
     auto &slot = runner.slot_persistent_args(0);
@@ -2126,7 +2244,6 @@ public:
         chip_callable_buffers_[1].refcount = 2;
     }
     void add_unrelated_callable() { callables_.emplace(2, CallableState{}); }
-    void *result_address(uint64_t epoch = 1) const { return result_region_snapshot(epoch, 0).device_ptr; }
     void *idle_result_address() const { return idle_result_device_ptr(); }
     void *shared_state_address() const { return submission_storage_[0]->args.shared_state; }
     int finish_common() { return finalize_common(); }
@@ -2139,7 +2256,7 @@ public:
         max_block_dim_ = block_dim_ = 1;
         if (!borrowed) {
             assert(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM) == 0);
-            // Program owns its persistent pair, including A5's fixed pair.
+            // Program owns its bootstrap streams.
             assert(rtStreamCreate(&stream_aicpu_, 0) == 0);
             assert(rtStreamCreate(&stream_aicore_, 0) == 0);
         }
@@ -2224,8 +2341,8 @@ static void check_capture_host_effect_refusal() {
     assert(storage != nullptr);
     std::memset(storage, 0, get_runtime_size());
     CallConfig config;
-    config.aicpu_thread_num = 2;
-    NativeRunDescriptor descriptor{0, 0, 1, 1, 1, 1};
+    config.set_outer_calendar_hash(0);
+    NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     for (auto direction : {ArgDirection::OUT, ArgDirection::INOUT}) {
         runner.install_host_effect(direction);
         const auto before = std::make_tuple(submits, syncs, copies, allocation_attempts);
@@ -2293,18 +2410,13 @@ static void check_standalone_collector_close(const std::string &scenario) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    config.aicpu_thread_num = 2;
-    for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-        config.runtime_env.ring_task_window[ring] = 4;
-        config.runtime_env.ring_heap[ring] = 1024;
-        config.runtime_env.ring_dep_pool[ring] = 4;
-    }
-    const NativeRunDescriptor descriptor{0, 0, 1, 1, 1, 1};
+    config.set_outer_calendar_hash(0);
+    const NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     assert(simpler_prepare_run(runner, storage, 1, &args, &config, &descriptor) == 0);
     // Inject the close failure after private worker initialization completes.
     sync_error = -739;
     std::weak_ptr<const PreparedRunResources> prepared_lifetime =
-        static_cast<NativeRunContext<DeviceRunnerBase> *>(storage)->prepared_execution->prepared_resources;
+        static_cast<NativeRunContext<DeviceRunnerBase> *>(storage)->prepared_execution->prepared_use->resources();
     if (scenario.rfind("unused", 0) == 0) {
         sync_error = 0;
         assert(simpler_finalize_run(runner, storage) == 0);
@@ -2459,9 +2571,9 @@ static void check_retained_submission_storage(bool grow) {
     Runtime runtime;
     runtime.dev = {};
     runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&runtime.host_shared_state_);
-    const NativeRunIdentity id{1, 1, 1, 0};
+    const NativeRunIdentity id{1, 1, 0};
     auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
-    assert(runner.prepare_run_storage(0) == 0);
+    assert(runner.prepare_run_storage(0, /*caller_owned=*/true) == 0);
     auto old = runner.submission();
     assert(old->fence->prepare_resources() == 0);
     assert(old->caller_order->prepare_resources() == 0);
@@ -2470,19 +2582,22 @@ static void check_retained_submission_storage(bool grow) {
     assert(prepare_test_packet(prepared->kernel_args, runtime, runner.allocator(), old->args) == 0);
     std::memset(old->args.runtime_upload_source, 0x5a, old->args.runtime_upload_bytes);
     assert(runner.retain_prepared_run_resources(*prepared, 0) == 0);
-    auto retained = prepared->prepared_resources;
+    auto use = prepared->prepared_use;
+    auto retained = use->resources();
+    const auto result = prepared->kernel_args.run_result;
     prepared.reset();
     for (auto fact :
          {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::CopybackReturned,
           WorkspaceManager::RunFact::BindingsReleased, WorkspaceManager::RunFact::ContextDestroyed})
-        runner.note_workspace_run_fact(id, fact);
+        runner.note_prepared_run_fact(use, fact);
+    use.reset();
     void *old_source = old->args.runtime_upload_source;
     void *old_device = old->args.shared_state;
-    void *old_result = runner.result_region_ptr(1);
+    void *old_result = result->lease.device_ptr();
     const auto old_source_bytes = old->args.runtime_upload_bytes;
     std::weak_ptr<PreparedSubmissionStorage> old_weak = old;
     old.reset();
-    assert(runner.prepare_run_storage(0) == 0);
+    assert(runner.prepare_run_storage(0, /*caller_owned=*/true) == 0);
     auto current = runner.submission();
     assert(current != old_weak.lock());
     KernelArgsHelper next_args;
@@ -2492,7 +2607,7 @@ static void check_retained_submission_storage(bool grow) {
         assert(current->args.staged_launch_metadata.prepare(&region, 1) == 0);
     }
     assert(
-        runner.ensure_device_run_result_region(NativeRunIdentity{2, 1, 2, 0}, next_args, requested_native_result()) == 0
+        runner.ensure_device_run_result_region(NativeRunIdentity{1, 2, 0}, next_args, requested_native_result()) == 0
     );
     assert(prepare_test_packet(next_args, runtime, runner.allocator(), current->args) == 0);
     assert(current->args.runtime_upload_source != old_source);
@@ -2507,8 +2622,8 @@ static void check_retained_submission_storage(bool grow) {
     current.reset();
     retained.reset();
     // Observation retains its backing independently of the external resource lease.
-    runner.release_result();
-    runner.release_result(2);
+    assert(runner.release_device_run_result(result, true) == 0);
+    assert(runner.release_device_run_result(next_args.run_result, true) == 0);
     // A failed event destroy must not free any of its argument backing.
     failed_destroy_event = &tokens[16 + next_event - 1];
     assert(runner.reclaim_workspace_obsolete() == -778);
@@ -2539,26 +2654,28 @@ static void check_retained_temporary_storage(bool grow) {
     Runtime runtime;
     runtime.dev = {};
     runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&runtime.host_shared_state_);
-    const NativeRunIdentity id{1, 1, 1, 0};
+    const NativeRunIdentity id{1, 1, 0};
     auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
     void *old = nullptr;
     size_t capacity = 0;
     assert(runner.acquire_retained_temp(0, 128, &old, &capacity) == 0);
     std::memset(old, 0x5a, 128);
     assert(runner.retain_prepared_run_resources(*prepared, 0) == 0);
-    auto retained = prepared->prepared_resources;
+    auto use = prepared->prepared_use;
+    auto retained = use->resources();
     prepared.reset();
-    NativeRunIdentity stale = id;
-    ++stale.dispatch_id;
+    auto stale = std::make_shared<PreparedRunUse>(retained);
     for (auto fact :
          {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::CopybackReturned,
           WorkspaceManager::RunFact::BindingsReleased, WorkspaceManager::RunFact::ContextDestroyed})
-        runner.note_workspace_run_fact(stale, fact);
+        runner.note_prepared_run_fact(stale, fact);
+    stale.reset();
     assert(runner.pending_prepared_uses() == 1);
     for (auto fact :
          {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::CopybackReturned,
           WorkspaceManager::RunFact::BindingsReleased, WorkspaceManager::RunFact::ContextDestroyed})
-        runner.note_workspace_run_fact(id, fact);
+        runner.note_prepared_run_fact(use, fact);
+    use.reset();
     assert(runner.pending_prepared_uses() == 0);
     void *next = nullptr;
     assert(runner.acquire_retained_temp(0, grow ? 4096 : 128, &next, &capacity) == 0);
@@ -2579,6 +2696,7 @@ static void check_retained_temporary_storage(bool grow) {
 static int check_capture_submission(bool borrowed, int fault) {
     owned_close_active = !borrowed;
     next_stream = next_event = submits = syncs = copies = 0;
+    private_upload_streams.clear();
     fail_at = sync_error = 0;
     capture = false;
     const auto allocations_before = live_allocations;
@@ -2597,13 +2715,8 @@ static int check_capture_submission(bool borrowed, int fault) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    config.aicpu_thread_num = 2;
-    for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
-        config.runtime_env.ring_task_window[ring] = 4;
-        config.runtime_env.ring_heap[ring] = 1024;
-        config.runtime_env.ring_dep_pool[ring] = 4;
-    }
-    NativeRunDescriptor descriptor{0, 0, 1, 1, 1, 1};
+    config.set_outer_calendar_hash(0);
+    NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     if (!borrowed) {
         const auto before = std::make_tuple(submits, syncs, copies, allocation_attempts);
         assert(
@@ -2614,6 +2727,12 @@ static int check_capture_submission(bool borrowed, int fault) {
     const auto prior_exchanges = capture_mode_exchanges;
     const auto prepare = borrowed ? simpler_prepare_caller_run : simpler_prepare_run;
     assert(prepare(&runner, storage, 1, &args, &config, &descriptor) == 0);
+    std::vector<void *> expected_uploads;
+    const bool snapshot =
+        std::strcmp(get_platform(), "a5") == 0 && std::strcmp(SIMPLER_RUNTIME_NAME, "host_build_graph") == 0;
+    if (borrowed && snapshot)
+        expected_uploads.push_back(runner.kernel_execution_state().hidden_stream(KernelStreamKind::Aicpu));
+    assert(private_upload_streams == expected_uploads);
     assert(capture_mode_exchanges == prior_exchanges);
     assert(capture_mode == ACL_MODEL_RI_CAPTURE_MODE_GLOBAL);
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(storage);
@@ -2638,7 +2757,8 @@ static int check_capture_submission(bool borrowed, int fault) {
 
     capture_kernel_packet = borrowed && runtime_launch_entry_args_plan(*state->runtime).supported;
     const bool rts_args = state->prepared_execution->kernel_args.uses_rts_runtime_args();
-    const auto retained = std::weak_ptr<const PreparedRunResources>(state->prepared_execution->prepared_resources);
+    const auto retained =
+        std::weak_ptr<const PreparedRunResources>(state->prepared_execution->prepared_use->resources());
     const int sync_count = syncs;
     int copyback_count = copyback_calls;
     const int resets = force_resets + normal_reset_calls;
@@ -2650,6 +2770,7 @@ static int check_capture_submission(bool borrowed, int fault) {
     fail_at = fault;
     const int rc = simpler_submit_run_on_stream(&runner, storage, caller);
     assert(rc == (fault == 0 ? 0 : -777));
+    assert(private_upload_streams == expected_uploads);
     assert(syncs == sync_count && force_resets + normal_reset_calls == resets);
     const int recorded_submits = submits;
     if (fault == 0) {
@@ -2663,6 +2784,8 @@ static int check_capture_submission(bool borrowed, int fault) {
             (std::vector<std::string>(first_order, trace.end()) ==
              std::vector<std::string>{"record", "wait", "core", "record", "cpu", "wait", "record", "record"})
         );
+        if (std::strcmp(get_platform(), "a5") == 0)
+            assert(state->active_execution->prepared->device_progress.state() == RunProgressState::Idle);
         assert(simpler_poll_run(&runner, storage) == SIMPLER_NATIVE_RUN_POLL_ERROR);
         assert(simpler_wait_run(&runner, storage) == PTO_RUNTIME_ERR_UNSUPPORTED);
     } else {
@@ -2677,7 +2800,7 @@ static int check_capture_submission(bool borrowed, int fault) {
         void *next = std::aligned_alloc(get_runtime_alignment(), get_runtime_size());
         assert(next != nullptr);
         std::memset(next, 0, get_runtime_size());
-        descriptor.run_epoch = descriptor.dispatch_id = 2;
+        descriptor.dispatch_id = 2;
         assert(simpler_prepare_run(&runner, next, 1, &args, &config, &descriptor) == 0);
         assert(copyback_calls == copyback_count);
         assert(simpler_finalize_run(&runner, next) == 0);
@@ -2711,7 +2834,7 @@ static void check_submission_resource_binding() {
     ProbeRunner runner;
     runner.initialize();
     Runtime runtime;
-    const NativeRunIdentity id{1, 1, 1, 0};
+    const NativeRunIdentity id{1, 1, 0};
     DeviceRunnerBase::PreparedExecution prepared(id, runtime, CallConfig{}, 0);
     const auto before = std::make_tuple(allocation_attempts, next_event, next_stream, submits);
     current_rts_context = &tokens[62];
@@ -2768,6 +2891,8 @@ int main(int argc, char **argv) {
     check_level_publication(true);
     check_capture_host_effect_refusal();
     check_result_prepare_refusal();
+    check_cancel_reuse(false);
+    check_cancel_reuse(true);
     for (bool has_caller : {false, true})
         for (int failure_step : {0, 1, 2, 3})
             check_result_publication(has_caller, failure_step);

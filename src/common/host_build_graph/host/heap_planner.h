@@ -32,6 +32,9 @@ struct HeapBuffer {
 };
 
 struct HeapPlanOptions {
+    // The raw fallback's required span includes the caller's device alignment.
+    static HeapPlanOptions for_bind(uint64_t raw_required_bytes, uint64_t device_capacity);
+
     bool respect_early_dispatch{false};
     // Bounds on the estimate for the ancestry matrix, owned ancestry rows, buffer records and lifetimes,
     // and on placement conflict checks. The memory estimate excludes auxiliary containers. Zero disables the bound.
@@ -48,9 +51,7 @@ struct HeapPlanStats {
     uint64_t plan_ns{0};
     uint64_t estimated_host_bytes{0};  // Includes estimated space for work refused before allocation.
     bool fell_back_to_raw{false};
-    // Per-task flag (1 = task accesses a heap buffer whose physical storage overlaps
-    // a strictly-earlier buffer in the same run). Empty when no reuse occurred.
-    std::vector<uint8_t> task_observe_cache;
+    bool placement_cache_hit{false};
 };
 
 // Split a contiguous allocation range [base, end) into per-tensor buffers at the
@@ -69,7 +70,7 @@ const HeapBuffer *find_heap_buffer(const std::vector<HeapBuffer> &buffers, uint6
 // or would grow the heap.
 bool pack_graph_heap(
     std::vector<HeapBuffer> &buffers, const std::vector<std::vector<int32_t>> &fanins,
-    const std::vector<uint8_t> &ed_flags, uint64_t &peak_out, std::vector<uint8_t> *task_observe_cache = nullptr,
+    const std::vector<uint8_t> &ed_flags, uint64_t &peak_out,
     uint64_t max_conflict_checks = kDefaultHeapPlannerMaxConflictChecks
 );
 
@@ -80,5 +81,13 @@ bool pack_graph_heap(
 bool plan_and_rewrite_host_heap(
     OrchestratorState &orch, int32_t total_tasks, const HeapPlanOptions &options = {}, HeapPlanStats *stats = nullptr
 );
+
+// Test seam only: invoke `fn(ctx)` once a cache lookup returns a retained placement
+// snapshot (outside the cache mutex), before the caller consumes the snapshot.
+// Production never installs a hook; pass nullptr to clear. Clearing the hook does
+// not wait for already-dispatched callbacks, so callers must join or quiesce all
+// threads running plan_and_rewrite_host_heap() before clearing the hook and
+// destroying `ctx`.
+void set_placement_cache_after_lookup_hook_for_test(void (*fn)(void *), void *ctx);
 
 }  // namespace simpler::hbg

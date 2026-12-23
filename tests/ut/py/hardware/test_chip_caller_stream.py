@@ -18,7 +18,12 @@ from pathlib import Path
 import pytest
 
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
-from tests.ut.py.hardware.test_kernel_mode_c_api import _CallerContexts, _load
+from tests.ut.py.hardware.test_kernel_mode_c_api import (
+    _CallerContexts,
+    _load,
+    _require_assertions_enabled,
+    _reset_caller_device,
+)
 
 _ROOT = Path(__file__).resolve().parents[4]
 
@@ -32,7 +37,7 @@ def _allocate_device(worker, lib, nbytes, borrowed):
     return allocation.value
 
 
-def _cleanup(worker, lib, contexts, device_buffers, host_buffers, streams):
+def _cleanup(worker, lib, device, contexts, device_buffers, host_buffers, streams):
     worker._close_chip_run_lane()
     for address in device_buffers:
         if contexts is not None:
@@ -54,6 +59,7 @@ def _cleanup(worker, lib, contexts, device_buffers, host_buffers, streams):
             assert lib.aclrtDestroyStream(stream) == 0
     if contexts is not None:
         contexts.close()
+        _reset_caller_device(lib, device)
     else:
         worker.finalize()
 
@@ -74,7 +80,7 @@ def _prepare_callable(worker, contexts, callable_image):
     assert worker.register_callable(callable_image) == 0
 
 
-def _run(arch, runtime, device, depth, borrowed):
+def _run(arch, runtime, device, borrowed):
     from _task_interface import _ChipWorker  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         AddressSpace,
@@ -93,8 +99,8 @@ def _run(arch, runtime, device, depth, borrowed):
         lib.rtSetDevice.argtypes = [ctypes.c_int]
         assert lib.rtSetDevice(device) == 0
         contexts = _CallerContexts(lib, device)
+        contexts.open_alternate()
     worker = _ChipWorker()
-    worker.configure_launch_depth(depth)
     worker.init(
         str(base / "libhost_runtime.so"),
         str(base / "libaicpu_kernel.so"),
@@ -158,7 +164,9 @@ def _run(arch, runtime, device, depth, borrowed):
                     )
                     == 0
                 )
-            run = worker._submit_chip_run_direct(0, args, CallConfig(), caller_stream=stream.value)
+            cfg = CallConfig()
+            cfg.outer_calendar_hash = 0
+            run = worker._submit_chip_run_direct(0, args, cfg, caller_stream=stream.value)
             assert run.launched
             runs.append(run)
             # This test probes native admission directly. These handles bridge
@@ -223,11 +231,10 @@ def _run(arch, runtime, device, depth, borrowed):
         # initialization and admission path is not under test here.
         handle_owner._chip_worker = None
         handle_owner._lifecycle = _Lifecycle.CLOSED
-        _cleanup(worker, lib, contexts, device_buffers, host_buffers, streams)
+        _cleanup(worker, lib, device, contexts, device_buffers, host_buffers, streams)
 
 
 @pytest.mark.parametrize("borrowed", [False, True])
-@pytest.mark.parametrize("depth", [1, 2])
 @pytest.mark.parametrize(
     ("arch", "runtime"),
     [
@@ -236,7 +243,7 @@ def _run(arch, runtime, device, depth, borrowed):
         for runtime in ("host_build_graph", "tensormap_and_ringbuffer")
     ],
 )
-def test_direct_chip_submit_orders_caller_work(arch, runtime, depth, borrowed, request):
+def test_direct_chip_submit_orders_caller_work(arch, runtime, borrowed, request):
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     result = subprocess.run(
         [
@@ -246,7 +253,6 @@ def test_direct_chip_submit_orders_caller_work(arch, runtime, depth, borrowed, r
             arch,
             runtime,
             device,
-            str(depth),
             str(int(borrowed)),
         ],
         cwd=_ROOT,
@@ -259,4 +265,5 @@ def test_direct_chip_submit_orders_caller_work(arch, runtime, depth, borrowed, r
 
 
 if __name__ == "__main__":
-    _run(sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), bool(int(sys.argv[5])))
+    _require_assertions_enabled()
+    _run(sys.argv[1], sys.argv[2], int(sys.argv[3]), bool(int(sys.argv[4])))

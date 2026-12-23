@@ -181,7 +181,9 @@ inputs are ready. A PE loads each input Tile once for its Q0/Q1 or K/V
 projections. The paired Gate/up path shares its input Tile in the same
 way. Each projection uses its own FP32 accumulator and keeps its K-block
 rounding order. TLOAD reads the input and strided weights from their deployed
-Local SRAM views. The peak Tile allocation is eight slots and 40 KiB per PE.
+Local SRAM views. The paired projection uses five private LINX Tiles per PE at peak.
+The M32 weight Tile occupies 8 KiB, the N8 input Tile occupies 2 KiB, and
+three 128-byte M32 accumulator Tiles hold the two outputs and the prior sum.
 QKV and vocabulary consumers reuse the raw BF16 rows
 on their own Core when the Down archive is local. The first core packs each PE's BF16 rows independently and
 sends one carry for both projections. Fragment lengths travel in the shared
@@ -267,7 +269,7 @@ module=examples.wse.host_build_graph.qwen3_1_7b_decode
   for case_name in primary alternate; do
     run="$output/$case_name"
     python -m "$module.run" --model "$model" --reference "$reference" \
-      --case "$case_name" --level 2 --out "$run"
+      --case "$case_name" --enable-chip-swimlane 2 --out "$run"
     python -m "$module.reference" compare --reference "$reference/$case_name.safetensors" \
       --actual "$run/actual.safetensors" --output "$run/accuracy.json"
   done
@@ -279,67 +281,58 @@ module=examples.wse.host_build_graph.qwen3_1_7b_decode
 
 ## Inspect memory and PE execution
 
-Use the [WSE memory capture tools](../../../../src/wse/docs/sram.md#trace-application-memory-in-wsesim)
-on a Linux AArch64 host with the DynamoRIO SDK and an activated project environment.
-The same launch captures the PE calendar, memory operands and executed synchronization
-word values. Build the native client once.
+The runner accepts the same three switches as wsesim scene tests. Each is optional.
+
+| Switch | Records |
+| ------ | ------- |
+| `--enable-chip-swimlane 2` | PE execution, calendar dependencies and Group release. Level 1 records execution, and level 3 adds scheduler detail. |
+| `--enable-memory-trace` | Application Local, Remote and GM accesses, including scalar, Tile and DMA traffic. |
+| `--enable-sync-trace` | Kernel synchronization SRAM accesses and observed word values. |
+
+Memory and kernel synchronization capture use the DynamoRIO SDK on Linux AArch64.
+Set `DYNAMORIO_ROOT` to the SDK or put its `bin64/drrun` on `PATH`. The runner builds
+the collector and launches the workload once. Chip-only profiling runs directly.
 
 ```bash
-cmake -S src/wse/platform/sim/memory_trace -B build/wse-memory-client \
-  -DDynamoRIO_DIR="$DYNAMORIO_ROOT/cmake"
-cmake --build build/wse-memory-client
+run="$output/full-memory-sync"
+python -m "$module.run" --model "$model" --reference "$reference" --case primary --out "$run" \
+  --enable-chip-swimlane 2 --enable-memory-trace --enable-sync-trace
 ```
 
-For an initial capture, save layer 0's state after its embedding and QKV tasks,
-then record its Attention tasks. Inspect the reads of GM K/V and writes to
-PE-local KV pages. Set `run` to a new directory for each recording.
+Open `$run/merged_swimlane.json` in Perfetto and `$run/wse_memory_report.html` in a browser.
+A full 28-layer capture can be large. One primary decode recorded 24.8 GB of raw data
+for 788 tasks and 12,281 PE invocations. Polling and host scheduling affect its size.
+
+Use `$run/phase_names.json` to choose a task. In this calendar, T1 projects QKV
+for layer 0, KV head 0. T10 runs Attention for layer 0, KV head 1. Export each
+task separately from the same recording.
 
 ```bash
-capture_tasks=()
-capture_decode() {
-  local run=$1
-  shift
-  python -m simpler_setup.tools.wse.memory_capture --mode all --sync "${capture_tasks[@]}" \
-    --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
-    --client build/wse-memory-client/libwse_memory_trace.so "$run" -- \
-    "$VIRTUAL_ENV/bin/python" -m "$module.run" --model "$model" --reference "$reference" \
-    --case primary --level 2 --out "$run" "$@" || return
-  python -m simpler_setup.tools.swimlane_converter "$run/chip_swimlane_records.json" \
-    --func-names "$run/name_map_qwen.json" -o "$run/merged_swimlane.json" || return
-  python -m simpler_setup.tools.wse.memory_report "$run"
-}
-python -m "$module.run" --model "$model" --reference "$reference" --case primary \
-  --layer 0 --stages 0:2 --save-state "$output/attention-input.safetensors" --out "$output/prepare-attention"
-capture_decode "$output/layer0-attention" --layer 0 --stages 2:3 --state "$output/attention-input.safetensors"
+(
+  set -e
+  for task in 1 10; do
+    python -m simpler_setup.tools.wse.memory_capture --task "$task" "$run"
+    view="${run}-task-${task}"
+    python -m simpler_setup.tools.swimlane_converter "$view/chip_swimlane_records.json" \
+      --func-names "$run/name_map_qwen.json"
+    python -m simpler_setup.tools.wse.memory_report "$view"
+  done
+)
 ```
 
-For a complete 28-layer decode, select tasks 1 and 9 to measure QKV weight
-TLOADs and Attention accesses for layer 0, KV head 0. Use `phase_names.json`
-to identify other task IDs. The swimlane includes all kernel execution intervals.
-Remote byte totals and observed synchronization words cover the selected tasks;
-Host transfers cover the whole run.
+Open `wse_memory_report.html` or load `merged_swimlane.json` in Perfetto from
+either `full-memory-sync-task-1/` or `full-memory-sync-task-10/`. Both views
+retain the full PE execution timeline, Host transfers and capture ID. Each
+view's `memory_accesses.json` contains measured PE traffic and kernel sync
+for its selected task. Durations describe the instrumented CPU simulation.
 
-```bash
-capture_tasks=(--task 1 --task 9)
-capture_decode "$output/full-qkv-attention-head0"
-```
-
-An unfiltered `--mode all --sync` run reached the kernel's 60-second archive
-wait timeout after recording about 736 MiB. That partial recording cannot
-establish whole-model traffic. Use task selection to investigate additional
-operators. Durations in the instrumented swimlane include simulator execution,
-host scheduling and instrumentation overhead.
-
-Open `wse_memory_report.html` to replay Host copies and measured Local, Remote and GM
-accesses. Open `merged_swimlane.json` in Perfetto to inspect PE execution and its
-same-run memory and synchronization events. The converter uses the model's
-`name_map_qwen.json` for task, layer and head names. The capture directory contains:
-
-- `memory_annotations.json` declares exact byte ranges for BF16 weight shards, activation scratch, local and global KV, and runtime/synchronization data. Host-origin labels identify uploaded regions, including the initialized KV cache.
-- `memory_access_records.jsonl` contains the raw observations; `memory_accesses.json` contains the decoded memory accesses. These files can be processed again with the same public converter and report commands.
-- `layout.json` describes deployed addresses, weight slices and scratch fields. `wse_sram.json` records physical windows and runtime reserves.
-- `phase_names.json` maps task IDs to model stages. `calendar.json` records each PE's scheduled tasks and dependencies.
-- `actual.safetensors` contains model outputs. For a full decode the reference comparison produces `accuracy.json`.
+Each export also writes `$run/memory_summary.json` with whole-run traffic by
+actor and path, PE invocation counts and kernel sync access counts. The source
+directory keeps `memory_access_records.jsonl` for other offline views.
+`memory_annotations.json` names the weight, activation, KV and synchronization
+ranges. `layout.json` describes weight placement and scratch fields, and
+`wse_sram.json` records the simulator windows and runtime reserves.
+`calendar.json` records the tasks and dependencies for each PE.
 
 For a diagnostic starting mid-layer, run the preceding stages with `--save-state`
 and pass that snapshot to `--state` on the next run.

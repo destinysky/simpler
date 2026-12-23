@@ -17,6 +17,7 @@
 
 #include "common/unified_log.h"
 #include "common/kernel_args.h"
+#include "common/execution_gate.h"
 #include "common/platform_config.h"
 #include "aicpu/platform_entry_args.h"
 #include "aicpu/runtime_launch_view.h"
@@ -27,6 +28,7 @@
 #include "aicpu/device_log.h"
 #include "aicpu/device_phase_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/device_time.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/pmu_collector_aicpu.h"
@@ -39,7 +41,7 @@
 
 // Device timing capture: KernelArgs.device_wall_data_base addresses a fixed
 // header followed by per-thread phase records and an optional task-timing tail.
-// Every surviving simpler_aicpu_exec thread writes its own phase slot with
+// Every surviving simpler_aicpu_exec_abi2 thread writes its own phase slot with
 // plain stores. The final thread publishes whether the tail was used, allowing
 // the host to skip that D2H when no task was tagged.
 
@@ -140,9 +142,29 @@ static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntr
     return rc;
 }
 
-extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *arg) {
+static ExecutionGateOutcome enter_execution_gate(const KernelArgs &args) {
+    if (args.execution_gate_address == 0) {
+        return args.execution_gate_identity == 0 && args.execution_gate_generation == 0 ? ExecutionGateOutcome::Go :
+                                                                                          ExecutionGateOutcome::Invalid;
+    }
+    if (args.execution_gate_address % alignof(ExecutionGateRecord) != 0) return ExecutionGateOutcome::Invalid;
+    auto *gate = reinterpret_cast<ExecutionGateRecord *>(args.execution_gate_address);
+    cache_invalidate_range(&gate->header, sizeof(gate->header));
+    const auto outcome = execution_gate_outcome(
+        gate->header.version, gate->header.decision, gate->header.identity, gate->header.generation,
+        args.execution_gate_identity, args.execution_gate_generation
+    );
+    __atomic_store_n(&gate->aicpu.outcome, static_cast<uint32_t>(outcome), __ATOMIC_RELEASE);
+    cache_flush_range(&gate->aicpu, sizeof(gate->aicpu));
+    return outcome;
+}
+
+extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(void *arg) {
     if (arg == nullptr) return -1;
     auto *args = static_cast<KernelArgs *>(arg);
+    const auto gate = enter_execution_gate(*args);
+    if (gate == ExecutionGateOutcome::Cancel) return 0;
+    if (gate != ExecutionGateOutcome::Go) return -1;
     RuntimeLaunchView runtime_view;
     auto *runtime = runtime_view.bind(*args);
     const bool rejected_payload = runtime == nullptr;
@@ -154,7 +176,6 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
     NativeInvocationEntry invocation{
         runtime->get_aicpu_launch_count(),
         args->run_result_data_base,
-        args->run_result_epoch,
         aicpu_begin_native_invocation,
         aicpu_reset_execution_entry,
         aicpu_finish_native_invocation,
@@ -165,7 +186,12 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
             return restore_hbg_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
         },
         runtime_view.execution_image_bytes(),
-        rejected_payload ? -1 : 0
+        rejected_payload ? -1 : 0,
+        args->dfx_execution_control,
+        args->dfx_recording_key,
+        args->dfx_enabled_features,
+        configure_dfx_execution_aicpu,
+        aicpu_finish_dfx_execution
     };
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
@@ -182,14 +208,14 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
                 if (image_rc != 0) {
                     // Admission succeeded, so an effective participant owns
                     // cancellation. Its finish contribution follows retirement.
-                    if (index == count - 1) (void)abort_aicore_startup(runtime, args->regs, args->run_result_epoch);
+                    if (index == count - 1) (void)abort_aicore_startup(runtime, args->regs);
                     return image_rc;
                 }
             }
             return execute_platform_task(arg, runtime, runtime_view.entry_args());
         },
         [runtime, args] {
-            (void)abort_aicore_startup(runtime, args->regs, args->run_result_epoch);
+            (void)abort_aicore_startup(runtime, args->regs);
         },
         [] {
             return platform_aicpu_affinity_bind_thread(nullptr);
@@ -200,11 +226,9 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
 /**
  * AICPU per-device init entry point.
  *
- * Launched at worker init (before any register_callable / exec), this latches
- * the per-device invariants into the resident AICPU SO globals. It is launched
- * again only when first-use provisioning adds an async-DMA workspace. Because
- * the inner SO stays dlopen'd across launches, the latest values survive every
- * subsequent per-task launch.
+ * Worker init publishes the device configuration and SDMA address before
+ * registering or executing any callable. The resident AICPU SO retains these
+ * values across task launches.
  *
  * @param arg Pointer to an InitArgs payload
  * @return 0 on success, non-zero on error

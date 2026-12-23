@@ -137,6 +137,33 @@ onboard Path A implementation:
    invariants (device id, log config) are NOT on `KernelArgs` — they travel once
    via `InitArgs`.
 
+The per-task launch envelope reserves 256 bytes for its header. A gated A2/A3
+launch carries an execution-gate address, native invocation identity and lease
+generation in both `KernelArgs` and the positional AICore argument block.
+The gate has four separate 64-byte lines: Host decision, AICPU outcome, AIC
+outcome and AIV outcome. The Host publishes the immutable GO/CANCEL decision
+before releasing the stream notifications; device entries invalidate and check
+it before changing runtime, profiling or handshake state. CANCEL returns from
+both entries without invoking the runtime. PENDING, an unknown decision or an
+identity mismatch does not execute user work. Host completion checks the entry
+outcomes after the submitted streams drain; an entry outcome alone is not a
+completion fence. An all-zero address/identity/generation tuple selects ordinary
+execution. A5 entries reject nonzero gate tuples.
+
+The executable entry ABI is version 2 (`simpler_aicpu_exec_abi2` and the
+`aicore_kernel_abi2` mixed AIC/AIV entries). The Host checks defined executable
+symbols in the actual ELF symbol tables before accepting the pair, so an old
+or mixed device image cannot silently ignore the gate fields.
+
+Retained chip-swimlane may reserve an identity-bound bucket while a gate is
+held. Cancellation does not run ordinary terminal reconciliation: after both
+private streams and publication complete, the native owner checks the CANCEL
+entry outcomes and issues a private producer-never-started receipt. Withdrawal
+checks that receipt against the still-admitting bucket, then waits for reader
+reference acknowledgements before returning its bank and bucket. A failed
+proof or acknowledgement retains the unresolved ownership. Other device
+profiling channels do not use this gate path.
+
 Keep those channels distinct. The bootstrap ABI still uses the `DeviceArgs`
 name because the dispatcher really reads that structure. The platform per-task
 ABI passes only the front-less `KernelArgs` and carries no CANN launch front.
@@ -177,7 +204,7 @@ Onboard execution uses one argument layout for both runtimes and both
 Program and Kernel modes:
 
 ```text
-[KernelArgs, 192-byte header span]
+[KernelArgs, 208 bytes in a 256-byte aligned header span]
 [DeviceRuntimeLaunchDesc control prefix]
 [Runtime-specific arguments, from the next 64-byte boundary]
 ```
@@ -193,16 +220,16 @@ use an unconstrained sentinel (UINT32_MAX) for ProgramMode; KernelMode registers
 exact counts (including zero) and enforces them at preparation and device
 entry. Both paths independently check the delivered descriptor's counts and
 argument bounds. This does not introduce any additional launch section or
-change the callable signature used for Program IO binding. The existing run epoch in the
-platform header identifies the invocation, without an additional invocation
-header or binding. HBG's recorded Graph image and execution image ranges are
+change the callable signature used for Program IO binding. The AICPU entry
+binds the arguments to the descriptor in its own RTS packet. HBG's recorded
+Graph image and execution image ranges are
 packet-relative fields of its descriptor. The execution image length includes
 its header, snapshot and reference table.
 
 RTS copies the complete packet by `argsSize` with zero host-input relocations.
 Host preparation snapshots the control and the bound arguments for this launch;
 metadata needed by external arenas retains its own ordered publication.
-HBG image staging reserves this same final layout before compaction. Publication
+Full-image HBG staging reserves this same final layout before compaction. Publication
 retains the matching packet owner and fills its descriptor and graph section
 without relocating the image. A retained prior packet forces fresh staging;
 external sources and layout mismatches use a snapshot copy.
@@ -228,13 +255,15 @@ provenance information.
 
 The TMR entry tail carries tensor descriptors and scalar values, not tensor
 storage. Each HBG reader uses its own launch-envelope view of the Graph images.
-In onboard HBG Program and Kernel modes, the packed initial execution image is
-a separate section of the same packet. The native AICPU entry checks the
+In onboard HBG Program and Kernel modes, the initial execution image or its
+control header occupies a separate section of the packet. The native AICPU entry checks the
 section bounds before restoration. A3 restores the mutable prefix to the working
 arena and binds the device fields to their offsets in the RTS snapshot. Large
 images use partitioned cache maintenance; all participants finish before reference
-repair and task initialization release scheduling. A5 retains full-image
-restoration into its working arena. When direct references are present, the
+repair and task initialization release scheduling. On A5 HBG, the entry restores
+the packet's mutable prefix to its working arena. Ordered prerequisite copies stage
+the Calendar and the optional sample request in scheduler state. AICPU
+assembles the executable lane calendars before START. When direct references are present, the
 snapshot data starts at an actual 64-byte-aligned device address. Simpler
 retains this arena separately so it stays valid through device retirement and
 any retained model use. Simulation delivers the image through a synchronous copy.
@@ -246,13 +275,17 @@ The caller holds the original run until the model and its in-flight replays have
 its own delivered values while its external references obey the existing caller
 ordering and lifetime contract.
 
-RTS argument storage carries the descriptor and HBG image without a Simpler-owned
-pinned upload source for those bytes. Both runtimes use the same RTS route for Program,
-Kernel eager and capture. AICPU and AICore receive the address of the
-same Simpler-owned handshake allocation. The mutable image prefix is copied on device
-into the writable execution arena. Shared scheduler storage and notification or
-counter handles stay with Simpler's prepared resource owner. Staged scheduler
-metadata still uses retained pinned sources and ordered publication. A submitted
+RTS always carries the descriptor. For eligible A5 HBG caller-owned runs,
+preparation uploads the prerequisites and image body in one private transfer
+and waits before returning the run. On eager execution and each replay, the
+caller stream restores those regions by D2D before the fork. AICPU restores
+the 128-byte header from the packet. Other onboard HBG launches retain the
+full packet and publish prerequisites from pinned sources.
+See [image reset](design/native-hbg-resource-reset.md).
+
+AICPU and AICore receive the address of the same Simpler-owned handshake
+allocation. Shared scheduler storage and notification or counter handles stay
+with Simpler's prepared resource owner. A submitted
 copy or kernel can survive a failing API call. Partial-launch cleanup retains
 those resources until physical completion or confirmed device reset. Normal
 shared-state release preserves failed-free ownership for retry.

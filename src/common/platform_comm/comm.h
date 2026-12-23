@@ -82,6 +82,11 @@ enum { COMM_INITIALIZATION_ABORT_REQUIRED = -7 };
 // Admission is stopped without implying an unconfirmed resource reclamation.
 enum { COMM_DOMAIN_ADMISSION_STOPPED = -8 };
 
+// Device resources were confirmed reclaimed, but removing stale handshake
+// marker files failed. New-domain admission remains stopped, while
+// comm_destroy() remains permitted.
+enum { COMM_RECLAMATION_MARKER_CLEANUP_FAILED = -9 };
+
 // Allocation reply ownership: zero means no result has been reported yet.
 enum { COMM_DOMAIN_OWNED = 1, COMM_DOMAIN_REJECTED = 2 };
 
@@ -163,11 +168,11 @@ uint32_t dma_workspace_channel_count(void);
  * engine. A requested workspace is mandatory: success guarantees a non-zero
  * address for every requested bit.
  *
- * Called once at Worker init when the Worker was created with SDMA enabled.
- * The provisioned addresses are stable for the Worker's life; the host copies
- * them onto every run's KernelArgs, and AICPU injects them into GlobalContext
- * (get_dma_workspace) — they are never threaded as user args. On success
- * *handle_out owns the provider resources and must be released with
+ * Called once at owned Worker init for the engines returned by dma_workspace_supported_mask().
+ * Onboard, the host passes the addresses in InitArgs. Simulators call the resident
+ * AICPU setter directly. SDMA domains borrow the address and size in CommContext.
+ * The Worker releases the provider after its communications close.
+ * On success *handle_out owns the provider resources and must be released with
  * dma_workspace_release(). Bits outside dma_workspace_supported_mask() are
  * rejected, so provisioning fails fast on a platform/runtime without SDMA.
  *
@@ -190,6 +195,12 @@ int dma_workspace_provision(uint32_t required_mask, uint64_t *addr_out, int coun
  * an unconfirmed owner returns the same error without retrying device teardown.
  */
 int dma_workspace_release(void *handle);
+
+/** Consume the onboard Host descriptor after a confirmed reset invalidated all device handles. */
+void dma_workspace_abandon_after_reset(void *handle);
+
+/** Bind the owned program Worker's non-owning SDMA view to an onboard base communicator. */
+void comm_bind_sdma_workspace(CommHandle h, const void *owner);
 
 /**
  * Initialize a communicator for the given rank.
@@ -412,8 +423,9 @@ int comm_prepare_ccu_run(
  * communicator-owned workspaces remain owned by their enclosing lifetime.
  * COMM_RECLAMATION_UNCONFIRMED retains the domain on h, including on allocation
  * rollback, and forbids further use or destruction of the enclosing session.
- * A marker unlink failure after confirmed reclamation returns a different
- * non-zero status: admission remains stopped, but comm_destroy is permitted.
+ * A marker unlink failure after confirmed reclamation returns
+ * COMM_RECLAMATION_MARKER_CLEANUP_FAILED: admission remains stopped, but
+ * comm_destroy is permitted.
  *
  * @param h               Base handle from comm_init().
  * @param allocation_id   Same id passed to the domain allocation entry point.
@@ -422,6 +434,25 @@ int comm_prepare_ccu_run(
  * @return 0 on success, non-zero on failure.
  */
 int comm_release_domain_windows(CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank);
+
+#define COMM_FABRIC_HANDLE_BYTES 128U
+
+/** Copy the local Fabric handle of a live ordinary device domain. Returns 1
+ * for Fabric, 0 for another active backing, or a negative error. The caller
+ * serializes this query with allocation and release. */
+int comm_query_domain_fabric_handle(CommHandle h, uint64_t allocation_id, uint8_t *handle, size_t handle_bytes);
+
+/**
+ * Participate in the collective domain-release readiness vote as not locally ready
+ * without freeing any windows so peers defer together and retry safely.
+ */
+int comm_defer_domain_release_vote(CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank);
+
+/**
+ * Participate in the collective communicator-destroy readiness vote as not locally
+ * ready without tearing down the communicator so peers defer together and retry.
+ */
+int comm_defer_destroy_vote(CommHandle h);
 
 /**
  * Roll back an unpublished domain without a release collective. The parent
@@ -485,19 +516,28 @@ int comm_global_domain_unmap(uint64_t domain_id);
 int comm_barrier(CommHandle h);
 
 /**
+ * Mark communication cleanup unconfirmed and publish the peer abort marker.
+ *
+ * Host-only filesystem publication; performs no device or HCCL teardown.
+ *
+ * @param h  Handle from comm_init().
+ */
+void comm_notify_cleanup_failed(CommHandle h);
+
+/**
  * Destroy the communicator and release all resources.
  *
- * The handle is consumed except when COMM_RECLAMATION_UNCONFIRMED is returned.
- * That result retains the owner and its dependent stream/device environment.
+ * COMM_DOMAIN_ADMISSION_STOPPED refuses destruction before releasing anything, so the handle can be retried.
+ * COMM_RECLAMATION_UNCONFIRMED retains the owner and its dependent stream/device environment for teardown.
+ * Other outcomes consume the handle.
  *
  * @param h  Handle from comm_init().
  * @return 0 on success, non-zero on failure.
  */
 int comm_destroy(CommHandle h);
 
-// Opretry retains the communicator and windows. All owners stop before any prepares.
-int comm_stop_opretry(CommHandle h);
-int comm_prepare_opretry(CommHandle h, int timeout_ms);
+// Reject communication producers outside the SDMA opretry scope.
+int comm_check_opretry(CommHandle h);
 
 #ifdef __cplusplus
 }

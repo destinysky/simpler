@@ -62,9 +62,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     GlobalData in_global(in);
     GlobalData out_global(out);
 
-    // Runtime-injected SDMA workspace -- no user arg. On supported platforms
-    // (including sim, which provides inert scratch), get_dma_workspace returns
-    // a non-null address when the Worker requested SDMA; nullptr means injection failed.
+    // GlobalContext carries the Worker's SDMA workspace (inert scratch on sim).
     __gm__ uint8_t *sdma_workspace = get_dma_workspace(args, DMA_WORKSPACE_SDMA);
     if (sdma_workspace == nullptr) {
         pipe_barrier(PIPE_ALL);
@@ -72,6 +70,13 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     }
     PrefetchAsyncContext ctx(sdma_workspace);
     comm::AsyncEvent evt = TPREFETCH_ASYNC(in_global, ctx);
+#if !defined(__CPU_SIM)
+    // Wait also accepts an empty event. Only simulation may skip the transfer.
+    if (!evt.valid()) {
+        pipe_barrier(PIPE_ALL);
+        return;
+    }
+#endif
     if (!evt.Wait(ctx.session)) {
         pipe_barrier(PIPE_ALL);
         return;

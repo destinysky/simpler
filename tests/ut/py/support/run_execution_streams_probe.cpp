@@ -30,7 +30,6 @@ prepare_test_packet(KernelArgsHelper &helper, Runtime &runtime, MemoryAllocator 
         if (rc != 0) return rc;
     }
     if (runtime.get_active_callable_id() < 0) runtime.set_active_callable_id(0);
-    if (helper.args.run_result_epoch == 0) helper.args.run_result_epoch = 1;
     const int rc = helper.prepare_runtime_args(runtime, allocator, slot);
     if (rc != 0) return rc;
     const auto plan = runtime_launch_entry_args_plan(runtime);
@@ -136,14 +135,16 @@ public:
 
 static void check_execution_streams() {
     ProbeRunner runner;
-    // A5 launches on the bootstrap pair; A2/A3 creates its retained run pair.
+    // This non-joinable Program launch uses the bootstrap pair on A5.
+    const bool bootstrap = std::strcmp(SIMPLER_PLATFORM_NAME, "a5") == 0;
     runner.set_owner_streams(&stream_tokens[6], &stream_tokens[7]);
+    assert(runner.run_stream_set_create_count() == 0);
     Runtime runtime;
     runtime.dev = {};
     runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&runtime.host_shared_state_);
     MemoryAllocator allocator;
     SlotPersistentArgs slot;
-    NativeRunIdentity id{1, 1, 1, 0};
+    NativeRunIdentity id{1, 1, 0};
     auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
     assert(runner.poll_run_fence(*prepared) == SIMPLER_NATIVE_RUN_POLL_ERROR);
     assert(runner.wait_run_fence(*prepared) == PTO_RUNTIME_ERR_INVALID_STATE);
@@ -160,14 +161,10 @@ static void check_execution_streams() {
     const auto bound = outcome.prepared->streams;
     assert(bound.ready() && bound.aicpu != bound.aicore);
     assert(publication_stream == nullptr);
-    assert(streams_created == 0 ? bound.aicore == &stream_tokens[7] : bound.aicore == &stream_tokens[1]);
+    assert(bound.aicore == &stream_tokens[bootstrap ? 7 : 1]);
+    assert(runner.run_stream_set_create_count() == (bootstrap ? 0u : 1u));
 
-    // Replace whatever this arch submits on, by the production route that
-    // replaces it: A2/A3 destroys and recreates the retained pair's AICore
-    // stream on the next launch after a code publication marks it stale, so
-    // the handle the runner would reach for stops being this run's. The run
-    // that bound it never submitted, so nothing owns the pair.
-    const size_t created_before = streams_created;
+    // Code publication invalidates pooled AICore streams, leaving bootstrap handles intact.
     runner.mark_run_streams_stale();
     SlotPersistentArgs successor_slot;
     auto successor = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
@@ -177,12 +174,8 @@ static void check_execution_streams() {
     assert(successor_outcome.prepared != nullptr);
     const auto successor_bound = successor_outcome.prepared->streams;
     assert(successor_bound.ready());
-    // A5 submits every run on the runner's bootstrap pair, so there is nothing
-    // to replace and the successor binds the same handles.
-    assert(
-        streams_created > created_before ? successor_bound.aicore != bound.aicore :
-                                           successor_bound.aicore == bound.aicore
-    );
+    assert((successor_bound.aicore == bound.aicore) == bootstrap);
+    assert(runner.run_stream_set_create_count() == (bootstrap ? 0u : 2u));
     successor_outcome.prepared->kernel_args.release_run_view();
     successor_outcome.prepared.reset();
     assert(release_slot_persistent_args(successor_slot, allocator) == 0);
@@ -220,7 +213,7 @@ static void check_cleanup_wait_failure(SimplerExecutionMode mode, int failing_si
     Runtime runtime;
     runtime.dev = {};
     runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&runtime.host_shared_state_);
-    const NativeRunIdentity id{2, 1, 1, 0};
+    const NativeRunIdentity id{1, 1, 0};
     DeviceRunnerBase::PreparedExecution prepared(id, runtime, CallConfig{}, 0);
     prepared.streams = {&stream_tokens[4], &stream_tokens[5]};
     prepared.resources_owned = true;

@@ -19,12 +19,15 @@ from pathlib import Path
 
 import pytest
 
+from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
     CallConfig,
+    RuntimeEnv,
     _binaries,
     _CallerContexts,
     _load,
+    _require_assertions_enabled,
     _reset_caller_device,
 )
 from tests.ut.py.hardware.test_tmr_native_capture import _bind, _Model, _Recording
@@ -43,7 +46,7 @@ def _flush(lib, ctx):
 
 def _check_trace(path, raw):
     before = path.read_bytes()
-    output = path.with_name("observations.json")
+    output = path.with_name(f"observations_{path.name}")
     converted = subprocess.run(
         [sys.executable, "-m", "simpler_setup.tools.swimlane_converter", str(path), "-o", str(output)],
         cwd=_ROOT,
@@ -52,7 +55,7 @@ def _check_trace(path, raw):
         timeout=60,
         check=False,
     )
-    (path.parent / "converter.log").write_text(converted.stdout + converted.stderr)
+    path.with_suffix(".converter.log").write_text(converted.stdout + converted.stderr)
     assert converted.returncode == 0, converted.stdout + converted.stderr
     assert path.read_bytes() == before
     trace = json.loads(output.read_text())
@@ -74,6 +77,13 @@ def _check_trace(path, raw):
         assert host["metadata"]["preparation_only"] is True
 
 
+def _live_artifacts(root):
+    return {
+        directory: (directory / "chip_swimlane_records.json").stat().st_mtime_ns
+        for directory in execution_directories(root)
+    }
+
+
 def _run(device, root, replays):
     chip = _callable("a2a3", _RUNTIME)
     image = ctypes.string_at(int(chip.buffer_ptr()), int(chip.buffer_size()))
@@ -88,36 +98,32 @@ def _run(device, root, replays):
     assert ctx
     assert lib.aclrtCreateStream(ctypes.byref(caller)) == 0
     cpu, core, dispatcher = _binaries("a2a3", _RUNTIME)
-    config = CallConfig(aicpu_thread_num=2, enable_chip_swimlane=4, output_prefix=str(root).encode())
+    env = RuntimeEnv()
+    config = CallConfig(enable_chip_swimlane=4, output_prefix=str(root).encode())
     assert (
         lib.simpler_kernel_mode_init(
-            ctx, device, cpu, len(cpu), core, len(core), dispatcher, len(dispatcher), ctypes.byref(config), 1
+            ctx, device, cpu, len(cpu), core, len(core), dispatcher, len(dispatcher), ctypes.byref(env), 1
         )
         == 0
     )
     prepare_rc = lib.simpler_kernel_mode_prepare_callable(ctx, 0, image, len(image))
     assert prepare_rc == 0, f"prepare_callable failed with rc={prepare_rc}"
     model = _Model(lib, ctx, caller, config, (_EPOCH,))
-    assert not list(root.glob("swimlane-*/records_e*.json")), "capture published execution samples"
+    assert not execution_directories(root), "capture published execution samples"
     assert lib.simpler_unregister_callable(ctx, 0) != 0
     # Mutating this source config cannot replace the model's frozen selection/destination.
     config.enable_chip_swimlane = 1
     config.output_prefix = str(root / "unused").encode()
     for value in (2, 7, 19)[:replays]:
         model.replay(value)
+    # Synchronization proves the replay has run. Its artifacts must become
+    # visible without destroying the model or releasing its registration.
+    _flush(lib, ctx)
+    live = _live_artifacts(root)
+    assert [path.name for path in live] == [f"execution_{i}" for i in range(1, replays + 1)]
     model.close()
     _flush(lib, ctx)
-    [path] = root.glob("swimlane-*/records_e*.json")
-    raw = json.loads(path.read_text())
-    collection = raw["metadata"]["collection"]
-    assert raw["chip_swimlane_level"] == 4
-    assert collection["recorded_window"] is True and collection["counts_unknown"] is True
-    assert collection["processing_complete"] and collection["metadata_complete"], collection
-    assert all(collection[key] is None for key in ("device_total", "device_dropped", "fatal", "reconciliation"))
-    assert collection["run_epoch"] == _EPOCH
-    assert not (root / "unused").exists()
-    _check_trace(path, raw)
-
+    assert _live_artifacts(root) == live
     eager_root = root / "eager"
     config.output_prefix = str(eager_root).encode()
     config.enable_chip_swimlane = 4
@@ -130,21 +136,52 @@ def _run(device, root, replays):
     assert lib.simpler_wait_run(ctx, eager.run) == 0
     eager.close()
     _flush(lib, ctx)
-    ordinary = json.loads((eager_root / "chip_swimlane_records.json").read_text())
-    assert not ordinary["metadata"].get("collection", {}).get("recorded_window")
-    assert ordinary["aicore_tasks"], ordinary
-    # Counts are a property of this fixed DAG, not a runtime completeness denominator.
-    assert len(raw["aicore_tasks"]) == replays * len(ordinary["aicore_tasks"])
-    assert Counter(row[1] for row in raw["aicore_tasks"]) == +Counter(
-        {key: count * replays for key, count in Counter(row[1] for row in ordinary["aicore_tasks"]).items()}
-    )
     assert lib.simpler_unregister_callable(ctx, 0) == 0
     assert lib.finalize_device(ctx) == 0
     lib.destroy_device_context(ctx)
     assert lib.aclrtDestroyStream(caller) == 0
     contexts.close()
     _reset_caller_device(lib, device)
-    print(f"TMR_SWIMLANE_CAPTURE_PASS replays={replays} samples={len(raw['aicore_tasks'])}", flush=True)
+    print(f"TMR_SWIMLANE_CAPTURE_PASS replays={replays}", flush=True)
+
+
+def _check_outputs(root, replays):
+    eager = json.loads((single_execution_directory(root / "eager") / "chip_swimlane_records.json").read_text())
+    eager_collection = eager["metadata"]["collection"]
+    eager_end = eager_collection["execution_end"]
+    assert not eager_collection.get("recorded_window")
+    assert (eager_end["status"], eager_end["dropped_records"]) == (0, 0), eager_end
+    assert eager_end["sequence"] == replays + 1, eager_end
+    assert not (root / "unused").exists()
+    assert not (root / "chip_swimlane_records.json").exists()
+    expected_tasks = Counter(row[1] for row in eager["aicore_tasks"])
+    assert len(expected_tasks) == 5 and sum(expected_tasks.values()) == 5, expected_tasks
+    paths = [directory / "chip_swimlane_records.json" for directory in execution_directories(root)]
+    assert len(paths) == replays, paths
+    previous_end = 0
+    keys = set()
+    for sequence, path in enumerate(paths, 1):
+        raw = json.loads(path.read_text())
+        collection = raw["metadata"]["collection"]
+        end = collection["execution_end"]
+        assert raw["chip_swimlane_level"] == 4
+        assert collection["recorded_window"] is True and collection["counts_unknown"] is True
+        assert collection["processing_complete"] and collection["metadata_complete"], collection
+        assert all(collection[key] is None for key in ("device_total", "device_dropped", "fatal", "reconciliation"))
+        assert path.parent.name == f"execution_{sequence}" and end["sequence"] == sequence, (path, end)
+        assert (end["status"], end["dropped_records"]) == (0, 0), end
+        assert previous_end <= end["start_cycle"] < end["end_cycle"] <= eager_end["start_cycle"], end
+        previous_end = end["end_cycle"]
+        keys.add(end["recording_key"])
+        receipts = collection["host_receipts"]
+        assert end["published_buffers"] == sum(receipt["received_buffers"] for receipt in receipts.values()) > 0
+        rows = raw["aicore_tasks"]
+        assert Counter(row[1] for row in rows) == expected_tasks, rows
+        assert all(end["start_cycle"] <= row[3] <= row[4] <= end["end_cycle"] for row in rows), (path, end)
+        _check_trace(path, raw)
+    if replays:
+        [key] = keys
+        assert key > 0 and key not in (_EPOCH, eager_end["recording_key"])
 
 
 @pytest.mark.requires_hardware
@@ -170,7 +207,9 @@ def test_tmr_swimlane_capture_exports_actual_replay_samples(replays, tmp_path, r
     (tmp_path / "native.log").write_text(result.stdout + result.stderr)
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"TMR_SWIMLANE_CAPTURE_PASS replays={replays}" in result.stdout
+    _check_outputs(tmp_path, replays)
 
 
 if __name__ == "__main__":
+    _require_assertions_enabled()
     _run(int(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]))

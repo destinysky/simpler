@@ -5,39 +5,48 @@
 1. The worker registers the callable and loads its host orchestration library.
 2. Bind runs orchestration and resolves task dependencies. The Host reads each
    recorded Graph through its bounded image view and binds the registered kernels. The Host assigns the task blocks to physical lanes and packs
-   calendar ranges, kernel bindings and dependency targets. The graph image
+   calendar assembly sources, kernel bindings and dependency targets. The graph image
    preserves each top-level task's identity and keeps its argument pools.
-3. Bind leases SoC SRAM slots and publishes the image and its bootstrap
-   address. The AICPU validates the reported core topology, initializes the
-   lease and releases execution.
-4. The AICore indexes its own range list using its physical worker index. For
-   a Graph range it waits for the range entry dependencies and the required
-   prefix of child bindings. AICPU materializes those bindings in bounded
-   slices while AICores run. Ordinary ranges carry prebound arguments.
+3. Bind leases SoC SRAM slots. Prepare snapshots the scheduler data and
+   execution image. On board, [ordered copies](../../../../../docs/design/native-hbg-resource-reset.md)
+   populate scheduler state before the entry fork. The AICPU validates the
+   reported core topology, initializes the lease and releases execution.
+4. Before START, AICPU threads materialize all Graph instances, bind their
+   arguments, and assemble a continuous calendar for each lane. The AICore
+   indexes only its lane's final row table. SyncAll control rows separate
+   phases and use the same hardware handoff on every participating lane.
 5. Each AICore checks its row's conditions, performs any MIX or
    `sync_start` rendezvous, runs the kernel and retires the row. The output
    fence precedes DONE publication. A deferred row frees the physical lane
-   before its DONE credit, which a polling consumer or range tail publishes.
-6. AICPU observes the run's sink thresholds and deferred settlement, then
-   requests exit. It waits for confirmed retirement before reusing the run's
+   before its DONE credit, which a polling consumer or lane boundary publishes.
+6. On normal completion in `Start`, each calendar lane derives `EXIT` from
+   `START` and self-retires into coherent `Handshake::retired_lifecycle`
+   (only pre-start `Retire` lanes retire from the observed
+   `EXIT` word). When diagnostic dumps and chip swimlane collection are
+   disabled, AICPU skips sink polling and unconditional `EXIT` broadcasts,
+   instead monitoring `lane_error`, Graph prepare failures, and its two-stage
+   stall watchdog (publishing `EXIT` on demand upon fault or timeout); otherwise
+   AICPU observes sink thresholds and deferred settlement before requesting
+   `EXIT` on completion or error. In both modes, AICPU waits for confirmed
+   `retired_lifecycle` (and `post_close_release` gating) before reusing run
    storage or collecting staged PMU records.
 
-See the [calendar scheduler](../README.md) for range boundaries, SoC SRAM
+See the [calendar scheduler](../README.md) for hardware boundaries, SoC SRAM
 capacity, completion and defer details.
 
 ## Storage
 
 | Storage | Run data |
 | ------- | -------- |
-| GM | Graph images, compact task and argument image, per-lane calendar and binding tables, Graph prefix watermarks, deferred registrations, sampled timing and diagnostic buffers |
+| GM | Graph images, compact task and argument image, per-lane calendar and binding tables, deferred registrations, `Handshake::retired_lifecycle`, sampled timing and diagnostic buffers |
 | SSBUF | Per-cluster rendezvous, current block context and the lane's defer marker |
-| SoC SRAM | DONE, START and range counters, including sticky defer bits |
-| SPR | Core launch and acknowledged exit |
+| SoC SRAM | DONE, START and boundary counters, including sticky defer bits |
+| SPR | Core launch and fallback `COND` nonce quiescence acknowledgement (non-calendar runs and TMR) |
 
 The task window covers all top-level submissions. Each Graph uses one outer
 slot, and its children get storage in the invocation's graph heap. Bind
 validates the required storage and notification capacity before the lanes run.
-Graph children execute with invocation-relative bindings and remain identifiable
+Graph children execute with resolved row bindings and remain identifiable
 by the outer task and the child's local ID.
 
 ## Online profile-guided planning

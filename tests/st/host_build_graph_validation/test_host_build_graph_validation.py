@@ -118,9 +118,9 @@ def test_invalid_input_reports_code_five(st_platform, st_device_ids, case_name, 
         args = TaskArgs()
         args.add_tensor(buffer.tensor(shapes=(1,), dtype=DataType.INT32), TensorArgType.INOUT)
         args.add_scalar(CASES[case_name])
-
         config = CallConfig()
-        config.aicpu_thread_num = 2
+        config.outer_calendar_hash = CASES[case_name]
+
         with pytest.raises(RuntimeError, match=r"(run_runtime|run) failed with code -5\b"):
             worker.run(handle, args, config)
 

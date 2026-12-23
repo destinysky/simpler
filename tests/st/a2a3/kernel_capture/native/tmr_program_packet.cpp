@@ -16,10 +16,12 @@ struct ProgramRun {
     std::vector<uint8_t> storage;
     RuntimeHandle run = nullptr;
     std::array<int32_t, elements> input{}, output{};
+    ChipStorageTaskArgs args;
     int32_t increment = 0;
 
     void prepare(
-        DeviceContextHandle ctx, int callable, const CallConfig &config, uint64_t epoch, uint32_t slot, int32_t addend
+        DeviceContextHandle ctx, int callable, const CallConfig &config, uint64_t sequence, uint32_t slot,
+        int32_t addend
     ) {
         storage.resize(get_runtime_size() + get_runtime_alignment());
         const auto aligned = (reinterpret_cast<uintptr_t>(storage.data()) + get_runtime_alignment() - 1) &
@@ -27,11 +29,11 @@ struct ProgramRun {
         run = reinterpret_cast<void *>(aligned);
         std::memset(run, 0, get_runtime_size());
         for (size_t i = 0; i < input.size(); ++i)
-            input[i] = static_cast<int32_t>(epoch * 100 + i);
+            input[i] = static_cast<int32_t>(sequence * 100 + i);
         output.fill(-123);
         increment = 3 + addend;
         const uint32_t shape[]{elements};
-        ChipStorageTaskArgs args;
+        args.clear();
         args.add_tensor(
             make_tensor_external(input.data(), shape, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::H2D)
         );
@@ -41,7 +43,7 @@ struct ProgramRun {
         args.add_scalar(uint64_t{elements});
         args.add_scalar(static_cast<uint64_t>(addend));
         NativeRunDescriptor desc{};
-        desc.run_epoch = desc.generation = desc.dispatch_id = epoch;
+        desc.generation = desc.dispatch_id = sequence;
         desc.pipeline_slot = desc.arena_bank = slot;
         check(simpler_prepare_run(ctx, run, callable, &args, &config, &desc), "program-prepare");
     }
@@ -68,16 +70,16 @@ int main(int argc, char **argv) {
     require(ctx != nullptr, "program-context");
     check(simpler_set_run_resource_grant_ctx(ctx, 2), "program-grant-two");
     CallConfig config{};
-    config.aicpu_thread_num = 2;
+    RuntimeEnv capacity{};
     for (int ring = 0; ring < RUNTIME_ENV_RING_COUNT; ++ring) {
-        config.runtime_env.ring_task_window[ring] = 64;
-        config.runtime_env.ring_heap[ring] = 1ULL << 20;
-        config.runtime_env.ring_dep_pool[ring] = 256;
+        capacity.ring_task_window[ring] = 64;
+        capacity.ring_heap[ring] = 1ULL << 20;
+        capacity.ring_dep_pool[ring] = 256;
     }
     check(
         simpler_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
-            &config, 0, nullptr, 0
+            &capacity, nullptr, 0
         ),
         "program-init"
     );

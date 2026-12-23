@@ -11,25 +11,45 @@ different addresses.
 The Host does not become an additional rank, and the table needs no matching
 HBM allocation.
 
-This A5 implementation supports one machine. Synchronous MTE works with
-`tensormap_and_ringbuffer` and `host_build_graph`; URMA requires
-`tensormap_and_ringbuffer`. Cross-machine Host windows and automatic
-table partitioning are outside its current support. A2/A3 uses the same domain
-API with MTE and SDMA; see [A2/A3 Host-source windows](comm-domain.md#a2a3-host-source-windows).
+On one A5 machine, the application chooses the weight location per domain.
+With `memory_source=AddressSpace.HOST`, each rank's weight shard lives in its
+ChipWorker-owned Host DDR. With the default `AddressSpace.DEVICE`, each shard lives
+in its rank's HBM. Both domains can stay open in one Worker. For a Host table,
+the issuing AIV submits the selected peer rows into its local HBM, where the
+dependent consumer can use them after completion. A2/A3 uses the same domain
+API with MTE and SDMA. [A2/A3 Host-source windows](comm-domain.md#a2a3-host-source-windows)
 
-| Host-source path | TMR | HBG | Workspace |
-| ---------------- | --- | --- | --------- |
+| Host-source path | TMR | HBG calendar | Workspace |
+| ---------------- | --- | ------------ | --------- |
 | Synchronous peer MTE, A5 PR and DT | Supported | Supported | `()` |
-| Asynchronous peer URMA | DT qualified; PR unresolved | Unsupported | `("urma",)` |
+| Asynchronous peer URMA | Verified on DT with a UB Host link | Harness enables UB and HCCS; DT UB verified, HCCS URMA transfer pending | `("urma",)` |
 
 MTE mappings use `aclrtHostRegisterV2(..., ACL_HOST_REG_MAPPED)` followed by
 `aclrtHostGetDevicePointer` in the requesting rank's process. Each address belongs
 to the requesting Device; a source rank's Device address cannot be reused by a
-peer. With `workspace_engines=()`, no URMA or SDMA workspace or capability query
-is involved in this path.
+peer. With `workspace_engines=()`, the domain publishes no asynchronous workspace
+descriptors and performs no URMA or SDMA capability query.
 Peer Host writes and `MAPPED | PINNED` registration are outside this contract.
 
-Host-source URMA has passed on Ascend950DT_9581, including CANN 9.3.0 validation.
+When mapping peer Host windows (`workspace_engines=()`), ranks import peers in
+ring-staggered order (`(rank + step) % nranks`) without per-step barriers to
+disperse initial peer registration targets and reduce concurrent registration
+contention (ranks advance independently, so skew in local preparation or
+registration speed can still cause overlapping targets). For Host windows of at
+least 64 MiB, the host applies advisory `madvise(..., MADV_NOHUGEPAGE)` before
+`aclrtHostRegisterV2` to help reduce transparent-hugepage compaction stalls
+during large multi-rank registration; if the advisory fails, registration still
+proceeds. Host domain allocation logs separate phase durations in milliseconds:
+`local_ms` (`local_prep_ms` and `local_reg_ms`), `peer_wait_ms`, `peer_reg_ms`,
+`peer_import_ms`, `barrier_ms` (plus `urma_init_ms` for URMA domains),
+`upload_ms`, and `total_ms`.
+
+Host-source URMA has passed on Ascend950DT_9581 (UB Host–Device link), including
+CANN 9.3.0 validation for TMR.
+The TMR and HBG tests query the Host–Device link on both allocated
+devices: they run on UB and HCCS topologies and skip cross-rank Host-source
+URMA reads on PCIe (A5 HCCS Host-source URMA hardware execution has not yet been
+verified separately).
 On the A5 PR PCIe CI machine, Host mapping and segment registration succeeded
 but Host-source URMA reported an ACK timeout; this remains an unresolved
 [hardware-specific failure](https://github.com/hw-native-sys/simpler/pull/2913#issuecomment-6681762026).
@@ -144,7 +164,7 @@ request its workspace with `workspace_engines=("urma",)` on both allocation
 and context lookup.
 
 ```text
-L2-owned Host DDR
+ChipWorker-owned Host DDR
   +-- L3 CPU mapping -> Buffer.shm.buf
   +-- MTE or URMA domain -> local Device mapping -> windowsIn[rankId]
   +-- MTE domain -> peer process mapping -> requesting Device registration -> peer MTE read
@@ -168,53 +188,59 @@ Use the offset to locate the source in the peer MR.
 const uint64_t offset = reinterpret_cast<uint64_t>(local_table) - ctx->windowsIn[ctx->rankId];
 const auto &urma = comm_workspace<CommWorkspaceKind::URMA>(*ctx);
 auto *workspace = reinterpret_cast<__gm__ uint8_t *>(urma.addr);
-auto *peer_source = pto2::urma_backend::peer_mr_ptr<float>(workspace, peer, offset);
+auto *peer_source = simpler::urma::peer_mr_ptr<float>(workspace, peer, offset);
 send_request_entry(async, UrmaTget(local_destination, peer_source_tensor, urma, peer));
 ```
 
 The destination and source in `UrmaTget` are PTO GlobalTensors. The runnable
-example constructs them for each requested row on a non-self peer. Kernel return alone does not prove URMA completion: the
-runtime's deferred-completion path holds the producer's output dependencies
-until the transfer completes.
+example constructs them for each requested row on a non-self peer. TMR and
+HBG submit these reads through the same URMA request code. TMR's
+AICPU polls the registered queue targets. HBG stores the targets
+in its deferred condition group. An observing Core checks the CQ and publishes
+the producer's completion once all its reads have finished.
+Set `producer.launch_spec.set_may_defer(true)` in the HBG orchestration before
+submitting a producer that uses deferred URMA.
 
-A5 TMR also accepts single-segment URMA Gather PUT and Scatter GET requests.
-The local segment length must be **1 byte through 256 MiB, inclusive**, for both
-directions. Split a larger transfer into separate requests before submission.
+A5 TMR and HBG also accept single-segment URMA Gather PUT requests. The local segment
+length must be **1 byte through 256 MiB, inclusive**. Split a larger Gather PUT
+into separate requests before submission. Use a pair of contiguous tensors
+with `UrmaTget` to read a single remote segment.
 
 Use the URMA descriptor published by the domain to let the request create a
 session for the executing AIV. Tensor requests take the domain and peer in
-their constructor. A Gather or Scatter descriptor carries its own peer, so
-pass the domain when submitting the request. For example, with initialized
-descriptors in GM:
+their constructor. A Gather request takes the remote destination and peer,
+with the local segment descriptor in GM. Pass the domain at submission.
 
 ```cpp
 const auto &urma = comm_workspace<CommWorkspaceKind::URMA>(*ctx);
-if (!send_request_entry(async, UrmaTput(remote_destination, 1, local_source, 1), urma)) return;
+if (!send_request_entry(async, UrmaTput(remote_destination, local_source, 1, peer), urma)) return;
 ```
 
 Build a PTO ISA session on the executing AIV to reuse it across tensor,
-descriptor and native ISA operations. Pass `workspace, peer, session` to
+Gather and native ISA operations. Pass `workspace, peer, session` to
 `BuildAsyncSession` to set the default peer for native tensor calls, or
-`workspace, session` to use peer zero. Each explicit tensor peer,
-`GatherDestination.peer` or `ScatterSource.peer` selects the peer for that
-request.
+`workspace, session` to use peer zero. Simpler tensor and Gather requests
+select their peer explicitly.
+The example below uses disjoint ranges for the two requests.
 
 ```cpp
 auto *workspace = reinterpret_cast<__gm__ uint8_t *>(urma.addr);
 pto::comm::AsyncSession session;
 if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(workspace, session)) {
-    pto2::detail::set_urma_error(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    if (async.completion_error_code != nullptr && *async.completion_error_code == SIMPLER_ERROR_NONE) {
+        pto2::detail::defer_error(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    }
     pto2::detail::defer_flush(async);
     return;
 }
-if (!send_request_entry(async, UrmaTput(dst_tensor, src_tensor, urma, peer), session)) return;
-if (!send_request_entry(async, UrmaTget(local_destination, 1, remote_source, 1), session)) return;
+if (!send_request_entry(async, UrmaTput(remote_put_dst, local_put_src, urma, peer), session)) return;
+if (!send_request_entry(async, UrmaTget(local_get_dst, remote_get_src, urma, peer), session)) return;
 ```
 
 The host allocates the ISA workspace reported by the domain's
 `CommWorkspace`. The native builder sets `session.contextGm` to its base and
 selects the queue group from the physical AIV block and subblock. PTO uses
-the same AIV to select Gather/Scatter staging inside that workspace. Both
+the same AIV to select Gather PUT and contiguous GET staging inside that workspace. Both
 lanes of a MIX block can submit through their own queue groups and staging
 slices. The domain and raw workspace forms use this same layout.
 
@@ -222,12 +248,29 @@ Each call submits one immediate operation. Both local and peer payload ranges
 must belong to their respective registered memory regions. Keep payloads live
 through completion and declare the corresponding task dependencies before
 consuming the result. The AIV reserves one completion entry before submission.
-A native descriptor operation issued on the same session after a combined call
-uses the same AIV's staging slice. Check the return value of any native
-`event.Wait(session)`. A native wait consumes CQ entries, so its queue must
-have a single consumer during that wait. After FIN, the AICPU uses the original domain workspace
-to check the registered queue progress and propagate observable CQ errors.
-Multi-segment descriptors and deferred batches require separate support.
+
+A Simpler URMA domain sets each CQ to `ExternalPoller`. ISA
+`event.Wait(session)` observes the published SQ and CQ tails. It cannot
+advance them on its own. To wait on a published native URMA event on the
+issuing AIV before returning, use
+`simpler::urma::wait_native_event(async, session, event)` and check its
+boolean result. Use the same live session for the post and the wait. Building
+another session on that AIV changes the session epoch.
+
+The helper accepts published `OneCqe` and `Final` events, including a
+`Final` that closes an earlier `NoCqe` prefix. A successful zero-byte
+operation with no completion targets returns true without retiring earlier
+requests. A failed post, an unpublished target or a nonempty `NoCqe` event
+returns false. Simpler deferred submissions still require immediate `OneCqe`.
+
+The helper checks CQ entries through the native event on every active jetty,
+including any earlier deferred requests on that row. It publishes the verified
+prefix before calling ISA `Wait`. In TMR the caller must have exclusive use of
+each row until FIN. Drain any earlier tasks using those rows before starting
+the kernel. After FIN the AICPU can observe the deferred targets through the
+published tails. In HBG the helper acquires the same row owner as the Core
+that checks deferred targets. A timeout or CQ error returns `false`.
+Simpler request descriptors support one segment per immediate submission.
 
 The selected MTE mappings or URMA workspace belong to this communication domain. They do not replace the
 workspaces of Device-source domains, and they do not use a separate global
@@ -314,4 +357,10 @@ Host-source domain is released.
 The one-AIV and four-AIV variants both run in serial and staged modes. In the
 four-AIV variant, resident blocks write disjoint rows while fetching from the
 same peer through the domain's URMA workspace; the consumer waits for every
-block's deferred completion.
+block's deferred completion. The HBG scene runs the same table, consumer and CPU update checks with its own
+compiled kernels. Both TMR and HBG variants also check that a CPU view keeps
+the Host backing alive across a release attempt, and their final Run submits
+reads before requesting release and checks the data after that Run reclaims the
+Host window. Run the HBG scene with
+`--platform a5 --manual include` on two devices with a supported Host link.
+[HBG Host gather scene](../tests/st/a5/host_build_graph/urma_host/test_urma_host.py)

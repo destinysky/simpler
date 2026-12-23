@@ -85,8 +85,6 @@ struct GraphPredicate {
     uint8_t reserved[6];
 };
 
-inline constexpr uint8_t GRAPH_SUBTASK_OBSERVE_CACHE = 1u;
-
 struct GraphSubTask {
     int32_t kernel_id[SUBTASK_SLOT_COUNT];
     LaneMask active_mask;
@@ -97,7 +95,7 @@ struct GraphSubTask {
     // the same meaning as ChipTaskSlotState::ed_flags, against the Graph's
     // fanin CSR instead of a payload fanin region.
     uint8_t ed_flags;
-    uint8_t heap_flags;  // GRAPH_SUBTASK_OBSERVE_CACHE when this task touches reused Graph heap storage.
+    uint8_t reserved;
     int16_t logical_block_num;
     int16_t total_required_subtasks;
     // One-based index into the Graph's predicate array; 0 means the task
@@ -105,6 +103,8 @@ struct GraphSubTask {
     // is a valid predicate-free task. Predicated tasks are rare, so the
     // predicates live in their own array rather than inline.
     uint16_t predicate_slot;
+    uint8_t may_defer;
+    uint8_t phase_anchor;  // External ordering constraint for the Host calendar planner.
     int32_t tensor_count;
     int32_t scalar_count;
     int32_t total_output_size;
@@ -213,10 +213,8 @@ static_assert(std::is_standard_layout_v<GraphScalarInheritance>);
 static_assert(sizeof(GraphScalarInheritance) == 4, "the image's scalar section assumes this layout");
 static_assert(std::is_trivially_copyable_v<GraphSubTask>);
 static_assert(std::is_standard_layout_v<GraphSubTask>);
-// graph_pack_image assigns this struct field by field, so its interior padding
-// is the one part of the sub-task section no writer reaches. Nothing reads it
-// either, but pinning the size makes a new field's padding cost visible in the diff
-// that adds it rather than silently.
+// graph_pack_image writes the fields over a zeroed image. Keep the size and
+// padding of every sub-task visible in changes to the wire layout.
 static_assert(sizeof(GraphSubTask) == 80, "a GraphSubTask field changed the wire layout");
 static_assert(offsetof(GraphSubTask, active_mask) == 12);
 static_assert(std::is_trivially_copyable_v<GraphPredicate>);

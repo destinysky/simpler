@@ -78,6 +78,9 @@ struct LocalContext {
                         // which controls how many physical cores the runtime launches.
     int32_t thread_num;
     AsyncCtx async_ctx;
+    uint32_t group_mask{};
+    uint64_t task_ref{};
+    wse::BlockGroupPort block_group{};
 };
 
 static __aicore__ inline int32_t get_core_id(__gm__ int64_t *) { return get_core_id(); }

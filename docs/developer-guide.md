@@ -91,6 +91,26 @@ Runtime binaries (host `.so`, aicpu `.so`, aicore `.o`) are pre-built during `pi
 2. `simpler_setup/runtime_builder.py` — orchestrates per-runtime build (lookup pre-built or compile)
 3. `simpler_setup/runtime_compiler.py` — invokes cmake for each target (host, aicpu, aicore)
 
+For A5 `host_build_graph`, deploy and roll back the host, AICPU and AICore
+binaries together with `calendar.sha256` on both hardware and simulation.
+The three binaries must agree on the register table size and the Calendar
+EXIT release word. A mixed pair can acknowledge EXIT while the worker
+continues waiting for a different release value.
+
+`RuntimeBuilder` serializes concurrent builds targeting the same `(arch, variant,
+runtime)` output directory (even when callers use separate cache directories)
+through manifest publication while compiling targets in parallel within a build,
+records the three checksums after a successful build, and checks them when
+looking up prebuilt binaries. `ChipWorker::init` also verifies
+the loaded host runtime's A5 Calendar contract version
+(`simpler_a5_calendar_host_contract_version`) before launch. Because `dlopen`
+reuses an already-loaded `libhost_runtime.so` mapped from the same path, unload
+older runtime modules or restart the process (or deploy to a separate versioned
+directory) when upgrading or rolling back in place. If a build was interrupted
+or the manifest is missing, rebuild or reinstall the complete runtime. Keep
+the directory unchanged between lookup and worker initialization. Callers
+supplying their own binary paths must provide a matched set.
+
 Persistent cmake build directories under `build/cache/` enable incremental compilation — only changed files are recompiled.
 
 Runtime cache validity follows source contents and the pinned PTO-ISA version,
@@ -243,19 +263,20 @@ compiled extension stays at whatever `pip install` produced.
 The check is inert outside a source tree — a wheel has no `.git` to compare
 against, and a build made without git carries an empty stamp.
 
-A `pto_isa.pin` bump changes the SDMA headers embedded by
+A `pto_isa.pin` bump changes the communication headers compiled into
 `host_runtime.so`. Install-time runtime builds and run-time kernel compilation
-both read `pto_isa.pin`; use a different ISA revision by updating that file.
+both read `pto_isa.pin`.
 
-The A3 IN_DIE and A5 HNS1825 RDMA workspaces are explicit opt-in overlays enabled with
-`SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON`. It requires a `pto_isa.pin` revision
-that provides the corresponding PTO-ISA backend headers. A3 uses TMR and a
-dedicated DEVICE domain. Its domain Host object requires `ccec --cce-host-only`
-and matching HCCP, verbs, HCCL, driver and TSD declarations. No AIV intrinsic is
-compiled into the AICPU observer. SDMA and URMA are always compiled
-on A5; their resources are initialized only when requested by a domain. All three providers
-can be compiled together. A5 domains select resources with `workspace_engines`;
-RDMA uses a separate domain because its window has no mapped peer VAs. See
+A3 IN_DIE and A5 HNS1825 RDMA providers are always compiled for their onboard
+platforms. The pinned PTO-ISA checkout supplies the A3 RDMA declarations,
+including the HCCP types. The host build uses the normal C++ compiler and the
+installed CANN SDK. At run time, the provider uses the CANN communication
+libraries. A3 uses TMR and a dedicated DEVICE domain. The AICPU observer
+contains no AIV intrinsics.
+
+A5 also builds SDMA and URMA by default. Domains request their engines
+explicitly with `workspace_engines`. RDMA uses a separate domain because
+its window has no mapped peer VAs. See
 [communication domains](comm-domain.md#4-backends).
 
 ### Runtime binary lookup
@@ -295,8 +316,8 @@ kernel_binary = compiler.compile_incore("path/to/kernel.cpp", core_type="aiv")
 ```
 
 CPU simulator kernels select their PTO instruction family from the platform:
-`a2a3sim` defines `PTO_CPU_SIM_TARGET_A2A3`, and `a5sim` defines
-`PTO_CPU_SIM_TARGET_A5`. Both AIC and AIV compilation force-include
+`a2a3sim` defines `PTO_CPU_SIM_TARGET_A2A3`, `a5sim` defines
+`PTO_CPU_SIM_TARGET_A5`, and `wsesim` defines `PTO_CPU_SIM_TARGET_LINX`. Simulation kernels force-include
 `pto/cpu/target_config.hpp` from the supplied `pto_isa_root` checkout, or from
 the managed pinned checkout when `pto_isa_root` is omitted. An explicit root
 selects that checkout's headers and ISA revision. The selected family
@@ -306,7 +327,7 @@ An ISA checkout without this interface fails compilation. Compiler flags,
 compiler logic, and the ISA pin participate in the managed kernel cache keys;
 previous artifacts are rebuilt after the interface or pin changes.
 Each compiled kernel also exports `simpler_cpu_sim_target()` through
-`cpu_sim_target.h`, returning the platform name (`a2a3sim` or `a5sim`).
+`cpu_sim_target.h`, returning the platform name (`a2a3sim`, `a5sim`, or `wsesim`).
 The simulator loader checks this marker before resolving
 the kernel entry or registering hooks. It rejects prebuilt kernels from the
 other family, unknown families, and older kernels without a marker; rebuild

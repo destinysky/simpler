@@ -4,15 +4,15 @@
 
 ## New Scene Test
 
-An L3 scene that qualifies default automatic admission declares
-`@scene_test(level=3, runtime=..., automatic_admission=True)`. Both pytest and
-standalone factories then omit `pipeline_depth`, `launch_depth`,
-`pending_run_depth`, and `workspace_budget_bytes`; supplying any of them in its
-case config is an error, including `None` or zero. Existing scenes retain their
-explicit launch-depth policy. Each automatic class gets a fresh standalone
-Worker so cold-start assertions cannot inherit another class's capacity.
-This is scene metadata, not a Worker configuration option. Assert the actual
-Worker mode and use endpoint capacity/identity evidence in the scene.
+Omit `pipeline_depth`, `launch_depth` and `pending_run_depth` from scene
+configs. The runtime determines admission for pytest and standalone runs.
+For a serial control, wait for each handle before submitting the next run.
+
+A cold-start L3 admission test can request a fresh Worker with
+`@scene_test(level=3, runtime=..., automatic_admission=True)`.
+This metadata isolates the test from previous resource use. Check
+actual capacity, blocked callers, slot identities and launch markers to
+establish which operations overlapped.
 
 Create a `test_*.py` file using the `@scene_test` decorator:
 
@@ -66,9 +66,15 @@ pytest examples tests/st --platform a2a3sim
 # Standalone (single case)
 python test_my_kernel.py -p a2a3sim
 
-# On hardware (SDMA demos and the isolated fault case use separate tasks)
+# Prepare kernels and fault inputs before requesting hardware.
+python -m simpler_setup.tools.scene_test_compile examples tests/st \
+    -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --require-pto-isa
+python -m simpler_setup.tools.scene_test_compile tests/st/aicore_op_timeout \
+    -m sdma_fault --platform a2a3 --require-pto-isa
+
+# Run the ordinary suite, SDMA demos and fault cases in separate hardware tasks.
 pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4
-pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --device 4-5
+pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-5
 pytest examples tests/st -m sdma_fault --platform a2a3 --device 4
 ```
 
@@ -89,12 +95,16 @@ Key fields:
   where nothing survived (that means the SDK is missing). Used by
   [`qwen3_14b_decode`](../../examples/a2a3/tensormap_and_ringbuffer/qwen3_14b_decode/)
   for its CANN attention extern.
-- `CASES[].config` is optional. Ordinary cases should omit `aicpu_thread_num`
-  and use the architecture default; set it only when the test specifically
-  exercises a thread-count or scheduler-topology behavior.
+- `CASES[].config` is optional. The runtime selects the AICPU thread count.
 - The framework owns the `config` namespace. Its keys are
-  `aicpu_thread_num`, `runtime_env`, `device_count`, and `num_sub_workers`;
+  `runtime_env`, `device_count`, `num_sub_workers`, `calendar_pgo_mode`, and
+  `outer_calendar_hash`. The default outer bucket uses a stable 64-bit digest of
+  the case name, or zero for unnamed cases. Select distinct buckets for
+  incompatible task layouts submitted to the same A5 HBG callable.
   `runtime_env` accepts `ring_task_window`, `ring_heap`, and `ring_dep_pool`.
+  Pytest and the standalone runner group cases by the capacity their runtime
+  consumes. The harness passes it to `Worker.init(runtime_env=...)`. TMR uses
+  all four rings and accepts a scalar broadcast or four values per field.
   On A2/A3 and A5, `host_build_graph` reads slot 0 of `ring_task_window` and
   `ring_heap`. The graph heap defaults to 256 MiB. When a graph exceeds that
   capacity, use the required byte count in the bind diagnostic to size the

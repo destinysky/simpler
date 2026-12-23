@@ -79,6 +79,7 @@ def test_independent_interleaved(st_platform, st_device_ids, tmp_path, partial, 
             output = tmp_path / f"repeat{repeat}"
             output.mkdir()
             config = CallConfig()
+            config.outer_calendar_hash = 0
             config.enable_chip_swimlane = 1
             config.enable_dep_gen = True
             config.output_prefix = str(output)
@@ -109,7 +110,7 @@ def test_independent_interleaved(st_platform, st_device_ids, tmp_path, partial, 
             for task in executing:
                 cores = [row[0] for row in rows if row[1] == task]
                 assert len(cores) == len(set(cores))
-            deps = json.loads((captures[0].parent / "deps.json").read_text())
+            deps = json.loads((output / "deps.json").read_text())
             assert not [
                 edge for edge in deps["edges"] if int(edge["pred"]) in executing and int(edge["succ"]) in executing
             ]

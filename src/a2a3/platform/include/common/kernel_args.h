@@ -42,7 +42,7 @@
 #include "common/runtime_shared_state.h"
 #include "common/launch_entry_args.h"
 
-inline constexpr bool PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE = true;
+inline constexpr bool PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT = false;
 
 // Forward declarations
 class Runtime;
@@ -141,13 +141,8 @@ struct KernelArgs {
     // Zero when the buffer was not allocated.
     uint64_t device_wall_data_base{0};
 
-    // Optional private result address and the actual invocation/report epoch.
-    // Kernel diagnostics-off calls keep the nonzero epoch for packet and Core
-    // identity while publishing no private record (base 0). Program retains its
-    // structured error record. A nonzero base names fully initialized storage
-    // and requires a nonzero epoch; raw legacy no-record calls may use 0/0.
+    // A zero address disables private result publication.
     uint64_t run_result_data_base{0};
-    uint64_t run_result_epoch{0};
 
     // This run's per-run terminal banks for the four queue-pair diagnostic
     // owners, each the address of that bank's first producer entry, resolved by
@@ -164,12 +159,19 @@ struct KernelArgs {
     // 32-bit tail.
     uint32_t enable_profiling_flag{0};  // Profiling umbrella bitmask; dump_args|chip_swimlane|pmu|dep_gen|scope_stats
 
-    // Keep the common 192-byte header span; runtime-specific information
+    // Keep the common 256-byte header span; runtime-specific information
     // is carried only by DeviceRuntimeLaunchDesc.
-    uint32_t reserved[8]{};
+    uint64_t dfx_recording_key{0};
+    uint64_t dfx_execution_control{0};
+    uint32_t dfx_enabled_features{0};
+    uint32_t reserved[2]{};
 
     uint32_t runtime_descriptor_bytes{0};
     RuntimeDescriptorSection runtime_section{};
+    // An ordinary launch carries an all-zero gate tuple.
+    uint64_t execution_gate_address{};
+    uint64_t execution_gate_identity{};
+    uint64_t execution_gate_generation{};
 };
 
 static_assert(offsetof(KernelArgs, runtime_args) == 0, "KernelArgs::runtime_args offset drift");
@@ -185,10 +187,15 @@ static_assert(
 // the four are read by name, so only their offsets say whether the group was
 // reordered or one of them was dropped.
 static_assert(
-    offsetof(KernelArgs, args_dump_run_terminal_bank) == 112, "KernelArgs::args_dump_run_terminal_bank offset drift"
+    offsetof(KernelArgs, args_dump_run_terminal_bank) == 104, "KernelArgs::args_dump_run_terminal_bank offset drift"
 );
-static_assert(offsetof(KernelArgs, runtime_section) == 184, "runtime descriptor section offset drift");
-static_assert(sizeof(KernelArgs) == 192, "KernelArgs launch-payload size drift");
+static_assert(offsetof(KernelArgs, dfx_recording_key) == 144, "DFX recording key offset drift");
+static_assert(offsetof(KernelArgs, dfx_execution_control) == 152, "DFX execution control offset drift");
+static_assert(offsetof(KernelArgs, runtime_section) == 176, "runtime descriptor section offset drift");
+static_assert(offsetof(KernelArgs, execution_gate_address) == 184);
+static_assert(offsetof(KernelArgs, execution_gate_identity) == 192);
+static_assert(offsetof(KernelArgs, execution_gate_generation) == 200);
+static_assert(sizeof(KernelArgs) == 208, "KernelArgs launch-payload size drift");
 static_assert(alignof(KernelArgs) == 8, "KernelArgs launch-payload alignment drift");
 // No conditional members: the struct body carries no preprocessor branch, so
 // these values are the same in every translation unit that sees this header.
@@ -204,13 +211,13 @@ static_assert(
 /**
  * AicoreLaunchArgs - the AICore entry's launch argument block.
  *
- * Mirrors `KERNEL_ENTRY(aicore_kernel)`'s parameter list field for field: ccec
+ * Mirrors `KERNEL_ENTRY(aicore_kernel_abi2)`'s parameter list field for field: ccec
  * demotes a struct parameter to a hidden pointer, so the entry takes a flat
  * scalar list and this is the host-side image of it. Changing either without
  * the other silently mis-decodes the block.
  *
  * Every address an AICore entry needs is here, so the entry publishes its
- * per-core state from these values alone and reads no GM to do it. The driver
+ * per-core state once an optional gate permits execution. The driver
  * copies the block during the launch call, so the host builds it after
  * collector arming and these are this run's final values.
  */
@@ -219,29 +226,27 @@ struct AicoreLaunchArgs {
     uint32_t enable_profiling_flag;
     uint64_t ffts_base_addr;
     uint64_t chip_swimlane_aicore_rotation_table;
-    // This run's report identity. Non-zero on a native program launch, and the
-    // AICore commits it last in its handshake report so the AICPU accepts only
-    // this run's report. Zero on a kernel/persistent launch, which keeps the
-    // `aicore_done != 0` predicate.
-    uint64_t report_epoch;
+    // An ordinary launch carries an all-zero gate tuple.
+    uint64_t execution_gate_address;
+    uint64_t execution_gate_identity;
+    uint64_t execution_gate_generation;
 };
 
-static_assert(sizeof(AicoreLaunchArgs) == 40, "AicoreLaunchArgs size drift");
+static_assert(offsetof(AicoreLaunchArgs, execution_gate_address) == 32);
+static_assert(offsetof(AicoreLaunchArgs, execution_gate_identity) == 40);
+static_assert(offsetof(AicoreLaunchArgs, execution_gate_generation) == 48);
+static_assert(sizeof(AicoreLaunchArgs) == 56, "AicoreLaunchArgs size drift");
 
 /**
  * Fill the `AicoreLaunchArgs` fields every architecture shares, from the
  * `KernelArgs` the host already built for the AICPU.
- *
- * `report_epoch` is the projection that gives both processors the same run
- * identity: the AICPU reads `KernelArgs::run_result_epoch` directly, the AICore
- * has no `KernelArgs`, so the identical value travels here. A native program
- * launch supplies a non-zero epoch; a kernel/persistent launch leaves it 0,
- * which selects the protocol that predates the stamp.
  */
 inline void fill_shared_launch_args(AicoreLaunchArgs &args, const KernelArgs &k_args) {
     args.runtime_args = k_args.runtime_descriptor_bytes == 0 ? reinterpret_cast<uint64_t>(k_args.runtime_args) : 0;
     args.enable_profiling_flag = k_args.enable_profiling_flag;
-    args.report_epoch = k_args.run_result_epoch;
+    args.execution_gate_address = k_args.execution_gate_address;
+    args.execution_gate_identity = k_args.execution_gate_identity;
+    args.execution_gate_generation = k_args.execution_gate_generation;
 }
 
 /**
@@ -257,9 +262,8 @@ inline void fill_arch_launch_args(AicoreLaunchArgs &args, const KernelArgs &k_ar
  * InitArgs - per-device runtime configuration
  *
  * Uploaded at worker init via `simpler_aicpu_init`, before any
- * register_callable/exec launch. Republished when first-use provisioning adds
- * an async-DMA workspace. The values do not ride on per-run KernelArgs; the
- * resident AICPU SO keeps the latest configuration across task launches.
+ * register_callable/exec launch. The resident AICPU SO keeps the configuration,
+ * including the SDMA address, across task launches.
  *
  * `regs` / `pmu_reg_addrs` are intentionally NOT here. The host owns both
  * tables per device context, but their addresses still reach the device on the

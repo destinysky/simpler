@@ -26,17 +26,23 @@ struct BlockCount : simpler::hbg::ConfigBase {
     int32_t value;
 };
 
-void graph_body(const GraphTaskArgs &args, const BlockCount &blocks) {
-    const auto &out = args.tensor(0).ref();
+template <typename Mark>
+void submit_stamp_and_mark(const simpler::hbg::Tensor &out, int32_t blocks, Mark value) {
     CoreTaskArgs stamp;
     stamp.add_inout(out);
-    stamp.launch_spec.set_block_num(blocks.value == 0 ? out.shapes[0] / 64 : blocks.value);
+    stamp.launch_spec.set_block_num(blocks);
     rt_submit_aic_task(0, stamp);
 
     CoreTaskArgs mark;
     mark.add_inout(out);
-    mark.add_scalar(args.scalar(0));
+    mark.add_scalar(value);
     rt_submit_aiv_task(1, mark);
+}
+
+void graph_body(const GraphTaskArgs &args, const BlockCount &blocks) {
+    const auto &out = args.tensor(0).ref();
+    const int32_t block_count = blocks.value == 0 ? out.shapes[0] / 64 : blocks.value;
+    submit_stamp_and_mark(out, block_count, args.scalar(0));
 }
 
 void heap_layout_body(const GraphTaskArgs &args, const BlockCount &blocks) {
@@ -64,18 +70,13 @@ void heap_layout_body(const GraphTaskArgs &args, const BlockCount &blocks) {
     graph_body(args, blocks);
 }
 
-void submit_graph(uint64_t graph_id, const simpler::hbg::Tensor &out, BlockCount blocks, int64_t mark, int64_t bucket) {
+void submit_graph(
+    uint64_t graph_id, const simpler::hbg::Tensor &out, BlockCount blocks, int64_t mark, uint64_t bucket
+) {
     GraphTaskArgs graph;
     graph.add_inout(out);
     graph.add_scalar(mark);
-    if (bucket < 0) {
-        rt_submit_graph(graph_id, &graph_body, graph, blocks);
-    } else {
-        rt_submit_graph(
-            graph_id, &graph_body, graph, blocks,
-            simpler::hbg::GraphSubmitOptions{.calendar_hash = static_cast<uint64_t>(bucket)}
-        );
-    }
+    rt_submit_graph(graph_id, &graph_body, graph, blocks, simpler::hbg::GraphSubmitOptions{bucket});
 }
 
 }  // namespace
@@ -92,9 +93,9 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const auto graph_id = args.scalar<uint64_t>(1);
     const auto prefix_graph_id = args.scalar<uint64_t>(4);
     if (prefix_graph_id != 0) {
-        submit_graph(prefix_graph_id, args.tensor(1).ref(), blocks, args.scalar<int64_t>(5), args.scalar<int64_t>(6));
+        submit_graph(prefix_graph_id, args.tensor(1).ref(), blocks, args.scalar<int64_t>(5), args.scalar<uint64_t>(6));
     }
-    submit_graph(graph_id, args.tensor(0).ref(), blocks, args.scalar<int64_t>(2), args.scalar<int64_t>(3));
+    submit_graph(graph_id, args.tensor(0).ref(), blocks, args.scalar<int64_t>(2), args.scalar<uint64_t>(3));
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry_heap_layout(const ChipTaskArgs &args) {
@@ -103,12 +104,55 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry_heap_layou
     graph.add_scalar(args.scalar<int64_t>(2));
     rt_submit_graph(
         args.scalar<uint64_t>(1), &heap_layout_body, graph, BlockCount{2},
-        simpler::hbg::GraphSubmitOptions{.calendar_hash = args.scalar<uint64_t>(3)}
+        simpler::hbg::GraphSubmitOptions{args.scalar<uint64_t>(3)}
     );
+}
+
+__attribute__((visibility("default"))) void aicpu_orchestration_entry_outer(const ChipTaskArgs &args) {
+    submit_stamp_and_mark(args.tensor(0).ref(), args.scalar<int32_t>(0), args.scalar<uint64_t>(2));
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry_alternate(const ChipTaskArgs &args) {
     aicpu_orchestration_entry(args);
+}
+
+__attribute__((visibility("default"))) void aicpu_orchestration_entry_prefill_mixed(const ChipTaskArgs &args) {
+    const BlockCount blocks(static_cast<int32_t>(args.scalar<int64_t>(0)));
+    const auto graph_id = args.scalar<uint64_t>(1);
+    const auto mark = args.scalar<int64_t>(2);
+    const auto bucket = args.scalar<uint64_t>(3);
+    const auto outer_mark = args.scalar<int64_t>(5);
+    submit_graph(graph_id, args.tensor(0).ref(), blocks, mark, bucket);
+
+    CoreTaskArgs outer_stamp;
+    outer_stamp.add_inout(args.tensor(1).ref());
+    outer_stamp.launch_spec.set_block_num(blocks.value);
+    rt_submit_aic_task(0, outer_stamp);
+
+    CoreTaskArgs outer_mark_task;
+    outer_mark_task.add_inout(args.tensor(1).ref());
+    outer_mark_task.add_scalar(outer_mark);
+    rt_submit_aiv_task(1, outer_mark_task);
+}
+
+__attribute__((visibility("default"))) void aicpu_orchestration_entry_group(const ChipTaskArgs &args) {
+    const BlockCount blocks(args.scalar<int32_t>(0));
+    CoreTaskArgs first;
+    first.add_inout(args.tensor(1).ref());
+    first.launch_spec.set_block_num(blocks.value);
+    const auto before = rt_submit_aic_task(0, first).task_id();
+
+    GraphTaskArgs body;
+    body.add_inout(args.tensor(0).ref());
+    body.add_scalar(args.scalar<int64_t>(2));
+    body.set_dependencies(&before, 1);
+    const auto after = rt_submit_graph(1, &graph_body, body, blocks, simpler::hbg::GraphSubmitOptions{0}).task_id;
+
+    CoreTaskArgs last;
+    last.add_inout(args.tensor(1).ref());
+    last.add_scalar(args.scalar<int64_t>(2));
+    last.set_dependencies(&after, 1);
+    rt_submit_aiv_task(1, last);
 }
 
 }  // extern "C"

@@ -244,9 +244,12 @@ class TestWireConstantAgreement:
             "TASK_LAUNCHED": worker_mod._TASK_LAUNCHED,
             "TASK_ENDED": worker_mod._TASK_ENDED,
             "TASK_FAULTED": worker_mod._TASK_FAULTED,
+            "TASK_WITHDRAWN": worker_mod._TASK_WITHDRAWN,
             "TASK_FAILED": worker_mod._TASK_FAILED,
             "ACTIVATE": worker_mod._ACTIVATE,
             "PREPARE_READY": worker_mod._PREPARE_READY,
+            "ACTIVE_PREPARE_READY": worker_mod._ACTIVE_PREPARE_READY,
+            "CANCEL_STAGED": worker_mod._CANCEL_STAGED,
         }
         assert declared == dict(MAILBOX_STATE_VALUES)
 
