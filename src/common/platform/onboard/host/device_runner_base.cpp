@@ -4482,7 +4482,7 @@ int DeviceRunnerBase::request_peer_cancel(const ActiveExecution &active) {
 }
 
 int DeviceRunnerBase::ensure_device_run_result_region(
-    const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx
+    const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx, bool opretry_enabled
 ) {
     const uint32_t pipeline_slot = identity.pipeline_slot;
     kernel_args.args.run_result_data_base = 0;
@@ -4512,11 +4512,12 @@ int DeviceRunnerBase::ensure_device_run_result_region(
         return free_failure || execution_mode_latch().is_kernel() ? acquire_rc : PTO_RUNTIME_ERR_INTERNAL;
     }
     if (!result->lease.initialized()) {
-        // Clear before exposing the address, even if AICPU never enters.
-        // Only a cold allocation needs its evidence and cancellation lines initialized.
-        const NativeInvocationResultStorage cold{};
-        const size_t bytes = result->lease.reused() ? sizeof(cold.result.verdict) : sizeof(cold);
-        const int rc = rtMemcpy(result->lease.device_ptr(), bytes, &cold, bytes, RT_MEMCPY_HOST_TO_DEVICE);
+        // Initialize once before publishing the address. A reused opretry lease needs a fresh STOP identity.
+        NativeInvocationResultStorage initial{};
+        if (opretry_enabled) initial.opretry.dispatch_id = identity.dispatch_id;
+        const size_t bytes =
+            result->lease.reused() && !opretry_enabled ? sizeof(initial.result.verdict) : sizeof(initial);
+        const int rc = rtMemcpy(result->lease.device_ptr(), bytes, &initial, bytes, RT_MEMCPY_HOST_TO_DEVICE);
         if (rc != 0) return rc;
         result->lease.mark_initialized();
     }

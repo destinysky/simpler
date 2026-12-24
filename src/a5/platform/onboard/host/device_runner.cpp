@@ -509,7 +509,7 @@ int DeviceRunner::prepare_execution(
 
     // Kernel execution keeps its invocation identity without requesting private
     // detail when diagnostics are off. Program retains its structured errors.
-    rc = ensure_device_run_result_region(identity, execution->kernel_args, execution->dfx);
+    rc = ensure_device_run_result_region(identity, execution->kernel_args, execution->dfx, opretry_enabled_);
     if (rc != 0) return rc;
 
     if (block_dim < 1) {
@@ -728,15 +728,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
             try {
                 activate_launch_shape(runtime);
                 if (int fence_rc = arm_run_fence(prepared); fence_rc != 0) return fence_rc;
-                if (opretry_enabled_) {
-                    const auto address = prepared.kernel_args.args.run_result_data_base +
-                                         offsetof(NativeInvocationResultStorage, opretry);
-                    OpRetryControl initial{};
-                    initial.dispatch_id = prepared.identity.dispatch_id;
-                    const int rc = copy_to_device(reinterpret_cast<void *>(address), &initial, sizeof(initial));
-                    if (rc != 0) return rc;
-                    prepared.kernel_args.args.opretry_enabled = 1;
-                }
+                if (opretry_enabled_) prepared.kernel_args.args.opretry_enabled = 1;
                 if (!prepared.caller_owns_submission) {
                     if (int arm_rc = arm_collectors_for_run(runtime, prepared); arm_rc != 0) return arm_rc;
                     // This run's own core types, resolved from its own prepared

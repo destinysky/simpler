@@ -880,6 +880,7 @@ void Scheduler::fail_ready_tasks_on_opretry_give_up() {
 // call, under the same non-throwing completion-callback contract as ordinary
 // endpoint completion.
 void Scheduler::dispatch_ready(bool scan_preparable) {
+    // Only endpoint progress can start a freeze, before this dispatch pass.
     if (opretry_frozen()) return;
     dispatch_round_count_.fetch_add(1, std::memory_order_relaxed);
     std::optional<RunId> run_snapshot;
@@ -916,7 +917,6 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
     // iteration. Completions are included because they can make dependent
     // tasks READY while this thread drains the completion queue.
     if (scan_preparable) dispatch_preparable_next_level_singles();
-    if (opretry_frozen()) return;
 
     // After staging, so a run staged in this very round can be authorized in
     // it rather than waiting for the next wake. Authorization does not move the
@@ -1043,7 +1043,6 @@ void Scheduler::stage_preparable_run(RunId run_id) {
     }
 
     for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
-        if (opretry_frozen()) return;
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
         if (worker == nullptr || !worker->can_stage()) continue;
         if (cfg_.ready_next_level_queues->single_empty(worker_id, run_id)) continue;
@@ -1073,7 +1072,6 @@ void Scheduler::stage_preparable_run(RunId run_id) {
 }
 
 void Scheduler::dispatch_sub_ready(const std::optional<RunId> &run_snapshot) {
-    if (opretry_frozen()) return;
     TaskSlot slot;
     while (run_snapshot ? cfg_.ready_sub_queue->try_pop(*run_snapshot, slot) : cfg_.ready_sub_queue->try_pop(slot)) {
         TaskSlotState &s = *cfg_.ring->slot_state(slot);
@@ -1159,7 +1157,6 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
     TaskSlot slot;
     while (run_snapshot ? cfg_.ready_next_level_queues->try_front_group(*run_snapshot, slot) :
                           cfg_.ready_next_level_queues->try_front_group(slot)) {
-        if (opretry_frozen()) return {};
         TaskSlotState &s = *cfg_.ring->slot_state(slot);
         if (s.state.load(std::memory_order_acquire) != TaskState::READY) {
             cfg_.ready_next_level_queues->pop_group_if_front(run_snapshot, slot);
@@ -1287,7 +1284,6 @@ bool Scheduler::dispatch_next_level_singles(
     bool verify_group_barrier
 ) {
     for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
-        if (opretry_frozen()) return false;
         if (reserved_worker_ids.find(worker_id) != reserved_worker_ids.end()) continue;
 
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);

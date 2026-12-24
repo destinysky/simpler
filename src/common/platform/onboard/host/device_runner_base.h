@@ -2474,7 +2474,8 @@ protected:
      * backing before recording. Reuse preserves any existing replay evidence.
      */
     int ensure_device_run_result_region(
-        const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx
+        const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx,
+        bool opretry_enabled = false
     );
 
     /**
