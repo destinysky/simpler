@@ -405,6 +405,8 @@ struct WorkerCompletion {
     size_t retained_stage_bytes{0};
     // Returns transport ownership without completing the logical TaskSlot.
     bool opretry_withdrawn{false};
+    // The failed member returned its entry after coordinated STOP.
+    bool opretry_retired{false};
 };
 
 // One task's terminal result, independent of its ring slot's lifetime.

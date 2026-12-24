@@ -25,7 +25,18 @@
 #include "worker_manager.h"
 
 namespace {
-enum class Fault { TRANSIENT, PERSISTENT, STOP_REJECTED, COMMIT_REJECTED, NO_RETRY_CAPACITY, CLOSE_COMMIT };
+enum class Fault {
+    TRANSIENT,
+    PERSISTENT,
+    STOP_REJECTED,
+    COMMIT_REJECTED,
+    NO_RETRY_CAPACITY,
+    CLOSE_COMMIT,
+    TERMINAL,
+    RETRY_TERMINAL,
+    MIXED,
+    MIXED_TERMINAL_FIRST
+};
 enum class CloseMode { STOPPING, CONTROL_ONLY, CONTROL_ONLY_REJECTED };
 // Only the endpoint is simulated; graph, run accounting and coordination are production code.
 class StopEndpoint final : public WorkerEndpoint {
@@ -66,10 +77,17 @@ public:
             accepted_ = true;
             ++accepts;
             event.kind = WorkerProgressKind::ACCEPTED;
+        } else if (fault_ == Fault::TERMINAL || (fault_ == Fault::RETRY_TERMINAL && submitted == 2) ||
+                   (fault_ == Fault::MIXED && caps_.worker_id == 1)) {
+            completed_ = true;
+            event.kind = WorkerProgressKind::COMPLETED;
+            event.completion.outcome = EndpointOutcome::TASK_FAILURE;
+            event.completion.error_message = "diagnostic publication failed";
         } else if (fail_ && caps_.worker_id == 0 && !faulted_) {
             faulted_ = true;
             event.kind = WorkerProgressKind::FAULTED;
         } else if (!fail_ || prepared_.load() || closing_.load()) {
+            event.completion.opretry_retired = prepared_.load();
             completed_ = true;
             event.kind = WorkerProgressKind::COMPLETED;
         } else return false;
@@ -137,9 +155,13 @@ void check_retry(Fault fault, bool single = false, bool second_fault = false, Cl
     Scheduler scheduler;
     Orchestrator orch;
     ring.init(1ULL << 20);
+    // WorkerManager polls in registration order. Exercise both orders of the same two results.
+    const bool terminal_first = fault == Fault::MIXED_TERMINAL_FIRST;
+    if (terminal_first) fault = Fault::MIXED;
     auto first = std::make_unique<StopEndpoint>(0, fault, second_fault);
     auto peer = std::make_unique<StopEndpoint>(1, fault, second_fault);
     auto *first_ptr = first.get(), *peer_ptr = peer.get();
+    if (terminal_first) std::swap(first, peer);
     manager.add_next_level_endpoint(std::move(first));
     manager.add_next_level_endpoint(std::move(peer));
     manager.start(
@@ -195,7 +217,11 @@ void check_retry(Fault fault, bool single = false, bool second_fault = false, Cl
     cfg.ready_next_level_queues = &next;
     cfg.manager = &manager;
     cfg.opretry_enabled = true;
+    cfg.run_failed_cb = [&](RunId id) {
+        return orch.run_failed(id);
+    };
     cfg.opretry_timeout_s = fault == Fault::NO_RETRY_CAPACITY ? 0.2 : 3;
+    if (fault == Fault::RETRY_TERMINAL) cfg.opretry_retry_count = 2;
     cfg.enqueue_ready_cb = [&](TaskSlot slot) {
         orch.enqueue_ready(slot);
     };
@@ -250,7 +276,16 @@ void check_retry(Fault fault, bool single = false, bool second_fault = false, Cl
     EXPECT_TRUE(orch.run_done(run));
     if (control_only) EXPECT_FALSE(first_ptr->closing_polled || peer_ptr->closing_polled);
     if (orch.run_done(run)) {
-        if (fault != Fault::TRANSIENT) {
+        if (fault == Fault::TERMINAL || fault == Fault::MIXED || fault == Fault::RETRY_TERMINAL) {
+            EXPECT_TRUE(orch.run_failed(run));
+            EXPECT_THROW(orch.wait_run(run), std::runtime_error);
+            EXPECT_EQ(scheduler.opretry_gave_up(), fault != Fault::TERMINAL);
+            for (auto *endpoint : {first_ptr, peer_ptr}) {
+                EXPECT_EQ(endpoint->submitted, fault == Fault::RETRY_TERMINAL ? 2 : 1);
+                EXPECT_EQ(endpoint->commits, 0);
+                if (fault != Fault::MIXED) EXPECT_EQ(endpoint->stop_requests, fault == Fault::TERMINAL ? 0 : 1);
+            }
+        } else if (fault != Fault::TRANSIENT) {
             EXPECT_TRUE(orch.run_failed(run));
             EXPECT_THROW(orch.wait_run(run), std::runtime_error);
             EXPECT_EQ(
@@ -267,7 +302,8 @@ void check_retry(Fault fault, bool single = false, bool second_fault = false, Cl
             EXPECT_EQ(peer_ptr->submitted, first_ptr->submitted.load());
             EXPECT_EQ(first_ptr->commits, second_fault ? 2 : 1);
         }
-        if (fault != Fault::STOP_REJECTED && !second_fault) EXPECT_EQ(retained, 2);
+        if (fault != Fault::STOP_REJECTED && fault != Fault::TERMINAL && fault != Fault::MIXED && !second_fault)
+            EXPECT_EQ(retained, 2);
         if (!single) {
             EXPECT_EQ(ring.slot_state(b)->state.load(), TaskState::CONSUMED);
             EXPECT_EQ(ring.slot_state(c)->state.load(), TaskState::CONSUMED);
@@ -281,6 +317,12 @@ void check_retry(Fault fault, bool single = false, bool second_fault = false, Cl
 }
 }  // namespace
 
+TEST(OpRetryRetentionTest, TerminalFailureUsesNormalRunFailure) { check_retry(Fault::TERMINAL, true); }
+TEST(OpRetryRetentionTest, TerminalFailureDuringRetryDoesNotReplay) { check_retry(Fault::RETRY_TERMINAL, true); }
+TEST(OpRetryRetentionTest, MixedMemberFailuresCannotReplay) {
+    check_retry(Fault::MIXED, true);
+    check_retry(Fault::MIXED_TERMINAL_FIRST, true);
+}
 TEST(OpRetryRetentionTest, RetryContinuesIndependentBAndDependentC) { check_retry(Fault::TRANSIENT); }
 TEST(OpRetryRetentionTest, PersistentFailureStopsAfterOneRetry) { check_retry(Fault::PERSISTENT); }
 TEST(OpRetryRetentionTest, StopFailureTerminatesWithoutRetry) { check_retry(Fault::STOP_REJECTED); }

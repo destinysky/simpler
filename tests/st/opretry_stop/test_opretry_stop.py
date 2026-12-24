@@ -16,10 +16,12 @@ import select
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 from simpler import OpRetryConfig, Worker
+from simpler import worker as worker_mod
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
     CallConfig,
@@ -50,6 +52,8 @@ EXPIRED_STOP_TIMEOUT_S = 1e-12
 CASES = {
     "healthy-off": 0,
     "healthy-on": 0,
+    "dfx-off": 0,
+    "dfx-on": 0,
     "orch-fatal": 3,
     "completion-invalid": 1,
     "completion-overflow": 2,
@@ -117,6 +121,9 @@ def test_a5_opretry_stop(st_device_ids, tmp_path, case):
     env["SIMPLER_SCHEDULER_TIMEOUT_MS"] = "3000"
     env["SIMPLER_STREAM_SYNC_TIMEOUT_MS"] = "40000"
     env["SIMPLER_OP_EXECUTE_TIMEOUT_US"] = "30000000"
+    if case.startswith("dfx-"):
+        # Let the standalone probe import the mainline joined-launch test helpers.
+        env["PYTHONPATH"] = os.pathsep.join((str(ROOT), env.get("PYTHONPATH", "")))
     if fault == "aiv-trap":
         # Keep the software watchdog behind the injected hardware exception.
         env["SIMPLER_SCHEDULER_TIMEOUT_MS"] = "20000"
@@ -150,6 +157,8 @@ def test_a5_opretry_stop(st_device_ids, tmp_path, case):
             discard_session(process.pid)
             print(log.read_text(errors="replace"), flush=True)
     evidence = log.read_text(errors="replace")
+    if case.startswith("dfx-"):
+        evidence += "\n".join(path.read_text(errors="replace") for path in tmp_path.glob("host.*.log"))
     if fault == "aiv-trap":
         # RTS may expose the vector exception in a plog instead of stdout.
         # Codes here classify test evidence, never production retry eligibility.
@@ -166,7 +175,13 @@ def test_a5_opretry_stop(st_device_ids, tmp_path, case):
     assert f"[OPRETRY_TEST] PASS case={case}" in evidence
     if fault != "aiv-trap":
         assert "507014" not in evidence
-    if case.startswith("healthy"):
+    if case.startswith("dfx-"):
+        for phase in ("joined", "sdma"):
+            assert evidence.count(f"[OPRETRY_TEST] DFX_INJECTED rank=0 phase={phase}") == 1
+        assert "[OPRETRY_TEST] JOINED_DFX_PASS" in evidence
+        assert "[OPRETRY_TEST] NEXT_RUN_PASSED" in evidence
+        assert not re.search(r"\[OPRETRY\] (?:FAULT|STOP_|GROUP_|RETRY_|GIVE_UP)", evidence)
+    elif case.startswith("healthy"):
         assert "[OPRETRY] FAULT" not in evidence
     else:
         assert "[OPRETRY] FAULT" in evidence
@@ -193,13 +208,109 @@ def test_a5_opretry_stop(st_device_ids, tmp_path, case):
             )
 
 
+def init_with_dfx_failure(worker, devices, directory):
+    # Each forked child flushes joined A, joined B, then SDMA A. Only fail A in each pair.
+    flush = worker_mod._flush_host_log_or_warn
+    phases = iter(("joined", None, "sdma"))
+
+    def flush_task(context):
+        flushed = flush(context)
+        if not flushed or not context.endswith(": task completion"):
+            return flushed
+        phase = next(phases, None)
+        if phase is None:
+            return flushed
+        peer_done = directory / f"{phase}.peer.flushed"
+        if context == f"chip_process dev={devices[1]}: task completion":
+            peer_done.touch()
+        if context == f"chip_process dev={devices[0]}: task completion":
+            wait_until(peer_done.exists, RUN_TIMEOUT_S, f"rank 1 did not finish {phase} capture")
+            print(f"[OPRETRY_TEST] DFX_INJECTED rank=0 phase={phase}", flush=True)
+            return False
+        return flushed
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(worker_mod, "_flush_host_log_or_warn", flush_task)
+        worker.init()
+    assert min(worker._chip_run_resource_set_counts) >= 2, "test requires two concurrent run slots per chip"
+
+
+def run_joined_dfx(worker, devices, directory):
+    # A shared SDMA workspace fences early launch. Prove a real join before allocating it.
+    from _task_interface import _set_host_log_directory  # noqa: PLC0415
+
+    from tests.st.a5.tensormap_and_ringbuffer import test_dfx_joined_launch_attribution as joined  # noqa: PLC0415
+
+    _set_host_log_directory(str(directory))
+    vector = worker.register(joined.TestDfxJoinedLaunchAttribution().build_callable("a5")["vector"])
+    init_with_dfx_failure(worker, devices, directory)
+    trace = joined._ChildTrace(worker)
+    outputs = []
+
+    def make_graph(label, value):
+        config = CallConfig()
+        config.enable_chip_swimlane = joined._SWIMLANE_TASK_TIMING
+        config.output_prefix = str(directory / label)
+        tasks = []
+        for rank in range(2):
+            args = TaskArgs()
+            for initial in (value + rank, value + 1):
+                buf = worker.create_buffer(joined.SIZE * 4)
+                buf.shm.buf[:] = array.array("f", [initial] * joined.SIZE).tobytes()
+                args.add_tensor(buf.tensor((joined.SIZE,), DataType.FLOAT32), TensorArgType.INPUT)
+            out = worker.create_buffer(joined.SIZE * 4)
+            args.add_tensor(out.tensor((joined.SIZE,), DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+            args.add_scalar(joined._SPIN_ITERS)
+            tasks.append(args)
+            outputs.append((out, joined._golden(value + rank, value + 1)))
+
+        def graph(orch, *_):
+            for rank, args in enumerate(tasks):
+                orch.submit_next_level(vector, args, config, worker=rank)
+
+        return graph
+
+    graph_a, graph_b = (make_graph(label, value) for label, value in zip("AB", joined._PAIR_INPUT_VALUES))
+    first = worker.submit(graph_a)
+    second = worker.submit(graph_b)
+    run_ids = (first._run_id, second._run_id)
+    with pytest.raises(RuntimeError, match="diagnostic Host log flush failed"):
+        first.wait(timeout=RUN_TIMEOUT_S)
+    second.wait(timeout=RUN_TIMEOUT_S)
+    assert first.finalized and second.finalized
+    for out, expected in outputs:
+        assert bytes(out.shm.buf) == array.array("f", [expected] * joined.SIZE).tobytes()
+
+    # The real flush precedes the injected error. Match each receipt to this rank's A -> B.
+    spans = trace.spans()
+    for rank in range(2):
+        pid = worker._chip_pids[rank]
+        pair = []
+        for label, run_id in zip("AB", run_ids):
+            (path,) = (directory / label / f"rank{rank}").rglob("dispatch_identity.json")
+            identity = joined._read_sidecar(path)
+            assert (identity["host_pid"], identity["run_id"]) == (pid, run_id)
+            pair.append(identity["endpoint_dispatch_id"])
+        records = joined._join_records(spans, pid)
+        assert tuple(pair) in joined._established_pairs(records), (rank, pid, pair, records)
+        print(
+            f"[OPRETRY_TEST] JOIN_PROVED rank={rank} pid={pid} A={pair[0]} B={pair[1]} observed=1 unfired=1 rc=0",
+            flush=True,
+        )
+    print("[OPRETRY_TEST] JOINED_DFX_PASS", flush=True)
+
+
 def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
     configure_logging("timing")
+    dfx = case.startswith("dfx-")
+    labels = "AB" if dfx else "ABC"
     options = (
         {}
-        if case == "healthy-off"
+        if case in ("healthy-off", "dfx-off")
         else {"opretry": OpRetryConfig(timeout_s=EXPIRED_STOP_TIMEOUT_S if case == "give-up" else 30.0)}
     )
+    if dfx:
+        options["collect_across_runs"] = True
     worker = Worker(level=3, platform="a5", runtime=RUNTIME, device_ids=devices, num_sub_workers=1, **options)
     handle = worker.register(build_callable(HERE))
     read_fd, write_fd = os.pipe()
@@ -209,7 +320,10 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
         assert os.read(read_fd, 1) == b"G"
 
     gate_handle = worker.register(build_gate)
-    worker.init()
+    if dfx:
+        run_joined_dfx(worker, devices, directory)
+    else:
+        worker.init()
     keepalive, tensors, hosts = [], {}, {}
 
     def allocate(rank, count, dtype, initial):
@@ -221,7 +335,7 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
         return target
 
     for rank in range(2):
-        for label in "ABC":
+        for label in labels:
             for field, count, dtype, initial in (
                 ("fetch", N, DataType.FLOAT32, SENTINEL),
                 ("token", 1, DataType.FLOAT32, SENTINEL),
@@ -232,27 +346,34 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
                 hosts[rank, label, field] = worker.create_buffer(count * 4)
     domain_holder, submitted = [], []
 
-    def graph(orch, _args, config):
+    def initialize_domain(orch, *_):
+        domain = orch.allocate_domain(
+            workspace_engines=("sdma",),
+            name="opretry_stop",
+            workers=[0, 1],
+            window_size=4 * 1024 * 1024,
+            buffers=[CommBufferSpec("source", "float32", N, N * 4)]
+            + [CommBufferSpec(f"signal_{label}", "uint32", 32, 128) for label in labels],
+            retain_after_run=dfx,
+        )
+        domain_holder.append(domain)
+        for rank in range(2):
+            orch.copy_to_domain(domain, rank, array.array("f", [100.0 + rank] * N).tobytes(), buffer="source")
+            for label in labels:
+                orch.copy_to_domain(domain, rank, bytes(128), buffer=f"signal_{label}")
+        return domain
+
+    def graph(orch, _args, config, tasks_to_submit="ABC"):
         try:
-            with orch.allocate_domain(
-                workspace_engines=("sdma",),
-                name="opretry_stop",
-                workers=[0, 1],
-                window_size=4 * 1024 * 1024,
-                buffers=[CommBufferSpec("source", "float32", N, N * 4)]
-                + [CommBufferSpec(f"signal_{label}", "uint32", 32, 128) for label in "ABC"],
-            ) as domain:
-                domain_holder.append(domain)
-                for rank in range(2):
-                    orch.copy_to_domain(domain, rank, array.array("f", [100.0 + rank] * N).tobytes(), buffer="source")
-                    for label in "ABC":
-                        orch.copy_to_domain(domain, rank, bytes(128), buffer=f"signal_{label}")
+            domain_scope = nullcontext(domain_holder[0]) if dfx else initialize_domain(orch)
+            with domain_scope as domain:
                 gate_buffer = orch.alloc((1,), DataType.UINT32)
-                gate_args = TaskArgs()
-                gate_args.add_tensor(gate_buffer.tensor((1,), DataType.UINT32), TensorArgType.OUTPUT)
-                orch.submit_sub(gate_handle, gate_args)
+                if "A" in tasks_to_submit:
+                    gate_args = TaskArgs()
+                    gate_args.add_tensor(gate_buffer.tensor((1,), DataType.UINT32), TensorArgType.OUTPUT)
+                    orch.submit_sub(gate_handle, gate_args)
                 tasks = {}
-                for label in "ABC":
+                for label in tasks_to_submit:
                     group = []
                     for rank in range(2):
                         args = TaskArgs()
@@ -281,18 +402,38 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
                         if label == "C":
                             args.add_dep_wait(tasks["A"])
                         group.append(args)
-                    tasks[label] = orch.submit_next_level_group(handle, group, config, workers=[0, 1])
+                    if dfx and label == "B":
+                        # Only per-chip submissions can stage behind an active run.
+                        for rank, args in enumerate(group):
+                            orch.submit_next_level(handle, args, config, worker=rank)
+                    else:
+                        tasks[label] = orch.submit_next_level_group(handle, group, config, workers=[0, 1])
                     submitted.append(label)
         finally:
-            os.write(write_fd, b"G")
+            if not dfx:
+                os.write(write_fd, b"G")
 
     config = CallConfig()
-    # Keep orchestration and scheduling on distinct AICPU threads while the
-    # orchestration-fatal case waits for the gate's output.
-    run = worker.submit(graph, config=config)
-    assert submitted == ["A", "B", "C"]
+    if dfx:
+        # A run that allocates a domain must drain before another can be admitted.
+        worker.run(initialize_domain)
+        config.enable_chip_swimlane = 1
+        config.output_prefix = str(directory / "capture")
+        first = worker.submit(lambda orch, args, _: graph(orch, args, config, "A"))
+        try:
+            run = worker.submit(lambda orch, args, cfg: graph(orch, args, cfg, "B"))
+            second_id = run._run_id
+            assert not first.done
+        finally:
+            os.write(write_fd, b"G")
+        with pytest.raises(RuntimeError, match="diagnostic Host log flush failed"):
+            first.wait(timeout=RUN_TIMEOUT_S)
+        assert first.finalized
+    else:
+        run = worker.submit(graph, config=config)
+    assert submitted == list(labels)
     (directory / "probe.ready").touch()
-    log = directory / "probe.log"
+    log = directory / (f"host.{os.getpid()}.log" if dfx else "probe.log")
     if case in ("give-up", "persistent"):
         with pytest.raises(RuntimeError):
             run.wait(timeout=RUN_TIMEOUT_S)
@@ -311,7 +452,7 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
     else:
         run.wait(timeout=RUN_TIMEOUT_S)
         for rank in range(2):
-            for label in "ABC":
+            for label in labels:
                 for field in ("fetch", "result", "evidence"):
                     target, host = tensors[rank, label, field], hosts[rank, label, field]
                     worker.copy_from(host, target)
@@ -322,10 +463,20 @@ def run_probe(case, devices, directory):  # noqa: PLR0912, PLR0915
                     elif field == "result":
                         assert all(value == 102.0 - rank for value in values)
                     else:
-                        expected = 2 if label == "A" and not case.startswith("healthy") else 1
+                        expected = 2 if label == "A" and CASES[case] else 1
                         assert values[0] == expected and values[3] == 0, (rank, label, list(values))
                         print(f"[OPRETRY_TEST] DEVICE rank={rank} task={label} attempts={values[0]}", flush=True)
-        if not case.startswith("healthy"):
+        if dfx:
+            assert run.finalized
+            assert worker_mod._flush_host_log_or_warn("opretry test dispatch evidence")
+            dispatches = [
+                line
+                for line in log.read_text(errors="replace").splitlines()
+                if "name=node.dispatch " in line and f" run_id={second_id} " in line and "prepare_only=1" in line
+            ]
+            assert sorted(int(re.search(r"\bworker_id=(\d+)", line)[1]) for line in dispatches) == [0, 1], dispatches
+            print("[OPRETRY_TEST] NEXT_RUN_PASSED prepared=2 A=1 B=1", flush=True)
+        elif not case.startswith("healthy"):
             evidence = log.read_text(errors="replace")
             lines = evidence.splitlines()
             commit = next(index for index, line in enumerate(lines) if "[OPRETRY] RETRY_COMMIT" in line)

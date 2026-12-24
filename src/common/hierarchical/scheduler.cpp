@@ -307,6 +307,10 @@ void Scheduler::coordinate_opretry() {
                 throw std::runtime_error("opretry coordination timeout expired");
             if (interrupted()) throw std::runtime_error("opretry interrupted");
         };
+        // A peer may already have failed this run through normal completion.
+        const auto run = cfg_.ring->slot_state(opretry_task_)->run_id;
+        if (cfg_.run_failed_cb && cfg_.run_failed_cb(run))
+            throw std::runtime_error("run failed before opretry coordination");
         for (;;) {
             const auto deadline = opretry_deadline_;
             opretry_phase_ = OpRetryPhase::Coordinating;
@@ -347,7 +351,8 @@ void Scheduler::coordinate_opretry() {
                 },
                 std::chrono::steady_clock::time_point::max()
             );
-            if (opretry_faulted_ || is_failure(opretry_completion_->outcome)) continue;
+            if (opretry_faulted_) continue;
+            if (is_failure(opretry_completion_->outcome)) throw std::runtime_error(opretry_completion_->error_message);
             lock.unlock();
             control_opretry_group(CTRL_OPRETRY_COMMIT, "COMMIT", opretry_deadline());
             break;
@@ -478,7 +483,10 @@ void Scheduler::worker_done(WorkerCompletion completion) {
         opretry_cv_.notify_all();
         return;
     }
-    if (cfg_.opretry_enabled && is_failure(completion.outcome)) worker_fault(completion);
+    // Only FAULTED requests a retry. An independent terminal failure also vetoes an active retry of this run.
+    if (is_failure(completion.outcome) && opretry_frozen() && !opretry_give_up_.load() &&
+        !completion.opretry_retired && s.run_id == cfg_.ring->slot_state(opretry_task_)->run_id)
+        give_up_opretry();
     bool failure_reported =
         is_failure(completion.outcome) && !(opretry_holds(completion.task_slot) && !opretry_give_up_.load());
     if (failure_reported && cfg_.on_task_failed_cb) {

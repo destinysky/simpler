@@ -318,6 +318,9 @@ void Worker::init() {
     cfg.opretry_enabled = opretry_enabled_;
     cfg.opretry_timeout_s = opretry_timeout_s_;
     cfg.opretry_retry_count = opretry_retry_count_;
+    cfg.run_failed_cb = [this](RunId run) {
+        return orchestrator_.run_failed(run);
+    };
     cfg.on_opretry_committed_cb = [this](TaskSlot task) {
         orchestrator_.mark_task_ended(task);
     };

@@ -359,6 +359,7 @@ from .task_interface import (
     CommDomainHandle,
     CommMarkerCleanupError,
     CommTeardownDeferred,
+    CoreSwimlaneCaptureFailed,
     DataType,
     DeviceMemoryInfo,
     ExecutionContextRefused,
@@ -4194,7 +4195,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     else:
                         cw.rearm_opretry(dispatch_id, timeout_ms or -1)
                         if target is not None:
-                            publish_completed_run(target, opretry_retired=True)
+                            publish_completed_run(target)
                         # Only a fresh dispatch of the same logical task may consume this permit.
                         opretry_prepared = identity
                     return 0, ""
@@ -4453,7 +4454,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 staged.published_disposition = disposition
 
         def publish_completed_run(
-            staged: _StagedRun, ccu_error: Exception | None = None, *, opretry_retired: bool = False
+            staged: _StagedRun, ccu_error: Exception | None = None, *, allow_opretry: bool = False
         ) -> tuple[int, str]:
             code = 0
             msg = ""
@@ -4470,9 +4471,14 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     terminal_staged_runs.append(staged)
                 code = 1
                 msg = _format_exc(f"chip_process dev={device_id}: chip run", e)
-            if code != 0 and opretry_enabled and not opretry_retired:
-                publish_opretry_fault(staged, msg)
-                return code, msg
+                # A released pre-launch refusal and a completed capture failure are terminal results.
+                if (
+                    allow_opretry
+                    and not isinstance(e, CoreSwimlaneCaptureFailed)
+                    and (staged.chip_run.launched or staged.chip_run._owner_recovery_required)
+                ):
+                    publish_opretry_fault(staged, msg)
+                    return code, msg
             if import_registry.host_mappings is not None and (
                 code == 0 or (not staged.ccu_started and not staged.chip_run._owner_recovery_required)
             ):
@@ -4484,9 +4490,6 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     code = 1
                     msg = _format_exc(f"chip_process dev={device_id}: task completion hook", e)
             code, msg = finish_task_logging(staged.config, code, msg)
-            if code != 0 and opretry_enabled and not opretry_retired:
-                publish_opretry_fault(staged, msg)
-                return code, msg
             # rc and text first, the terminal state last: from the instant the parent observes
             # that state it is the entry's sole accessor, so everything it will read has to be
             # in place before the store that hands it over. This is the child's final access.
@@ -4825,10 +4828,17 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                                 stop_progress = True
                                 break
                             staged.observation_requested = True
-                        if staged.observation_requested:
-                            run_complete = bool(staged.chip_run._progress_observation())
-                        else:
-                            run_complete = bool(staged.chip_run.done())
+                        try:
+                            if staged.observation_requested:
+                                run_complete = bool(staged.chip_run._progress_observation())
+                            else:
+                                run_complete = bool(staged.chip_run.done())
+                        except Exception as e:  # noqa: BLE001
+                            if not opretry_enabled:
+                                raise
+                            message = _format_exc(f"chip_process dev={device_id}: chip run progress", e)
+                            publish_opretry_fault(staged, message)
+                            break
                         if not run_complete and staged.chip_run.launched and not staged.launched_published:
                             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_LAUNCHED)
                             staged.launched_published = True
@@ -4838,8 +4848,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         if not staged.chip_run._execution_ended:
                             # done() also includes cached terminal failures. Deliver
                             # those directly; a failed rollback is not physical END.
-                            code, msg = publish_completed_run(staged)
-                            if code != 0 and opretry_enabled:
+                            code, msg = publish_completed_run(staged, allow_opretry=opretry_enabled)
+                            if code != 0 and staged.fault_published:
                                 break
                             if code != 0 and (ccu_terminal_requested or staged.chip_run.lane_poisoned):
                                 shutdown_message = msg
@@ -4862,9 +4872,6 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             staged.ended_published = True
                     except Exception as e:  # noqa: BLE001
                         shutdown_message = _format_exc(f"chip_process dev={device_id}: chip run progress", e)
-                        if opretry_enabled:
-                            publish_opretry_fault(staged, shutdown_message)
-                            break
                         stop_progress = True
                         break
                 if stop_progress:
@@ -4929,8 +4936,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         stop_progress = True
                         break
                     try:
-                        code, msg = publish_completed_run(staged)
-                        if code != 0 and opretry_enabled:
+                        code, msg = publish_completed_run(staged, allow_opretry=opretry_enabled)
+                        if code != 0 and staged.fault_published:
                             break
                         if code != 0 and (ccu_terminal_requested or staged.chip_run.lane_poisoned):
                             shutdown_message = msg
@@ -4938,9 +4945,6 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             break
                     except Exception as e:  # noqa: BLE001
                         shutdown_message = _format_exc(f"chip_process dev={device_id}: result observation", e)
-                        if opretry_enabled:
-                            publish_opretry_fault(staged, shutdown_message)
-                            break
                         stop_progress = True
                         break
                 if stop_progress:

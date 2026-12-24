@@ -1468,6 +1468,7 @@ WorkerCompletion LocalMailboxEndpoint::terminal_completion(
     if (state == MailboxState::TASK_FAILED || error_code != 0) {
         const size_t text_len = ::strnlen(entry->error_text, MAILBOX_ERROR_MSG_SIZE);
         completion.outcome = EndpointOutcome::TASK_FAILURE;
+        completion.opretry_retired = record.opretry_claimed && record.opretry_stop_confirmed;
         completion.error_message = "LocalMailboxEndpoint child failed (worker_id=" + std::to_string(caps_.worker_id) +
                                    ", code=" + std::to_string(error_code) +
                                    "): " + std::string(entry->error_text, text_len);
@@ -2480,11 +2481,17 @@ std::vector<uint8_t> LocalMailboxEndpoint::control_payload(
         if (payload_size == sizeof(request)) {
             std::memcpy(&request, payload, sizeof(request));
             std::lock_guard<std::mutex> progress_lock(progress_mu_);
-            for (auto &entry : entries_)
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                auto &entry = entries_[i];
                 if (entry.occupied && entry.run_id == request.run_id &&
                     entry.dispatch.dispatch_id == request.dispatch_id &&
-                    static_cast<uint64_t>(entry.dispatch.task_slot) == request.task_slot)
+                    static_cast<uint64_t>(entry.dispatch.task_slot) == request.task_slot) {
                     entry.opretry_stop_confirmed = true;
+                    // Only a retained FAULTED entry will return its terminal through PREPARE.
+                    const auto state = static_cast<MailboxState>(load_entry_i32(&run_entry(i)->state));
+                    entry.opretry_claimed = state == MailboxState::TASK_FAULTED;
+                }
+            }
         }
     }
     const auto *result = static_cast<const uint8_t *>(pending_payload_->staging->addr());

@@ -1234,6 +1234,7 @@ class _TwoFrameLoopHarness:
         reports_admissible_sets: bool = False,
         chip_runtime: str = "",
         chip_platform: str = "a2a3",
+        opretry_enabled: bool = False,
         owner_instance_id: Optional[bytes] = None,
     ) -> None:
         self.shm = SharedMemory(create=True, size=worker_mod.mailbox_size(2))
@@ -1277,6 +1278,7 @@ class _TwoFrameLoopHarness:
             kwargs={
                 "chip_platform": chip_platform,
                 "chip_runtime": chip_runtime,
+                "opretry_enabled": opretry_enabled,
                 "chip_rank": 0 if chip_platform == "a5" else None,
                 "chip_count": 1 if chip_platform == "a5" else 0,
                 "prepared": self.prepared,
@@ -1454,6 +1456,40 @@ class _TwoFrameLoopHarness:
             for payload in self._control_payloads:
                 payload.close()
                 payload.unlink()
+
+
+@pytest.mark.parametrize("failure", ["host-log", "core-swimlane"])
+def test_opretry_diagnostic_failure_preserves_staged_run(monkeypatch, failure):
+    from simpler.task_interface import CoreSwimlaneCaptureFailed
+
+    harness = _TwoFrameLoopHarness(chip_platform="a5", chip_runtime="tensormap_and_ringbuffer", opretry_enabled=True)
+    harness.cw._validate_execution_context = lambda: None
+    if failure == "host-log":
+        monkeypatch.setattr(worker_mod, "_flush_host_log_or_warn", lambda _: False)
+    else:
+        observe = _FakeChipRun._raise_if_failed
+
+        def observe_capture(run):
+            observe(run)
+            if run.submission.slot_id == 0:
+                raise CoreSwimlaneCaptureFailed("capture publication failed")
+
+        monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", observe_capture)
+    try:
+        harness.publish(0, 1, run_id=5, diagnostics=True, chip_swimlane=4 if failure == "host-log" else 0)
+        harness.start()
+        assert harness.cw.launched[0].wait(5.0)
+        harness.publish(1, 2, run_id=6, state=worker_mod._PREPARE_READY)
+        harness.wait_state(1, worker_mod._FRAME_STAGED)
+        harness.cw.completed[0].set()
+        harness.wait_state(0, worker_mod._TASK_FAILED)
+        assert not harness.cw.launched[1].is_set()
+        _mailbox_store_i32(harness.state_addr(1), worker_mod._ACTIVATE)
+        assert harness.cw.launched[1].wait(5.0)
+        harness.cw.completed[1].set()
+        harness.wait_state(1, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
 
 
 def test_two_frame_stages_b_without_native_prepare_until_a_finalizes():
@@ -1680,8 +1716,15 @@ def test_two_frame_hbg_publishes_failure_instead_of_staged_when_prepare_fails():
 
 
 @pytest.mark.parametrize("grant", [worker_mod._OFF_ENTRY_PREPARE_ORDERED, worker_mod._OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS])
-def test_staged_preparation_refusal_preserves_the_next_run(grant):
-    harness = _TwoFrameLoopHarness(chip_runtime="host_build_graph")
+@pytest.mark.parametrize("opretry", [False, True])
+def test_staged_preparation_refusal_preserves_the_next_run(grant, opretry):
+    harness = (
+        _TwoFrameLoopHarness(chip_platform="a5", chip_runtime="tensormap_and_ringbuffer", opretry_enabled=True)
+        if opretry
+        else _TwoFrameLoopHarness(chip_runtime="host_build_graph")
+    )
+    if opretry:
+        harness.cw._validate_execution_context = lambda: None
     try:
         harness.cw.prepare_errors[(0, 11)] = worker_mod.RunPreparationRefused("preparation refused")
         harness.publish(0, 1, state=worker_mod._PREPARE_READY)

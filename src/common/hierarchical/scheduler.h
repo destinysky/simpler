@@ -138,6 +138,7 @@ public:
         bool opretry_enabled{false};
         double opretry_timeout_s{0};
         uint32_t opretry_retry_count{1};
+        std::function<bool(RunId)> run_failed_cb;
         // Logical END is withheld for the failed task until replay commits.
         std::function<void(TaskSlot)> on_opretry_committed_cb;
     };
