@@ -160,7 +160,7 @@ public:
     // Called by WorkerManager after endpoint progress reaches a terminal outcome.
     void worker_done(WorkerCompletion completion);
     void worker_fault(const WorkerCompletion &completion);
-    bool opretry_frozen() const { return opretry_frozen_.load(std::memory_order_acquire); }
+    bool opretry_frozen() const { return cfg_.opretry_enabled && opretry_frozen_.load(std::memory_order_acquire); }
     bool opretry_gave_up() const { return opretry_give_up_.load(std::memory_order_acquire); }
     bool opretry_holds(TaskSlot slot) const { return opretry_frozen() && slot == opretry_task_; }
     bool opretry_accepted(const WorkerDispatch &dispatch);

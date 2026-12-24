@@ -143,7 +143,7 @@ void Scheduler::stop_dispatch_for_close() {
 void Scheduler::stop_dispatch_from_progress() {
     auto expected = DispatchMode::RUNNING;
     if (dispatch_mode_.compare_exchange_strong(expected, DispatchMode::CONTROL_ONLY, std::memory_order_release) &&
-        cfg_.opretry_enabled && opretry_frozen())
+        opretry_frozen())
         give_up_opretry();
 }
 
@@ -479,8 +479,8 @@ void Scheduler::worker_done(WorkerCompletion completion) {
         return;
     }
     if (cfg_.opretry_enabled && is_failure(completion.outcome)) worker_fault(completion);
-    bool failure_reported = is_failure(completion.outcome) &&
-                            !(opretry_frozen() && completion.task_slot == opretry_task_ && !opretry_give_up_.load());
+    bool failure_reported =
+        is_failure(completion.outcome) && !(opretry_holds(completion.task_slot) && !opretry_give_up_.load());
     if (failure_reported && cfg_.on_task_failed_cb) {
         cfg_.on_task_failed_cb(completion.task_slot, completion.error_message);
     }
@@ -575,7 +575,7 @@ void Scheduler::worker_done(WorkerCompletion completion) {
         staged_bytes_.fetch_sub(bytes - retained);
     }
     if (!failure_reported && is_failure(completion.outcome) &&
-        !(opretry_frozen() && completion.task_slot == opretry_task_ && !opretry_give_up_.load())) {
+        !(opretry_holds(completion.task_slot) && !opretry_give_up_.load())) {
         if (cfg_.on_task_failed_cb) cfg_.on_task_failed_cb(completion.task_slot, completion.error_message);
         cfg_.manager->request_peer_cancel(s.run_id);
     }
@@ -670,7 +670,7 @@ void Scheduler::run() {
         const int64_t drain_end_ns = trace_loop ? simpler::host_trace::now_ns() : 0;
 #endif
 
-        if (cfg_.opretry_enabled && opretry_frozen()) advance_opretry();
+        if (opretry_frozen()) advance_opretry();
 
         // Phase 2: dispatch ready tasks. Once teardown publishes stop, the
         // existing endpoint-owned work drains but no new slot enters a worker.
@@ -908,7 +908,7 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
     // iteration. Completions are included because they can make dependent
     // tasks READY while this thread drains the completion queue.
     if (scan_preparable) dispatch_preparable_next_level_singles();
-    if (cfg_.opretry_enabled && opretry_frozen()) return;
+    if (opretry_frozen()) return;
 
     // After staging, so a run staged in this very round can be authorized in
     // it rather than waiting for the next wake. Authorization does not move the
@@ -959,10 +959,9 @@ void Scheduler::dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, 
     // published completion. The callback contract is the same non-throwing
     // contract used by ordinary endpoint completions.
     if (cfg_.opretry_enabled) {
-        auto &slot = *cfg_.ring->slot_state(dispatch.task_slot);
-        if (slot.opretry_dispatch_ids.empty()) slot.opretry_dispatch_ids.resize(slot.group_size());
+        auto &ids = cfg_.ring->slot_state(dispatch.task_slot)->opretry_dispatch_ids;
         // A refusal before ID allocation must not leave the preceding attempt's identity.
-        slot.opretry_dispatch_ids.at(dispatch.group_index) = 0;
+        if (!ids.empty()) ids.at(dispatch.group_index) = 0;
     }
     if (prepared) worker->dispatch_prepared(dispatch);
     else if (active_prepare) worker->dispatch_active_prepared(dispatch);
@@ -1036,7 +1035,7 @@ void Scheduler::stage_preparable_run(RunId run_id) {
     }
 
     for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
-        if (cfg_.opretry_enabled && opretry_frozen()) return;
+        if (opretry_frozen()) return;
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
         if (worker == nullptr || !worker->can_stage()) continue;
         if (cfg_.ready_next_level_queues->single_empty(worker_id, run_id)) continue;
@@ -1066,7 +1065,7 @@ void Scheduler::stage_preparable_run(RunId run_id) {
 }
 
 void Scheduler::dispatch_sub_ready(const std::optional<RunId> &run_snapshot) {
-    if (cfg_.opretry_enabled && opretry_frozen()) return;
+    if (opretry_frozen()) return;
     TaskSlot slot;
     while (run_snapshot ? cfg_.ready_sub_queue->try_pop(*run_snapshot, slot) : cfg_.ready_sub_queue->try_pop(slot)) {
         TaskSlotState &s = *cfg_.ring->slot_state(slot);
@@ -1152,7 +1151,7 @@ Scheduler::NextLevelGroupDispatchResult Scheduler::dispatch_next_level_group(con
     TaskSlot slot;
     while (run_snapshot ? cfg_.ready_next_level_queues->try_front_group(*run_snapshot, slot) :
                           cfg_.ready_next_level_queues->try_front_group(slot)) {
-        if (cfg_.opretry_enabled && opretry_frozen()) return {};
+        if (opretry_frozen()) return {};
         TaskSlotState &s = *cfg_.ring->slot_state(slot);
         if (s.state.load(std::memory_order_acquire) != TaskState::READY) {
             cfg_.ready_next_level_queues->pop_group_if_front(run_snapshot, slot);
@@ -1280,7 +1279,7 @@ bool Scheduler::dispatch_next_level_singles(
     bool verify_group_barrier
 ) {
     for (int32_t worker_id : cfg_.ready_next_level_queues->worker_ids()) {
-        if (cfg_.opretry_enabled && opretry_frozen()) return false;
+        if (opretry_frozen()) return false;
         if (reserved_worker_ids.find(worker_id) != reserved_worker_ids.end()) continue;
 
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);

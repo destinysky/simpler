@@ -141,6 +141,13 @@ static bool wait_for_tensor_ready(
     int seg_count = 0;
     bool failed = false;
 
+    const auto wait_interrupted = [&] {
+        return orch.sm_header->orch_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE ||
+               (rt->opretry_control != 0 &&
+                (opretry_checkpoint(rt) ||
+                 orch.sm_header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE));
+    };
+
     auto wait_one_producer = [&](const ChipTaskSlotState &slot, int64_t declared_dep_index = -1) {
         uint8_t ring_id = slot.ring_id;
         int32_t local_id = slot.task->task_id.local_id();
@@ -149,11 +156,7 @@ static bool wait_for_tensor_ready(
         while (slot.task_state.load(std::memory_order_acquire) < CHIP_TASK_COMPLETED) {
             SPIN_WAIT_HINT();
             if ((++spin_count & 1023) == 0) {
-                // A fatal latched elsewhere breaks this wait; cold path only.
-                if (orch.sm_header->orch_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE ||
-                    (rt->opretry_control != 0 &&
-                     (opretry_checkpoint(rt) ||
-                      orch.sm_header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE))) {
+                if (wait_interrupted()) {
                     failed = true;
                     return;
                 }
@@ -186,11 +189,7 @@ static bool wait_for_tensor_ready(
                (slot.fanout_count & ~FANOUT_SCOPE_BIT)) {
             SPIN_WAIT_HINT();
             if ((++spin_count & 1023) == 0) {
-                // A fatal latched elsewhere breaks this wait; cold path only.
-                if (orch.sm_header->orch_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE ||
-                    (rt->opretry_control != 0 &&
-                     (opretry_checkpoint(rt) ||
-                      orch.sm_header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE))) {
+                if (wait_interrupted()) {
                     failed = true;
                     return;
                 }

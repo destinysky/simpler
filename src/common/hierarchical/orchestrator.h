@@ -315,6 +315,8 @@ public:
     // optional allocator compaction when the whole worker is quiescent.
     void set_scheduler_loop_mutex(std::mutex *m) { sched_loop_mu_ = m; }
 
+    void set_opretry_enabled(bool enabled) { opretry_enabled_ = enabled; }
+
     // Attach a scheduler/endpoint failure to the task's originating run.
     void report_task_error(TaskSlot slot, const std::string &message);
 
@@ -357,6 +359,7 @@ private:
 
     mutable std::mutex runs_mu_;
     bool cancel_cleanup_failed_ = false;  // Protected by runs_mu_. Only whole-worker teardown can recover.
+    bool opretry_enabled_ = false;  // Fixed before the first submission.
     std::condition_variable runs_cv_;
     bool completion_wait_wake_{false};
     bool completion_wait_cancelled_{false};

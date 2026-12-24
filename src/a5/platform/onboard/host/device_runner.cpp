@@ -1426,13 +1426,14 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
             );
         return rc;
     };
+    const auto record_failure = [&](int rc) {
+        log_run_failure(prepared, rc);
+        if (!opretry_enabled_) recover_device_or_mark_unusable(rc);
+        else if (opretry_deferred_error_ == 0) opretry_deferred_error_ = rc;
+    };
     if (!prepared.resources_owned && prepared.physical_complete) {
         const int rc = observe_streams();
-        if (rc != 0) {
-            log_run_failure(prepared, rc);
-            if (!opretry_enabled_) recover_device_or_mark_unusable(rc);
-            else if (opretry_deferred_error_ == 0) opretry_deferred_error_ = rc;
-        }
+        if (rc != 0) record_failure(rc);
         return DrainOutcome{rc, prepared.retirement_diagnostics_rc, true};
     }
     if (!prepared.resources_owned || state == RunProgressState::Idle) {
@@ -1450,14 +1451,12 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     if (const int abort_error = run_stream_abort_error(prepared); abort_error != 0)
         return DrainOutcome::device_error(rc != 0 ? rc : abort_error, prepared.physical_complete);
     if (rc != 0) {
-        log_run_failure(prepared, rc);
         // The fence wait surfaces the AICore op-timeout (STARS-reaped op ->
         // 507000/507018/507046 at the boundary or, on the no-fence fallback, at
         // stream sync). The op-timeout leaves the context poisoned, so recovery
         // remains the drain owner's responsibility and its error remains
         // authoritative over cleanup.
-        if (!opretry_enabled_) recover_device_or_mark_unusable(rc);
-        else if (opretry_deferred_error_ == 0) opretry_deferred_error_ = rc;
+        record_failure(rc);
         // Emergency shutdown may already have flushed diagnostics. Runtime
         // extensions require this run's published metadata: a Partial launch
         // can still name the previous run's scheduler records.

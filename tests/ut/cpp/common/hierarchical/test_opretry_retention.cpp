@@ -161,6 +161,7 @@ void check_retry(Fault fault, bool single = false, bool second_fault = false, Cl
         scheduler.notify_ready();
     });
     orch.set_scheduler_loop_mutex(&scheduler.loop_mutex());
+    orch.set_opretry_enabled(true);
     const auto run = orch.begin_run();
     orch.scope_begin();
     CallableIdentity callable;

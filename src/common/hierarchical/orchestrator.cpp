@@ -1575,6 +1575,9 @@ SubmitResult Orchestrator::build_task_slot(
     // (THREAD mode) or write_blob → read_blob (PROCESS mode). The L2 ABI
     // ChipStorageTaskArgs conversion now runs inside ChipWorker::run
     // rather than at submit time.
+
+    // Dispatch identities are allocated while the slot is still BUILDING.
+    if (opretry_enabled_ && worker_type == WorkerType::NEXT_LEVEL) s.opretry_dispatch_ids.assign(args_list.size(), 0);
     std::vector<GroupMemberState> group_member_states;
     std::vector<EndpointOutcome> group_member_outcomes;
     if (args_list.size() > 1) {

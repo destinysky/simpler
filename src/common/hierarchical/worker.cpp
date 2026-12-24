@@ -273,10 +273,11 @@ void Worker::init() {
             // A terminal-only endpoint also returns physical credit here.
             // Its new capacity bounds the leases that retirement may wake.
             orchestrator_.note_endpoint_capacity(completion.worker_id, completion.admissible_run_resource_sets);
-            if (opretry_enabled_) scheduler_.worker_done(completion);
-            if (!opretry_enabled_ || !scheduler_.opretry_holds(completion.task_slot))
-                orchestrator_.mark_task_ended(completion.task_slot, completion.group_index);
-            if (!opretry_enabled_) scheduler_.worker_done(std::move(completion));
+            const auto slot = completion.task_slot;
+            const auto index = completion.group_index;
+            if (!opretry_enabled_) orchestrator_.mark_task_ended(slot, index);
+            scheduler_.worker_done(std::move(completion));
+            if (opretry_enabled_ && !scheduler_.opretry_holds(slot)) orchestrator_.mark_task_ended(slot, index);
         },
         [this](WorkerDispatch dispatch) {
             if (!opretry_enabled_ || !scheduler_.opretry_accepted(dispatch))
@@ -288,7 +289,7 @@ void Worker::init() {
         },
         [this](WorkerCompletion ended) {
             orchestrator_.note_endpoint_capacity(ended.worker_id, ended.admissible_run_resource_sets);
-            if (!opretry_enabled_ || !scheduler_.opretry_holds(ended.task_slot))
+            if (!scheduler_.opretry_holds(ended.task_slot))
                 orchestrator_.mark_task_ended(ended.task_slot, ended.group_index);
         },
         [this](RunId run_id) noexcept {
@@ -307,6 +308,7 @@ void Worker::init() {
         &targeted_sub_queues_
     );
 
+    orchestrator_.set_opretry_enabled(opretry_enabled_);
     if (opretry_enabled_) {
         manager_.set_on_fault([this](WorkerDispatch, WorkerCompletion completion) {
             scheduler_.worker_fault(completion);
