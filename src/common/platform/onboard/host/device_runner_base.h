@@ -2424,8 +2424,7 @@ protected:
      *
      * @return 0 on success, negative on unsupported/failed provisioning.
      */
-    virtual int ensure_dma_workspace_provisioned();
-    virtual int release_dma_workspace();
+    int ensure_dma_workspace_provisioned();
 
     /**
      * Walk the SDMA control path once after AICPU initialization publishes

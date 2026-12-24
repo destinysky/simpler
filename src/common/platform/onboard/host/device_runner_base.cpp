@@ -3576,8 +3576,6 @@ int DeviceRunnerBase::ensure_dma_workspace_provisioned() {
     return 0;
 }
 
-int DeviceRunnerBase::release_dma_workspace() { return dma_workspace_release(dma_workspace_handle_); }
-
 int DeviceRunnerBase::ensure_dma_workspace_warmed() {
     if (dma_workspace_handle_ == nullptr || sdma_warmed_) {
         return 0;
@@ -4091,7 +4089,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         if (abandon_device_resources) {
             dma_workspace_abandon_after_reset(dma_workspace_handle_);
         } else {
-            const int release_rc = release_dma_workspace();
+            const int release_rc = dma_workspace_release(dma_workspace_handle_);
             if (release_rc != 0) {
                 dma_workspace_failed_ = true;
                 return release_rc;

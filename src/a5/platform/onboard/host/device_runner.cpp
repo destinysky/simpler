@@ -124,20 +124,6 @@ int DeviceRunner::capture_owned_context(int device_id) {
         return rc != 0 ? rc : PTO_RUNTIME_ERR_INVALID_STATE;
     }
     owned_context_ = context;
-    if (opretry_enabled_) {
-        rtContext_t execution = nullptr;
-        const int create_rc = rtCtxCreate(&execution, 0, device_id);
-        if (execution != nullptr) {
-            communication_context_ = context;
-            owned_context_ = execution;
-        }
-        if (create_rc != 0) {
-            device_id_ = device_id;  // Device/context references remain owned by finalize().
-            LOG_ERROR("[OPRETRY] execution context creation failed: %d", create_rc);
-            return create_rc;
-        }
-        LOG_WARN("[OPRETRY] CONTEXTS_READY C=%p E=%p", communication_context_, owned_context_);
-    }
     return 0;
 }
 
@@ -151,8 +137,7 @@ int DeviceRunner::bind_current_thread(int device_id) {
     // can acquire ACL. Leave device_id_ unset until attach_current_thread
     // configures this owned device's timeout.
     std::lock_guard<std::mutex> lock(acl_init_mutex_);
-    const int rc = acquire_acl_device(device_id);
-    return rc != 0 || communication_context_ == nullptr ? rc : rtCtxSetCurrent(owned_context_);
+    return acquire_acl_device(device_id);
 }
 
 std::thread DeviceRunner::create_thread(std::function<void()> fn) {
@@ -214,8 +199,7 @@ int DeviceRunner::ensure_acl_ready(int device_id) {
 
 int DeviceRunner::acquire_acl_device(int device_id) {
     if (acl_device_ref_) {
-        const auto context = communication_context_ != nullptr ? communication_context_ : owned_context_;
-        return context != nullptr ? aclrtSetCurrentContext(context) : PTO_RUNTIME_ERR_INVALID_STATE;
+        return owned_context_ != nullptr ? aclrtSetCurrentContext(owned_context_) : PTO_RUNTIME_ERR_INVALID_STATE;
     }
     const int init_rc = acquire_acl_init_reference();
     if (init_rc != 0) return init_rc;
@@ -227,9 +211,7 @@ int DeviceRunner::acquire_acl_device(int device_id) {
         return rc;
     }
     acl_device_ref_ = true;
-    const int context_rc = capture_owned_context(device_id);
-    if (context_rc != 0) return context_rc;
-    return communication_context_ != nullptr ? aclrtSetCurrentContext(communication_context_) : 0;
+    return capture_owned_context(device_id);
 }
 
 int DeviceRunner::finalize_unbound() {
@@ -256,10 +238,6 @@ void *DeviceRunner::create_comm_stream() {
 
 int DeviceRunner::destroy_comm_stream(void *stream) {
     if (stream == nullptr) return 0;
-    if (communication_context_ != nullptr) {
-        const int rc = aclrtSetCurrentContext(communication_context_);
-        if (rc != 0) return rc;
-    }
 
     // Best-effort teardown.  HcclBarrier submits async work on the stream;
     // if the caller never blocked for completion (or hit the HCCL 507018
@@ -987,43 +965,13 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
     return transaction;
 }
 
-int DeviceRunner::ensure_dma_workspace_provisioned() {
-    if (communication_context_ == nullptr) return DeviceRunnerBase::ensure_dma_workspace_provisioned();
-    const int bind_rc = rtCtxSetCurrent(communication_context_);
-    if (bind_rc != 0) return bind_rc;
-    auto restore = RAIIScopeGuard([this] {
-        (void)rtCtxSetCurrent(owned_context_);
-    });
-    return DeviceRunnerBase::ensure_dma_workspace_provisioned();
-}
-
-int DeviceRunner::release_dma_workspace() {
-    if (communication_context_ == nullptr) return DeviceRunnerBase::release_dma_workspace();
-    const int bind_rc = rtCtxSetCurrent(communication_context_);
-    if (bind_rc != 0) return bind_rc;
-    auto restore = RAIIScopeGuard([this] {
-        (void)rtCtxSetCurrent(owned_context_);
-    });
-    return DeviceRunnerBase::release_dma_workspace();
-}
-
 int DeviceRunner::stop_opretry_workspace() {
     if (!opretry_enabled_) return PTO_RUNTIME_ERR_INVALID_STATE;
-    const int bind_rc = rtCtxSetCurrent(communication_context_);
-    if (bind_rc != 0) return bind_rc;
-    auto restore = RAIIScopeGuard([this] {
-        (void)rtCtxSetCurrent(owned_context_);
-    });
     return sdma_workspace_onboard::stop_opretry(dma_workspace_handle_);
 }
 
 int DeviceRunner::prepare_opretry_workspace(void *stream, int timeout_ms) {
     if (!opretry_enabled_ || !accepts_new_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
-    const int bind_rc = rtCtxSetCurrent(communication_context_);
-    if (bind_rc != 0) return bind_rc;
-    auto restore = RAIIScopeGuard([this] {
-        (void)rtCtxSetCurrent(owned_context_);
-    });
     return sdma_workspace_onboard::prepare_opretry(dma_workspace_handle_, stream, timeout_ms);
 }
 
@@ -2022,7 +1970,7 @@ int DeviceRunner::finalize_impl() {
         dep_gen_collector_.abandon_after_device_reset();
         l0_runs_.abandon_after_device_reset();
         int abandon_rc = abandon_common_after_device_failure();
-        owned_context_ = communication_context_ = nullptr;
+        owned_context_ = nullptr;
         acl_device_ref_ = false;
         const int acl_rc = finalize_unbound();
         if (abandon_rc == 0) abandon_rc = acl_rc;
@@ -2072,20 +2020,6 @@ int DeviceRunner::finalize_impl() {
         device_sweep_clean_ = teardown_proof() == TeardownProof::SweptClean;
     }
 
-    // Communication owners have closed before runner teardown. Release E only after its resources are gone.
-    if (communication_context_ != nullptr) {
-        const int bind_rc = rtCtxSetCurrent(communication_context_);
-        if (bind_rc != 0) return bind_rc;
-        const int destroy_rc = rtCtxDestroy(owned_context_);
-        if (destroy_rc != 0) {
-            LOG_ERROR("[OPRETRY] execution context destroy failed: %d", destroy_rc);
-            return destroy_rc;
-        }
-        owned_context_ = communication_context_;
-        communication_context_ = nullptr;
-    }
-
-    // The ACL device reference outlives E and its resources.
     if (acl_device_ref_) {
         const int rc = aclrtResetDevice(device_id_);
         if (rc != 0) {

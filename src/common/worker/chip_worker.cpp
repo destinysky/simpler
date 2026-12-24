@@ -1465,7 +1465,7 @@ void ChipWorker::prepare_opretry_comm(int timeout_ms) {
     if (ready(device_ctx_) != 0) throw std::runtime_error("opretry execution environment is unavailable");
     const auto prepare =
         runtime_module_->required<decltype(&simpler_prepare_opretry_workspace)>("simpler_prepare_opretry_workspace");
-    // Query uses a C-context stream; the workspace itself remains owned by DeviceRunner.
+    // Reuse the session stream for the query, or create one if no session exists.
     const bool temporary_stream = comm_sessions_.empty();
     if (temporary_stream) {
         comm_sessions_.emplace_back();

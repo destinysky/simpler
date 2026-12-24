@@ -111,8 +111,6 @@ public:
     int poll_execution(const ActiveExecution &active) override;
     int wait_execution_proofs(ActiveExecution &active) override;
     std::optional<int> progress_execution_proofs(ActiveExecution &active) override;
-    int ensure_dma_workspace_provisioned() override;
-    int release_dma_workspace() override;
     int enable_opretry() override;
     void end_opretry() override;
     int commit_opretry() override;
@@ -171,8 +169,7 @@ public:
      * Make the ACL context ready on the current thread.
      *
      * Acquires one ACL initialization and device reference per runner, then
-     * binds the communication context on subsequent calls (the owned context when opretry is off).
-     * This is the entry point for consumers that need
+     * binds the existing context on subsequent calls. This is the entry point for consumers that need
      * to call acl* / Hccl* APIs (for example the comm_hccl backend) but
      * intentionally do not want those modules to own ACL lifecycle themselves.
      *
@@ -277,8 +274,6 @@ private:
     int finalize_unbound() override;
 
     rtContext_t owned_context_{nullptr};
-    // Non-null only when opretry owns a separate execution context; this is the default communication context.
-    rtContext_t communication_context_{nullptr};
     bool acl_device_ref_{false};
     bool acl_init_ref_{false};
     std::mutex acl_init_mutex_;
